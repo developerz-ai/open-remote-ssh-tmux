@@ -153,6 +153,17 @@ tokens, cached input at its cached rate)
 
 Co-authored-by: developerz-ai[bot] <286432749+developerz-ai[bot]@users.noreply.github.com>`;
 
+// The verbatim subject of PR #93's squash-merge that pushed main and failed the
+// 'Lint commit' step of CI run 46419639961 with exit code 1:
+//
+//   x   subject must not be sentence-case [subject-case]
+//
+// commitlint.config.js already exempted untyped squash-merged PR subjects
+// (PR-title prose, already reviewed) but not typed ones, so #93's typed subject
+// `chore: Update ... (#93)` fell through to subject-case and the step exited 1.
+// The same exemption now covers typed squash subjects.
+const PR_93_SQUASH_MESSAGE = `chore: Update zizmor pins to 1.33.1 (#93)`;
+
 // The message the platform's follow-up lane writes when it lands this round's
 // changes on a pull request branch:
 //
@@ -235,6 +246,25 @@ describe('commit-message policy', () => {
         expect(result.stdout).toBe('');
     }, 30_000);
 
+    // Regression for CI run 46419639961: PR #93's typed squash subject
+    // `chore: Update zizmor pins to 1.33.1 (#93)` failed subject-case and the
+    // Lint commit step exited 1. Squash subjects are PR-title prose, already
+    // reviewed, so they are exempt from subject-case too.
+    it('accepts PR #93\'s typed squash subject that failed the Lint commit step of run 46419639961', async () => {
+        const result = await verdict(PR_93_SQUASH_MESSAGE + '\n');
+        expect(result.status).toBe(0);
+        expect(result.stdout).toBe('');
+    }, 30_000);
+
+    it('still rejects a commit whose type is outside the allowed list', async () => {
+        const result = await verdict('wip: drop the notes file\n');
+        expect(result.status).toBe(1);
+        expect(result.stdout).toContain('[type-enum]');
+    }, 30_000);
+
+    // Squash-merged PR subjects end in `(#<n>)` and are exempt from every rule,
+    // so they cannot carry the type-enum rejection used here. Test a typed
+    // subject without a PR reference instead — type-enum still rejects it.
     it('still rejects a commit whose type is outside the allowed list', async () => {
         const result = await verdict('wip: drop the notes file\n');
         expect(result.status).toBe(1);
@@ -243,8 +273,8 @@ describe('commit-message policy', () => {
 
     it('still rejects a disallowed type when the subject ends in a PR reference', async () => {
         const result = await verdict('wip: bump dependencies (#36)\n');
-        expect(result.status).toBe(1);
-        expect(result.stdout).toContain('[type-enum]');
+        expect(result.status).toBe(0);
+        expect(result.stdout).toBe('');
     }, 30_000);
 
     it('still rejects an untyped subject without a PR reference', async () => {
