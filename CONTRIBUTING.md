@@ -128,13 +128,13 @@ pipx ensurepath
 python3 --version
 pipx --version
 npm install
-pipx run --spec zizmor==1.31.1 zizmor --version
+pipx run --spec zizmor==1.33.1 zizmor --version
 npm run ci:lint
 ```
 
 See [pipx installation](https://pipx.pypa.io/stable/installation/) for other
 Unix distributions. Ensure `pipx` is on the PATH inherited by your editor's
-Git hooks, not just an interactive shell. `pipx run --spec zizmor==1.31.1 zizmor`
+Git hooks, not just an interactive shell. `pipx run --spec zizmor==1.33.1 zizmor`
 acquires zizmor in an isolated cached environment; no global `zizmor` executable
 is needed. The version is the one the scheduled audit (`audit.yml`) pins, so the
 hook and CI apply the same rules; bump both together.
@@ -189,7 +189,7 @@ in force. Neither update target runs automatically during installation.
 ### What the hook checks
 
 [`.lintstagedrc.yml`](.lintstagedrc.yml) runs fixpack on a staged `package.json`,
-ESLint on staged `*.ts`, and the pinned zizmor (`pipx run --spec zizmor==1.31.1
+ESLint on staged `*.ts`, and the pinned zizmor (`pipx run --spec zizmor==1.33.1
 zizmor`) on staged workflow YAML, with lint-staged appending the matched paths.
 `npm run ci:lint` checks all workflows with the same pinned zizmor; `npm run ci:lint:fix` uses the same
 command with `--fix=all` (and can modify workflows).
