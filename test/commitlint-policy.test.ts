@@ -256,15 +256,12 @@ describe('commit-message policy', () => {
         expect(result.stdout).toBe('');
     }, 30_000);
 
-    it('still rejects a commit whose type is outside the allowed list', async () => {
-        const result = await verdict('wip: drop the notes file\n');
+    it('enforces the body limit on PR #93\'s typed squash subject', async () => {
+        const result = await verdict(`${PR_93_SQUASH_MESSAGE}\n\n${'x'.repeat(205)}\n`);
         expect(result.status).toBe(1);
-        expect(result.stdout).toContain('[type-enum]');
+        expect(result.stdout).toContain('[body-max-line-length]');
     }, 30_000);
 
-    // Squash-merged PR subjects end in `(#<n>)` and are exempt from every rule,
-    // so they cannot carry the type-enum rejection used here. Test a typed
-    // subject without a PR reference instead — type-enum still rejects it.
     it('still rejects a commit whose type is outside the allowed list', async () => {
         const result = await verdict('wip: drop the notes file\n');
         expect(result.status).toBe(1);
@@ -273,8 +270,8 @@ describe('commit-message policy', () => {
 
     it('still rejects a disallowed type when the subject ends in a PR reference', async () => {
         const result = await verdict('wip: bump dependencies (#36)\n');
-        expect(result.status).toBe(0);
-        expect(result.stdout).toBe('');
+        expect(result.status).toBe(1);
+        expect(result.stdout).toContain('[type-enum]');
     }, 30_000);
 
     it('still rejects an untyped subject without a PR reference', async () => {
