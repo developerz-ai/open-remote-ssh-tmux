@@ -12,11 +12,9 @@
 //     keep passing unchanged.
 //   - the subject of a squash-merged pull request: GitHub takes the subject from
 //     the PR title and appends the PR number, so the subject reads "Ensure
-//     staged checks run reliably (#35)". `type-empty` and `subject-empty` reject
-//     that shape, so exempt it as well — but only that shape: a subject with no
-//     `type:` prefix that ends in a PR reference. A subject that does declare a
-//     type (`note: …`) is still judged by `type-enum`, and an untyped subject
-//     without a PR reference is still rejected.
+//     staged checks run reliably (#35)" or a typed subject like "chore: Update
+//     zizmor pins to 1.33.1 (#93)". Untyped squash subjects need an exemption;
+//     typed subjects only waive subject-case and retain all other rules.
 //
 // Nothing else is exempt. In particular there is NO exemption for the automated
 // "land" commits the platform's follow-up lane writes on a pull request branch
@@ -36,21 +34,31 @@
 // (conventional-changelog-conventionalcommits): `type`, optional `(scope)`,
 // optional `!`, then ": ". A subject that does not match it is prose, not a
 // Conventional-Commits header.
-const TYPED_SUBJECT = /^\w*(?:\(.*\))?!?: /;
 // GitHub appends the pull request number to the subject of a squash-merge.
 const PR_REFERENCE = /\(#\d+\)$/;
+const CONVENTIONAL_HEADER = /^\w+(?:\([^\r\n)]*\))?!?: /;
 
 module.exports = {
     extends: ['@commitlint/config-conventional'],
     ignores: [
         (message) => /^v\d+\.\d+\.\d+\b/.test(message),
         (message) => /^chore: version \d+\.\d+\.\d+\b/.test(message),
-        // The subject of a squash-merged pull request: the PR title plus "(#35)".
         (message) => {
-            const subject = message.split('\n')[0].trim();
-            return !TYPED_SUBJECT.test(subject) && PR_REFERENCE.test(subject);
+            const header = message.split('\n')[0].trim();
+            return PR_REFERENCE.test(header) && !CONVENTIONAL_HEADER.test(header);
         },
     ],
+    plugins: [{
+        rules: {
+            'subject-case': async (parsed, when, value) => {
+                if (PR_REFERENCE.test(parsed.header.trim())) {
+                    return [true];
+                }
+                const { default: rules } = await import('@commitlint/rules');
+                return rules['subject-case'](parsed, when, value);
+            },
+        },
+    }],
     rules: {
         'body-max-line-length': [2, 'always', 200],
         'type-enum': [
