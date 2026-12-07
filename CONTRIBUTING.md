@@ -136,9 +136,9 @@ See [pipx installation](https://pipx.pypa.io/stable/installation/) for other
 Unix distributions. Ensure `pipx` is on the PATH inherited by your editor's
 Git hooks, not just an interactive shell. `pipx run --spec zizmor==1.33.1 zizmor`
 acquires zizmor in an isolated cached environment; no global `zizmor` executable
-is needed. The hook and local scripts use zizmor 1.33.1, while the scheduled
-audit (`audit.yml`) currently uses 1.31.1. Their findings can differ until the
-audit pin is updated; future version bumps should update both together.
+is needed. The Git hook, the local `ci:lint` scripts and the scheduled audit
+(`audit.yml`) all use zizmor 1.33.1. The parity test in
+`test/lint-staged.test.ts` keeps them equal, so a one-sided bump fails.
 First use (and cache refresh) requires network access to the Python package
 index and writable pipx/cache directories. An offline empty cache cannot run
 this check; acquisition errors fail the hook rather than skipping it.

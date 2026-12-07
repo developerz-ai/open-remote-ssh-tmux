@@ -276,7 +276,7 @@ open-remote-ssh-tmux is maintained by AI: by [developerz.ai](https://developerz.
 | a change that surfaces tmux to the user, rewrites the SSH transport, or persists more than terminals | declined with the non-goal quoted |
 | a release | not the agent's: a member tags `v*` and `publish.yml` gates it (tag = version, build + test + lint) before publishing |
 
-What keeps agent-written code honest is mechanical, not trust: unit TDD (~1500 tests), the real-tmux docker rig ([`test/rig/`](test/rig/), tmux 2.6, 3.0a, 3.4, 3.5a, 3.8 on every pull request), the real-VSCodium end-to-end driver ([`test/rig/edh/`](test/rig/edh/), the full acceptance matrix with no manual steps), zero-warning typed lint, a coverage ratchet and Windows/macOS unit jobs. The *why* lives in [`docs/idea/`](docs/idea/README.md); each body of work is a plan with results under [`docs/plans/`](docs/plans/).
+What keeps agent-written code honest is mechanical, not trust: unit TDD (~1500 tests), the real-tmux docker rig ([`test/rig/`](test/rig/), tmux 2.6 and 3.8 on pull requests; the full 2.6, 3.0a, 3.4, 3.5a, 3.8 matrix plus Windows/macOS unit checks on main), the real-VSCodium end-to-end driver ([`test/rig/edh/`](test/rig/edh/), the full acceptance matrix with no manual steps), zero-warning typed lint, a coverage ratchet and Windows/macOS unit jobs. The *why* lives in [`docs/idea/`](docs/idea/README.md); each body of work is a plan with results under [`docs/plans/`](docs/plans/).
 
 Scheduled checkups, briefs in [`.dz/schedules/`](.dz/schedules/), every Monday: `release-due` judges the weekly release; `maintain` lands the week's upkeep (tmux rig, tool pins, docs truth) in one pull request.
 

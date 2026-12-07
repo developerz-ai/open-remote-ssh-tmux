@@ -61,8 +61,10 @@ grep -E '^  tmux-' test/rig/compose.yml          # the matrix: one service per v
      `gh api repos/tmux/tmux/releases/tags/<V> --jq '.assets[] | select(.name == "tmux-<V>.tar.gz") | .digest'`
      and `curl -fsSL https://github.com/tmux/tmux/releases/download/<V>/tmux-<V>.tar.gz | sha256sum`.
      They must match; if the asset has no digest, the download's hash alone is used and the PR says so.
-  2. `matrix.tmux` of the `tmux-rig` job in **both** `.github/workflows/ci-pr.yml` and
-     `.github/workflows/ci-main.yml`, kept identical.
+  2. Add the new release to `matrix.tmux` of the `tmux-rig` job in
+     `.github/workflows/ci-main.yml` (the full matrix). `.github/workflows/ci-pr.yml` keeps only the
+     oldest and newest versions (today 2.6 and 3.8); a letter release replaces that version in both
+     matrices. Never make the two matrices identical.
   3. Every prose list of rig versions: `git grep -n -F '3.5a, 3.8' -- CLAUDE.md README.md docs/idea`
      (substitute the current last two versions) and the README `tmux-… tested` badge.
   4. Read the release's `CHANGES` (`https://github.com/tmux/tmux/blob/<V>/CHANGES`). If it fixes a
@@ -78,8 +80,9 @@ grep -E '^  tmux-' test/rig/compose.yml          # the matrix: one service per v
 Dependabot covers npm, GitHub Actions and the rig's Docker base image weekly. These pins it does not:
 
 - **zizmor:** `git grep -n -E 'zizmor==|ZIZMOR_VERSION' -- ':!*.md'` lists every pin (the `package.json`
-  scripts, `.lintstagedrc.yml`, `.github/workflows/audit.yml` and the tests that hold them equal;
-  `CONTRIBUTING.md` quotes the version in prose). Latest:
+  scripts, `.lintstagedrc.yml` and `.github/workflows/audit.yml`; `CONTRIBUTING.md` quotes the version
+  in prose). `test/lint-staged.test.ts` asserts that the scheduled `ZIZMOR_VERSION` equals the local
+  pin in `package.json` and `.lintstagedrc.yml`, so changing one alone fails that test. Latest:
   `gh api repos/zizmorcore/zizmor/releases/latest --jq '.tag_name, .published_at'`. Behind by a release at least
   7 days old (the repo's cooldown, `update:ci`): bump every pin and the prose in one commit, then run
   `npm run ci:lint`. New findings on our workflows are fixed in the same PR (`npm run ci:lint:fix`

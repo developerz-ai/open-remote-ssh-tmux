@@ -62,7 +62,7 @@ explicitly rather than shipping a leaky abstraction.
 
 ## Architecture — one responsibility per module (SRP)
 
-The codebase is roughly 10k lines of TypeScript (`src/`, plus ~0.6k lines of
+The codebase is roughly 11k lines of TypeScript (`src/`, plus ~0.6k lines of
 remote install scripts) and is organised by responsibility. Preserve that; each file below owns exactly one concern.
 
 | File | Single responsibility |
@@ -179,13 +179,16 @@ first checks the environment (`bin/lib/preflight.sh`): it fails fast with "run b
 first" when `node_modules` is missing, and warns when the Node major is not `.nvmrc`'s
 or the lockfile is newer than the install.
 
-**CI gates** (`.github/workflows/`): every PR and push to `main` — Markdown-only changes
-included, since the docs have drift tests — runs build,
-the unit tests under coverage thresholds (`npm run test:coverage`) plus the unit
-tests on Windows and macOS, `lint:package` (fixpack, must leave `package.json`
-unchanged), `npm run lint` (zero warnings, typed rules), commitlint, a `package` job that builds the `.vsix` and checks
-its contents against `.vscodeignore`, and the tmux rig as one job per tmux
-version. A new push to a PR cancels its superseded run; every job has a
+**CI gates** (`.github/workflows/`): every PR and push to `main`, Markdown-only changes
+included since the docs have drift tests, runs `check` (build, the unit tests under
+coverage thresholds via `npm run test:coverage`, `lint:package` (fixpack, must leave
+`package.json` unchanged), `npm run lint` (zero warnings, typed rules) and commitlint),
+`package` (builds the `.vsix` and checks its contents against `.vscodeignore`), and
+`tmux-rig` (one job per tmux version). Scope differs by trigger: PRs (`ci-pr.yml`) run
+Linux only, with the oldest and newest tmux (2.6 and 3.8), and have no cross-platform
+unit job; a push to `main` (`ci-main.yml`) runs the full tmux matrix
+(2.6, 3.0a, 3.4, 3.5a, 3.8) plus `unit-os` (Windows and macOS unit tests). A new
+push to a PR cancels its superseded run; every job has a
 `timeout-minutes`; the PR/main jobs restore the npm cache, the release workflows never
 do. `publish.yml` runs on a `v*` tag only, refuses a tag that is not
 `v` + the `package.json` version, and re-runs build, test and lint before it

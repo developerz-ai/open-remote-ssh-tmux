@@ -121,18 +121,17 @@ describe.runIf(process.platform === 'linux')('staged tooling', () => {
         expect(manifest.scripts['ci:lint:fix']).toBe(`${zizmor} . --fix=all`);
     });
 
-    // Bumping audit.yml's ZIZMOR_VERSION to 1.33.1 is a separate gate-owner change:
-    // the workflow is merge-gate config and cannot be edited from this PR. Pin the
-    // local tools here, and require only that the scheduled audit still declares a
-    // valid pin (test/workflows.test.ts checks that shape) until the gate owner
-    // lands the matching bump.
-    it('pins local zizmor to 1.33.1 while the scheduled audit keeps a valid pin', () => {
+    // A one-sided bump would make the scheduled audit and the hook disagree on
+    // which zizmor rules apply to the same workflows, so compare the pins directly.
+    it('keeps the scheduled audit zizmor pin equal to the local pin', () => {
         const audit = readFileSync(path.join(root, '.github/workflows/audit.yml'), 'utf8');
+        const staged = readFileSync(path.join(root, '.lintstagedrc.yml'), 'utf8');
         const manifest = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
 
         expect(manifest.scripts['ci:lint']).toBe(`${zizmor} .`);
         expect(manifest.scripts['ci:lint:fix']).toBe(`${zizmor} . --fix=all`);
-        expect(/ZIZMOR_VERSION:\s*'?(\d+\.\d+\.\d+)'?/.exec(audit)?.[1]).toBeDefined();
+        expect(staged).toContain(`zizmor==${zizmorVersion}`);
+        expect(/ZIZMOR_VERSION:\s*'?(\d+\.\d+\.\d+)'?/.exec(audit)?.[1]).toBe(zizmorVersion);
     });
 
     // The stubs below are `#!/bin/sh` scripts found on PATH, which Windows cannot execute.

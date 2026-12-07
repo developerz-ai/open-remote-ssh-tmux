@@ -21,7 +21,7 @@ jobs:
       issues: write
     env:
       # Pinned so a new zizmor release (new rules) is a deliberate bump, not a surprise.
-      ZIZMOR_VERSION: '1.31.1'
+      ZIZMOR_VERSION: '1.33.1'
       ISSUE_TITLE: 'Scheduled audit: npm audit / zizmor findings'
     steps:
       - name: Checkout code
