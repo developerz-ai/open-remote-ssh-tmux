@@ -337,6 +337,22 @@ describe('commit-message policy', () => {
     it('still judges a typed merge subject by the type policy', async () => {
         expect((await verdict('fix: repair the commit-message gate (#36)\n')).status).toBe(0);
     }, 30_000);
+
+    it('accepts a 100-character header under header-max-length', async () => {
+        // 100 chars: 'feat: ' (6) + 94 chars of subject = 100
+        const hundredCharHeader = 'feat: ' + 'a'.repeat(94);
+        const result = await verdict(hundredCharHeader + '\n');
+        expect(result.status).toBe(0);
+        expect(result.stdout).not.toContain('[header-max-length]');
+    }, 30_000);
+
+    it('rejects a 101-character header on header-max-length', async () => {
+        // 101 chars: 'feat: ' (6) + 95 chars of subject = 101
+        const hunredOneCharHeader = 'feat: ' + 'a'.repeat(95);
+        const result = await verdict(hunredOneCharHeader + '\n');
+        expect(result.status).toBe(1);
+        expect(result.stdout).toContain('[header-max-length]');
+    }, 30_000);
 });
 
 // The allowed types are written down in three places agents read before committing. Each
