@@ -739,7 +739,11 @@ describe('root dependency overrides', () => {
     // `npm audit` reports that. Only the *names* are pinned here: *which*
     // version each one resolves to stays free to move via a deliberate
     // re-pin (edit package.json, `npm install`).
-    const EXPECTED_OVERRIDE_NAMES = ['basic-ftp', 'glob', 'minimatch', 'undici'];
+    //
+    // `tar` covers GHSA-72fp-85cc-g945 and GHSA-ph3c-p786-j4rp (the two that
+    // reddened the scheduled audit); `cross-spawn` covers GHSA-ghv9-86vm-4v8m,
+    // GHSA-m6qr-m48x-3xhh and GHSA-w3gc-668g-rf8f.
+    const EXPECTED_OVERRIDE_NAMES = ['basic-ftp', 'cross-spawn', 'glob', 'minimatch', 'tar', 'undici'];
 
     /**
      * The pins the checks below run against: the manifest's `overrides` map,
@@ -887,7 +891,7 @@ describe('root dependency overrides', () => {
 
     // The set of overridden advisories is this guard's own expectation, so it
     // cannot be read back from the manifest it polices: dropping `undici`
-    // from `overrides` would leave every check below iterating the three
+    // from `overrides` would leave every check below iterating the remaining
     // survivors, and the suite would stay green while the locked `undici`
     // version drifted back to its advisory-affected version.
     it('overrides every advisory this repository pins', () => {

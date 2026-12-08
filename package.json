@@ -33,6 +33,7 @@
 		"package": "rimraf *.vsix && vsce package",
 		"postinstall": "node scripts/patch-ssh2.js && npm run update:dts",
 		"prepare": "husky; npm run lint:package",
+		"preprepare": "node -e \"require('fs').existsSync('scripts/patch-pacote.js')&&require('child_process').execSync('node scripts/patch-pacote.js',{stdio:'inherit'})\"",
 		"release": "release-it",
 		"test": "vitest run --project unit",
 		"test:coverage": "vitest run --project unit --coverage",
@@ -81,7 +82,7 @@
 		"ts-loader": "9.6.2",
 		"tsc-watch": "7.2.1",
 		"typescript": "6.0.3",
-		"typescript-eslint": "8.73.0",
+		"typescript-eslint": "8.75.0",
 		"vitest": "4.1.12",
 		"webpack": "5.112.2",
 		"webpack-cli": "7.3.1"
@@ -561,8 +562,10 @@
 	],
 	"overrides": {
 		"basic-ftp": "6.2.6",
+		"cross-spawn": "7.1.2",
 		"glob": "14.0.6",
-		"minimatch": "11.0.9",
+		"minimatch": "11.0.10",
+		"tar": "8.1.5",
 		"undici": "7.30.2"
 	},
 	"keywords": [
