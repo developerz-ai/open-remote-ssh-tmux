@@ -33,7 +33,7 @@ describe('connectDestination', () => {
     it('retries a transient failure of the first resolve until it connects', async () => {
         const connection = flaky(2);
         const onRetry = vi.fn();
-        const connected = connectDestination(connection, { resolveAttempt: 1, proxied: false, onRetry });
+        const connected = connectDestination(connection, { resolveAttempt: 1, proxied: false, onRetry, isCurrent: () => true });
         await vi.advanceTimersByTimeAsync(3000);
         await expect(connected).resolves.toBeUndefined();
         expect(connection.connect).toHaveBeenCalledTimes(3);
@@ -42,21 +42,32 @@ describe('connectDestination', () => {
 
     it('leaves a reconnect to VS Code\'s own retry', async () => {
         const connection = flaky(1);
-        await expect(connectDestination(connection, { resolveAttempt: 2, proxied: false, onRetry: vi.fn() })).rejects.toBeDefined();
+        await expect(connectDestination(connection, { resolveAttempt: 2, proxied: false, onRetry: vi.fn(), isCurrent: () => true })).rejects.toBeDefined();
         expect(connection.connect).toHaveBeenCalledTimes(1);
     });
 
     it('does not retry a proxied connect: its stream is spent', async () => {
         const connection = flaky(1);
-        await expect(connectDestination(connection, { resolveAttempt: 1, proxied: true, onRetry: vi.fn() })).rejects.toBeDefined();
+        await expect(connectDestination(connection, { resolveAttempt: 1, proxied: true, onRetry: vi.fn(), isCurrent: () => true })).rejects.toBeDefined();
         expect(connection.connect).toHaveBeenCalledTimes(1);
     });
 
     it('gives up within the budget when the host stays unreachable', async () => {
         const connection = flaky(Infinity);
-        const connected = connectDestination(connection, { resolveAttempt: 1, proxied: false, onRetry: vi.fn() });
+        const connected = connectDestination(connection, { resolveAttempt: 1, proxied: false, onRetry: vi.fn(), isCurrent: () => true });
         const assertion = expect(connected).rejects.toBeDefined();
         await vi.advanceTimersByTimeAsync(120_000);
         await assertion;
+    });
+
+    it('never re-dials a connection the resolver has released', async () => {
+        const connection = flaky(Infinity);
+        let current = true;
+        const connected = connectDestination(connection, { resolveAttempt: 1, proxied: false, onRetry: vi.fn(), isCurrent: () => current });
+        const assertion = expect(connected).rejects.toBeDefined();
+        current = false; // teardownPreviousAttempt dropped it
+        await vi.advanceTimersByTimeAsync(60_000);
+        await assertion;
+        expect(connection.connect).toHaveBeenCalledTimes(1);
     });
 });

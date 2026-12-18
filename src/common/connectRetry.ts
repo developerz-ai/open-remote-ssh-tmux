@@ -37,6 +37,10 @@ export interface RetryOptions {
     readonly budgetMs: number;
     /** Told about each failure that will be retried, and how long until the next try. */
     readonly onRetry?: (err: unknown, delayMs: number) => void;
+    /** Whether the caller still owns what `attempt` dials. Checked before every retry, after
+     * the wait: once the owner has released it (closed and dropped), retrying would re-open a
+     * resource nobody will ever release, so the last error is rethrown instead. */
+    readonly isCurrent?: () => boolean;
 }
 
 const FIRST_DELAY_MS = 1000;
@@ -57,8 +61,14 @@ export async function retryTransient<T>(attempt: () => Promise<T>, options: Retr
             if (!isTransientConnectError(err) || Date.now() - started + delayMs > options.budgetMs) {
                 throw err;
             }
+            if (options.isCurrent?.() === false) {
+                throw err;
+            }
             options.onRetry?.(err, delayMs);
             await new Promise(resolve => setTimeout(resolve, delayMs));
+            if (options.isCurrent?.() === false) {
+                throw err;
+            }
             delayMs = Math.min(delayMs * 2, MAX_DELAY_MS);
         }
     }

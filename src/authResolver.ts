@@ -602,12 +602,22 @@ const FIRST_CONNECT_RETRY_BUDGET_MS = 60_000;
  */
 export function connectDestination(
     connection: { connect(): Promise<unknown> },
-    options: { resolveAttempt: number; proxied: boolean; onRetry: (err: unknown, delayMs: number) => void },
+    options: {
+        resolveAttempt: number;
+        proxied: boolean;
+        onRetry: (err: unknown, delayMs: number) => void;
+        /** False once the resolver released `connection` (a newer attempt, dispose): never re-dial it. */
+        isCurrent: () => boolean;
+    },
 ): Promise<unknown> {
     if (options.resolveAttempt !== 1 || options.proxied) {
         return connection.connect();
     }
-    return retryTransient(() => connection.connect(), { budgetMs: FIRST_CONNECT_RETRY_BUDGET_MS, onRetry: options.onRetry });
+    return retryTransient(() => connection.connect(), {
+        budgetMs: FIRST_CONNECT_RETRY_BUDGET_MS,
+        onRetry: options.onRetry,
+        isCurrent: options.isCurrent,
+    });
 }
 
 /**
@@ -962,9 +972,11 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                     authHandler: (arg0, arg1, arg2) => (sshAuthHandler(arg0, arg1, arg2 as NextAuth), undefined),
                 });
                 // Fork: retried on a window's first resolve (see `connectDestination`).
-                await connectDestination(this.sshConnection, {
+                const destination = this.sshConnection;
+                await connectDestination(destination, {
                     resolveAttempt: context.resolveAttempt,
                     proxied: proxyStream !== undefined,
+                    isCurrent: () => this.sshConnection === destination,
                     onRetry: (err, delayMs) => this.logger.info(`SSH connect failed (${err instanceof Error ? err.message || err.name : String(err)}), retrying in ${delayMs / 1000}s`),
                 });
 

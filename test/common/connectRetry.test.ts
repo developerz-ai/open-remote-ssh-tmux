@@ -100,4 +100,20 @@ describe('retryTransient', () => {
         await assertion;
         expect(Math.max(...onRetry.mock.calls.map(call => call[1] as number))).toBe(5000);
     });
+
+    // RAII: the resolver tears an attempt down (a newer resolve, dispose) by closing its
+    // connection and dropping it. A retry still sleeping must not dial that connection again:
+    // `close()` resets it, so the retry would re-open an authenticated link nobody owns.
+    it('stops retrying once the owner no longer wants the result', async () => {
+        const last = transient();
+        const attempt = vi.fn().mockRejectedValue(last);
+        let owned = true;
+        const result = retryTransient(attempt, { budgetMs: 60_000, isCurrent: () => owned });
+        const assertion = expect(result).rejects.toBe(last);
+        await vi.advanceTimersByTimeAsync(500);
+        owned = false; // released mid-wait
+        await vi.advanceTimersByTimeAsync(60_000);
+        await assertion;
+        expect(attempt).toHaveBeenCalledTimes(1);
+    });
 });
