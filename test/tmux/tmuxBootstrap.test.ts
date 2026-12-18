@@ -13,10 +13,13 @@ import { LIFETIME_PROBE_COMMAND, parseLifetimeFacts, PROBE_DEADLINE_MS, probeLif
  * on the remote via a shell; this is security-relevant surface). Wrapped in
  * `sh -c '…'` so it runs under POSIX sh even when the remote login shell is
  * csh/tcsh (which choke on `command -v` and POSIX `&&`). */
-const PROBE_COMMAND = `sh -c 'd="\${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"; [ -S "$d/default" ] || `
-    + `{ pgrep -U "$(id -u)" -x "tmux: server" >/dev/null 2>&1 && mkdir -p "$d" && chmod 700 "$d" `
-    + `&& pkill -USR1 -U "$(id -u)" -x "tmux: server" && i=0 && until [ -S "$d/default" ] || [ $i -ge 20 ]; `
-    + `do sleep 0.1; i=$((i+1)); done; [ -S "$d/default" ] && echo orst-socket-recovered; }; command -v tmux && tmux -V'`;
+const PROBE_COMMAND = 'sh -c \'d="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"; s="$d/default"; [ -S "$s" ] || { p=; n=0; '
+    + 'for i in $(awk -v s="$s" "BEGIN { gsub(\\"/+\\", \\"/\\", s) } { p = \\$NF; gsub(\\"/+\\", \\"/\\", p) } \\$4 == \\"00010000\\" && p == s {print \\$7}" /proc/net/unix 2>/dev/null); do '
+    + 'for q in $(pgrep -U "$(id -u)" -x "tmux: server" 2>/dev/null); do '
+    + 'ls -l "/proc/$q/fd" 2>/dev/null | grep -q "socket:\\[$i\\]" && p=$q && n=$((n+1)); done; done; '
+    + '[ "$n" = 1 ] && { [ -d "$d" ] || mkdir -m 700 "$d"; } && kill -USR1 "$p" && k=0 '
+    + '&& until [ -S "$s" ] || [ $k -ge 20 ]; do sleep 0.1; k=$((k+1)); done; '
+    + '[ -S "$s" ] && echo orst-socket-recovered; }; command -v tmux && tmux -V\'';
 
 /** A canned exec that resolves with the given stdout (stderr empty). */
 const execWith = (stdout: string) => vi.fn(async () => ({ stdout, stderr: '' }));
@@ -51,10 +54,14 @@ describe('probeTmux — available', () => {
 // tmux's documented recovery is SIGUSR1: the server recreates its socket. The probe is the
 // first tmux command of every connect, so it does that before anything else asks tmux.
 describe('probeTmux — lost server socket', () => {
-    it('recreates the socket only when it is missing and a server of this user is alive', () => {
-        expect(PROBE_COMMAND).toContain('[ -S "$d/default" ] ||');
-        expect(PROBE_COMMAND).toContain('pgrep -U "$(id -u)" -x "tmux: server"');
-        expect(PROBE_COMMAND).toContain('pkill -USR1 -U "$(id -u)" -x "tmux: server"');
+    it('signals only the one server listening on the missing default socket, never chmod-ing a directory', () => {
+        expect(PROBE_COMMAND).toContain('[ -S "$s" ] ||');
+        expect(PROBE_COMMAND).toContain('/proc/net/unix');
+        expect(PROBE_COMMAND).toContain('[ "$n" = 1 ] &&');
+        expect(PROBE_COMMAND).toContain('kill -USR1 "$p"');
+        expect(PROBE_COMMAND).not.toContain('pkill');
+        expect(PROBE_COMMAND).not.toContain('chmod');
+        expect(PROBE_COMMAND).not.toContain('mkdir -p');
     });
 
     it('stays one line with no history-expansion character, so csh login shells accept it', () => {

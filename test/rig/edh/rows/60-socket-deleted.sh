@@ -14,13 +14,13 @@ pid=$(rsh 'cat /tmp/edh-r60.pid')
 server=$(rsh "pgrep -U \$(id -u) -x 'tmux: server'")
 
 close_window "${EDH_PC}"
-wait_until "VSCodium exited" 30 '! codium_running "${EDH_PC}"' || true
+wait_until "VSCodium exited" 30 '! codium_running "${EDH_PC}"' || exit 1
 rsh 'rm -rf "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"'
 expect "the session is unreachable once its socket is gone" '[[ $(session_count) -eq 0 ]]'
 
 connect "${EDH_PC}" 2 || exit 1
-wait_sessions_attached 1 60 || true
-wait_stable 5 60 || true
+wait_sessions_attached 1 60 || exit 1
+wait_stable 5 60 || exit 1
 dump_remote
 expect "the connect restored the socket" '[[ $(log_count "${EDH_PC}" "restored the tmux server socket") -ge 1 ]]'
 expect "same session after reopen" '[[ "$(sessions | awk "{print \$1, \$3}")" == "${name} ${created}" ]]'

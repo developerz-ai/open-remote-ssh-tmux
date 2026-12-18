@@ -43,12 +43,19 @@ describeRig('probeTmux restores a deleted server socket (real tmux)', target => 
         rig = await RigSession.open(target, WORKERS.socketRecovery);
     });
 
-    beforeEach(async () => {
+    /** Every tmux server of this user, reachable or not: `kill-server` alone cannot reach one
+     * whose socket a test deleted. */
+    async function killAllServers(): Promise<void> {
         await rig.resetTmux();
-    });
+        await rig.run('pkill -KILL -U "$(id -u)" -x "tmux: server"; rm -rf "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"; true');
+    }
+
+    const serverPids = async () => (await rig.ok('pgrep -U "$(id -u)" -x "tmux: server" | sort | tr "\\n" " "')).trim();
+
+    beforeEach(killAllServers);
 
     afterAll(async () => {
-        await rig.resetTmux();
+        await killAllServers();
         await rig.close();
     });
 
@@ -72,6 +79,33 @@ describeRig('probeTmux restores a deleted server socket (real tmux)', target => 
 
         expect(capability).toEqual({ available: true, version: target.version, path: RIG_TMUX });
         expect(await rig.sessionNames()).toEqual([]);
+    });
+
+    it('a server on another socket (-L) is never signalled', async () => {
+        expect((await rig.tmux('-L', 'named', 'new-session', '-d', '-s', 'n')).code).toBe(0);
+        const inode = () => rig.ok('stat -c %i "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/named"');
+        const before = await inode();
+
+        const capability = await probeTmux(rig.rawExec, 'linux');
+
+        expect(capability).not.toHaveProperty('socketRecovered');
+        // SIGUSR1 would have recreated the named socket: a new inode.
+        expect(await inode()).toBe(before);
+    });
+
+    it('two servers claiming the deleted path: neither is signalled', async () => {
+        expect((await rig.tmux('new-session', '-d', '-s', 'first')).code).toBe(0);
+        await rig.run('rm -rf "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"');
+        expect((await rig.tmux('new-session', '-d', '-s', 'second')).code).toBe(0);
+        await rig.run('rm -rf "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"');
+        const pids = await serverPids();
+        expect(pids.split(' ')).toHaveLength(2);
+
+        const capability = await probeTmux(rig.rawExec, 'linux');
+
+        expect(capability).not.toHaveProperty('socketRecovered');
+        expect(await rig.sessionNames()).toEqual([]);
+        expect(await serverPids()).toBe(pids);
     });
 
     it('a server that still has its socket is left alone', async () => {
