@@ -164,6 +164,16 @@ Co-authored-by: developerz-ai[bot] <286432749+developerz-ai[bot]@users.noreply.g
 // The same exemption now covers typed squash subjects.
 const PR_93_SQUASH_MESSAGE = `chore: Update zizmor pins to 1.33.1 (#93)`;
 
+// The verbatim subject of PR #98's squash-merge that pushed main and failed the
+// 'Lint commit' step of CI run 50287396333 with exit code 1:
+//
+//   x   header must not be longer than 100 characters, current length is 102 [header-max-length]
+//
+// It is a typed subject, so the untyped-squash `ignores` entry does not apply.
+// GitHub copies the PR title verbatim into a squash subject, so a reviewed title
+// may legitimately be longer than the default 100-character header limit.
+const PR_98_SQUASH_MESSAGE = `fix: restoring several remotes at once — no orphaned terminals, no broken first connect (v1.5.1) (#98)`;
+
 // The message the platform's follow-up lane writes when it lands this round's
 // changes on a pull request branch:
 //
@@ -350,6 +360,24 @@ describe('commit-message policy', () => {
         // 101 chars: 'feat: ' (6) + 95 chars of subject = 101
         const hunredOneCharHeader = 'feat: ' + 'a'.repeat(95);
         const result = await verdict(hunredOneCharHeader + '\n');
+        expect(result.status).toBe(1);
+        expect(result.stdout).toContain('[header-max-length]');
+    }, 30_000);
+
+    // Regression for CI run 50287396333: a typed squash subject copied from the
+    // PR title is 102 chars and failed the main push check's 'Lint commit' step.
+    it('accepts PR #98\'s 102-character typed squash subject that failed the Lint commit step of run 50287396333', async () => {
+        expect(PR_98_SQUASH_MESSAGE.length).toBe(102);
+        const result = await verdict(PR_98_SQUASH_MESSAGE + '\n\n## Summary\n\nbody line\n');
+        expect(result.stdout).not.toContain('[header-max-length]');
+        expect(result.status).toBe(0);
+    }, 30_000);
+
+    // The waiver is tied to the squash PR reference, not to typing alone: a
+    // long typed header without "(#n)" is an ordinary commit and must still
+    // be rejected (the 101-character case above pins that).
+    it('rejects a 102-character typed header without a PR reference on header-max-length', async () => {
+        const result = await verdict('fix: ' + 'a'.repeat(97) + '\n');
         expect(result.status).toBe(1);
         expect(result.stdout).toContain('[header-max-length]');
     }, 30_000);

@@ -14,7 +14,10 @@
 //     the PR title and appends the PR number, so the subject reads "Ensure
 //     staged checks run reliably (#35)" or a typed subject like "chore: Update
 //     zizmor pins to 1.33.1 (#93)". Untyped squash subjects need an exemption;
-//     typed subjects only waive subject-case and retain all other rules.
+//     typed subjects waive subject-case and (for long ones) header-max-length,
+//     and retain all other rules. Both waivers are needed because GitHub copies
+//     the reviewed PR title verbatim into a squash subject: it may be prose-cased
+//     and longer than the default 100-character header limit.
 //
 // Nothing else is exempt. In particular there is NO exemption for the automated
 // "land" commits the platform's follow-up lane writes on a pull request branch
@@ -56,6 +59,17 @@ module.exports = {
                 }
                 const { default: rules } = await import('@commitlint/rules');
                 return rules['subject-case'](parsed, when, value);
+            },
+            // A squash subject is the reviewed PR title plus "(#n)", so its
+            // length is not the author's choice at commit time. Waive only for
+            // typed squash headers; every other header keeps the default limit.
+            'header-max-length': async (parsed, when, value) => {
+                const header = parsed.header.trim();
+                if (PR_REFERENCE.test(header) && CONVENTIONAL_HEADER.test(header)) {
+                    return [true];
+                }
+                const { default: rules } = await import('@commitlint/rules');
+                return rules['header-max-length'](parsed, when, value);
             },
         },
     }],
