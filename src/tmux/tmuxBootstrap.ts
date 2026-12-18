@@ -56,7 +56,8 @@ const SOCKET_RECOVERED_MARKER = 'orst-socket-recovered';
  *
  * Only when the default socket is missing, and only to the ONE `tmux: server` of this user
  * still listening on exactly that path — found by the listening inode in `/proc/net/unix`
- * (an unlinked socket keeps its path there; the whole path, every space kept, compared with
+ * (an unlinked socket keeps its path there; the whole path, every space kept (read through `ENVIRON`: `-v` would decode
+ * backslash escapes), compared with
  * repeated slashes collapsed — tmux 3.0a binds `/tmp//tmux-<uid>/default`) and that server's
  * own fds. The socket is re-checked just before the signal, so a server another window started
  * in between is not displaced (what is left is a window of microseconds, not a round-trip). Never a server of
@@ -67,7 +68,7 @@ const SOCKET_RECOVERED_MARKER = 'orst-socket-recovered';
  * login shell rejects newlines and history-expands `!`. Linux-only by design (`/proc`);
  * elsewhere it finds no server and does nothing. */
 const SOCKET_RECOVERY = 'd="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"; s="$d/default"; [ -S "$s" ] || { p=; r=; n=0; '
-    + 'for i in $(awk -v s="$s" "BEGIN { gsub(\\"/+\\", \\"/\\", s) } NF >= 8 { p = \\$0; sub(\\"^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ \\", \\"\\", p); gsub(\\"/+\\", \\"/\\", p) } NF >= 8 && \\$4 == \\"00010000\\" && p == s {print \\$7}" /proc/net/unix 2>/dev/null); do '
+    + 'for i in $(S="$s" awk "BEGIN { s = ENVIRON[\\"S\\"]; gsub(\\"/+\\", \\"/\\", s) } NF >= 8 { p = \\$0; sub(\\"^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ \\", \\"\\", p); gsub(\\"/+\\", \\"/\\", p) } NF >= 8 && \\$4 == \\"00010000\\" && p == s {print \\$7}" /proc/net/unix 2>/dev/null); do '
     + 'for q in $(pgrep -U "$(id -u)" -x "tmux: server" 2>/dev/null); do '
     + 'ls -l "/proc/$q/fd" 2>/dev/null | grep -q "socket:\\[$i\\]" && p=$q && n=$((n+1)); done; done; '
     + '[ "$n" = 1 ] && { [ -d "$d" ] || mkdir -m 700 "$d" || [ -d "$d" ]; } && { [ -S "$s" ] || { kill -USR1 "$p" && r=1; }; } && k=0 '
