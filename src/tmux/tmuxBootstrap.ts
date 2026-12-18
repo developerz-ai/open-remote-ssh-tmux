@@ -56,21 +56,23 @@ const SOCKET_RECOVERED_MARKER = 'orst-socket-recovered';
  *
  * Only when the default socket is missing, and only to the ONE `tmux: server` of this user
  * still listening on exactly that path — found by the listening inode in `/proc/net/unix`
- * (an unlinked socket keeps its path there; repeated slashes collapsed — tmux 3.0a binds
- * `/tmp//tmux-<uid>/default`) and that server's own fds. Never a server of
+ * (an unlinked socket keeps its path there; the whole path, spaces included, compared with
+ * repeated slashes collapsed — tmux 3.0a binds `/tmp//tmux-<uid>/default`) and that server's
+ * own fds. The socket is re-checked just before the signal, so a server another window started
+ * in between is not displaced (what is left is a window of microseconds, not a round-trip). Never a server of
  * another `-L`/`-S` socket, and nothing at all when two servers claim the path (each was
  * started after an earlier deletion; which one the user wants is not ours to guess). The
  * directory is created (0700) only when missing — an existing one, a symlink included, is
  * never chmod-ed. Prints a marker only once the socket is back. One line without `!`: a csh
  * login shell rejects newlines and history-expands `!`. Linux-only by design (`/proc`);
  * elsewhere it finds no server and does nothing. */
-const SOCKET_RECOVERY = 'd="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"; s="$d/default"; [ -S "$s" ] || { p=; n=0; '
-    + 'for i in $(awk -v s="$s" "BEGIN { gsub(\\"/+\\", \\"/\\", s) } { p = \\$NF; gsub(\\"/+\\", \\"/\\", p) } \\$4 == \\"00010000\\" && p == s {print \\$7}" /proc/net/unix 2>/dev/null); do '
+const SOCKET_RECOVERY = 'd="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"; s="$d/default"; [ -S "$s" ] || { p=; r=; n=0; '
+    + 'for i in $(awk -v s="$s" "BEGIN { gsub(\\"/+\\", \\"/\\", s) } NF >= 8 { p = \\$8; for (j = 9; j <= NF; j++) p = p \\" \\" \\$j; gsub(\\"/+\\", \\"/\\", p) } NF >= 8 && \\$4 == \\"00010000\\" && p == s {print \\$7}" /proc/net/unix 2>/dev/null); do '
     + 'for q in $(pgrep -U "$(id -u)" -x "tmux: server" 2>/dev/null); do '
     + 'ls -l "/proc/$q/fd" 2>/dev/null | grep -q "socket:\\[$i\\]" && p=$q && n=$((n+1)); done; done; '
-    + '[ "$n" = 1 ] && { [ -d "$d" ] || mkdir -m 700 "$d"; } && kill -USR1 "$p" && k=0 '
+    + '[ "$n" = 1 ] && { [ -d "$d" ] || mkdir -m 700 "$d"; } && { [ -S "$s" ] || { kill -USR1 "$p" && r=1; }; } && k=0 '
     + '&& until [ -S "$s" ] || [ $k -ge 20 ]; do sleep 0.1; k=$((k+1)); done; '
-    + `[ -S "$s" ] && echo ${SOCKET_RECOVERED_MARKER}; }`;
+    + `[ "$r" = 1 ] && [ -S "$s" ] && echo ${SOCKET_RECOVERED_MARKER}; }`;
 
 /** Exact remote command: restore a lost server socket ({@link SOCKET_RECOVERY}), resolve
  * the binary, then print its version. Wrapped in

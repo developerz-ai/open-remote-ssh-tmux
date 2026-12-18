@@ -93,6 +93,35 @@ describeRig('probeTmux restores a deleted server socket (real tmux)', target => 
         expect(await inode()).toBe(before);
     });
 
+    it('a TMUX_TMPDIR with a space in it is recovered too', async () => {
+        const tmpdir = '/tmp/orst sockets';
+        const withTmpdir = (command: string) => rig.rawExec(`env TMUX_TMPDIR='${tmpdir}' ${command}`);
+        await rig.run(`mkdir -p '${tmpdir}' && TMUX_TMPDIR='${tmpdir}' ${RIG_TMUX} new-session -d -s kept`);
+        await rig.run(`rm -rf '${tmpdir}'/tmux-$(id -u)`);
+
+        const capability = await probeTmux(withTmpdir, 'linux');
+
+        expect(capability).toEqual({ available: true, version: target.version, path: RIG_TMUX, socketRecovered: true });
+        expect((await rig.run(`TMUX_TMPDIR='${tmpdir}' ${RIG_TMUX} has-session -t =kept`)).code).toBe(0);
+        await rig.run(`rm -rf '${tmpdir}'`);
+    });
+
+    it('a socket whose path merely ends in the default path is never signalled', async () => {
+        // `<prefix> /tmp/tmux-<uid>/default`: comparing only the last field of /proc/net/unix
+        // would take this server for the one that lost the default socket.
+        const lookalike = await rig.ok('printf %s "/tmp/orst x /tmp/tmux-$(id -u)/default"');
+        await rig.run(`mkdir -p "$(dirname '${lookalike}')"`);
+        expect((await rig.tmux('-S', lookalike, 'new-session', '-d', '-s', 'l')).code).toBe(0);
+        const inode = () => rig.ok(`stat -c %i '${lookalike}'`);
+        const before = await inode();
+
+        const capability = await probeTmux(rig.rawExec, 'linux');
+
+        expect(capability).not.toHaveProperty('socketRecovered');
+        expect(await inode()).toBe(before);
+        await rig.run('rm -rf "/tmp/orst x"');
+    });
+
     it('two servers claiming the deleted path: neither is signalled', async () => {
         expect((await rig.tmux('new-session', '-d', '-s', 'first')).code).toBe(0);
         await rig.run('rm -rf "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"');
