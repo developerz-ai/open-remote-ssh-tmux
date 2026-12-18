@@ -4,6 +4,7 @@ One file per release in [`docs/changelog/`](docs/changelog/), newest first. Rele
 1.0.0 are upstream [open-remote-ssh](https://github.com/jeanp413/open-remote-ssh)'s, from
 before the fork.
 
+- [1.5.1](docs/changelog/1.5.1.md) — fix: restoring several remotes at once — a deleted tmux socket no longer orphans live terminals; a first connect retries a cold network
 - [1.5.0](docs/changelog/1.5.0.md) — Bug sweep: eight adversarial reviewers, fixes test-first, proven on real tmux 2.6 to 3.8 and in real VSCodium
 - [1.4.2](docs/changelog/1.4.2.md) — fix: the first New Terminal on a first connect over a real-latency link could still be a plain shell
 - [1.4.1](docs/changelog/1.4.1.md) — fix(ci): release `.sha256` files are in `sha256sum -c` format, so the README's verify step works

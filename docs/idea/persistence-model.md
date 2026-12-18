@@ -138,6 +138,16 @@ time set `handOff: ask`.
   `setDefaultProfile` take effect without a reload; `reapOnConnect` and
   `orphanMaxAgeDays` at the next connect.
 
+- **Restoring many remote windows at once.** After the PC wakes, several windows
+  resolve together while the network is still coming up. A window's first connect
+  retries a transient failure (timeout, DNS not answering yet, sshd refusing) for up
+  to 60 s rather than failing on the spot; VS Code itself only retries reconnects.
+- **A deleted tmux socket.** If something removes `/tmp/tmux-<uid>/` while the
+  tmux server runs, the sessions live on but nothing can reach them. The first tmux
+  command of every connect restores the socket (tmux's own `SIGUSR1` recovery), so
+  the window re-attaches instead of pruning its terminals and starting a second
+  server.
+
 ## What tmux does NOT fix (accepted)
 
 - **Seamless roaming.** A network change still drops the SSH link; you reconnect
