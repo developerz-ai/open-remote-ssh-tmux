@@ -1,6 +1,6 @@
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { probeTmux } from '../../src/tmux/tmuxBootstrap';
-import { describeRig, RIG_TMUX, RigSession, SHELL_USERS } from './rig';
+import { describeRig, RIG_TMUX, RigSession, SHELL_USERS, WORKERS } from './rig';
 
 // `probeTmux` against real tmux under every login shell a remote might run. The probe is
 // wrapped in `sh -c` precisely because csh/tcsh lack `command`; fish and zsh differ again
@@ -29,4 +29,57 @@ describeRig('probeTmux (real tmux, every login shell)', target => {
             expect(capability).toEqual({ available: true, version: target.version, path: RIG_TMUX });
         });
     }
+});
+
+// A tmux server whose socket was deleted (the whole `/tmp/tmux-<uid>` directory, as on a
+// real host) keeps its sessions but nothing can reach them: without recovery the extension
+// pruned them as dead and started a second server. The probe restores the socket with
+// SIGUSR1. Its own worker: this kills and restarts a tmux server, which must never be one a
+// parallel file is using. The command's quoting under every login shell is the block above.
+describeRig('probeTmux restores a deleted server socket (real tmux)', target => {
+    let rig: RigSession;
+
+    beforeAll(async () => {
+        rig = await RigSession.open(target, WORKERS.socketRecovery);
+    });
+
+    beforeEach(async () => {
+        await rig.resetTmux();
+    });
+
+    afterAll(async () => {
+        await rig.resetTmux();
+        await rig.close();
+    });
+
+    it('the same server and its session are reachable again', async () => {
+        expect((await rig.tmux('new-session', '-d', '-s', 'kept')).code).toBe(0);
+        const serverPid = (await rig.tmux('display-message', '-p', '#{pid}')).stdout.trim();
+        await rig.run('rm -rf "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"');
+        expect((await rig.tmux('has-session', '-t', '=kept')).code).not.toBe(0);
+
+        const capability = await probeTmux(rig.rawExec, 'linux');
+
+        expect(capability).toEqual({ available: true, version: target.version, path: RIG_TMUX, socketRecovered: true });
+        expect((await rig.tmux('has-session', '-t', '=kept')).code).toBe(0);
+        expect((await rig.tmux('display-message', '-p', '#{pid}')).stdout.trim()).toBe(serverPid);
+    });
+
+    it('nothing to recover when no server runs', async () => {
+        await rig.run('rm -rf "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"');
+
+        const capability = await probeTmux(rig.rawExec, 'linux');
+
+        expect(capability).toEqual({ available: true, version: target.version, path: RIG_TMUX });
+        expect(await rig.sessionNames()).toEqual([]);
+    });
+
+    it('a server that still has its socket is left alone', async () => {
+        expect((await rig.tmux('new-session', '-d', '-s', 'kept')).code).toBe(0);
+
+        const capability = await probeTmux(rig.rawExec, 'linux');
+
+        expect(capability).toEqual({ available: true, version: target.version, path: RIG_TMUX });
+        expect(await rig.sessionNames()).toEqual(['kept']);
+    });
 });

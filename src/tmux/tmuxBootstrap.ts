@@ -39,17 +39,39 @@ export interface TmuxCapability {
     readonly path?: string;
     /** Why tmux is unavailable. Absent when `available` is true. */
     readonly reason?: TmuxUnavailableReason;
+    /** Present when the probe found this user's tmux server cut off from its deleted socket
+     * and restored it — worth one log line, since it explains sessions that seemed gone. */
+    readonly socketRecovered?: true;
 }
 
-/** Exact remote command: resolve the binary, then print its version. Wrapped in
+/** Printed by the probe when it restored a lost server socket. */
+const SOCKET_RECOVERED_MARKER = 'orst-socket-recovered';
+
+/** Restore the socket of a tmux server that lost it, before anything else asks tmux.
+ * A server whose socket file (or its whole `tmux-<uid>` directory) was deleted keeps every
+ * session alive but unreachable: `tmux ls` then says "no server", the reconcile prunes the
+ * window's sessions as dead and the next terminal starts a SECOND server — the user's live
+ * terminals orphaned, which reads exactly like "it killed them" (seen on a real host).
+ * tmux's documented recovery is SIGUSR1: the server recreates its socket. Only when the
+ * default socket is missing AND a `tmux: server` of this user is running, so a server that
+ * already owns the path is never displaced; prints a marker only once the socket is back.
+ * One line without `!`: a csh login shell rejects newlines and history-expands `!`. */
+const SOCKET_RECOVERY = 'd="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"; [ -S "$d/default" ] || '
+    + '{ pgrep -U "$(id -u)" -x "tmux: server" >/dev/null 2>&1 && mkdir -p "$d" && chmod 700 "$d" '
+    + '&& pkill -USR1 -U "$(id -u)" -x "tmux: server" && i=0 && until [ -S "$d/default" ] || [ $i -ge 20 ]; '
+    + `do sleep 0.1; i=$((i+1)); done; [ -S "$d/default" ] && echo ${SOCKET_RECOVERED_MARKER}; }`;
+
+/** Exact remote command: restore a lost server socket ({@link SOCKET_RECOVERY}), resolve
+ * the binary, then print its version. Wrapped in
  * `sh -c '…'` so it runs under POSIX sh even when the remote login shell is
  * csh/tcsh — those lack a `command` builtin and treat `&&` differently, so the raw
  * form errors and tmux would be silently disabled on those hosts. If tmux is
  * absent, `command -v tmux` exits non-zero and `&&` short-circuits, so no version
  * line is printed — that absence is how we detect "not installed" (the real
  * `SSHConnection#exec` surfaces no exit code, so detection is by parsed stdout). On
- * success stdout is two lines: the resolved path (`command -v`) then `tmux <version>`. */
-const PROBE_COMMAND = `sh -c 'command -v tmux && tmux -V'`;
+ * success stdout is two lines: the resolved path (`command -v`) then `tmux <version>`,
+ * after the recovery marker when a socket was restored. */
+const PROBE_COMMAND = `sh -c '${SOCKET_RECOVERY}; command -v tmux && tmux -V'`;
 
 /** Minimum tmux the session model's options require. Bumping this is a real
  * compatibility decision — keep it as named constants, not inline magic numbers. */
@@ -108,7 +130,13 @@ export async function probeTmux(exec: TmuxExec, platform?: string, deadlineMs = 
     if (!meetsFloor) {
         return { available: false, version, reason: 'too-old' };
     }
-    return path ? { available: true, version, path } : { available: true, version };
+    const capability: TmuxCapability = path ? { available: true, version, path } : { available: true, version };
+    return socketRecovered(stdout) ? { ...capability, socketRecovered: true } : capability;
+}
+
+/** Whether the probe printed {@link SOCKET_RECOVERED_MARKER} on a line of its own. */
+function socketRecovered(stdout: string): boolean {
+    return stdout.split('\n').some(line => line.trim() === SOCKET_RECOVERED_MARKER);
 }
 
 /** Extract the version token `tmux -V` prints (the `<version>` in `tmux <version>`),
