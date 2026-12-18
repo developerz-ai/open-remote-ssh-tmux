@@ -13,7 +13,13 @@ import { LIFETIME_PROBE_COMMAND, parseLifetimeFacts, PROBE_DEADLINE_MS, probeLif
  * on the remote via a shell; this is security-relevant surface). Wrapped in
  * `sh -c '…'` so it runs under POSIX sh even when the remote login shell is
  * csh/tcsh (which choke on `command -v` and POSIX `&&`). */
-const PROBE_COMMAND = `sh -c 'command -v tmux && tmux -V'`;
+const PROBE_COMMAND = 'sh -c \'d="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"; s="$d/default"; [ -S "$s" ] || { p=; r=; n=0; '
+    + 'for i in $(S="$s" awk "BEGIN { s = ENVIRON[\\"S\\"]; gsub(\\"/+\\", \\"/\\", s) } NF >= 8 { p = \\$0; sub(\\"^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ \\", \\"\\", p); gsub(\\"/+\\", \\"/\\", p) } NF >= 8 && \\$4 == \\"00010000\\" && p == s {print \\$7}" /proc/net/unix 2>/dev/null); do '
+    + 'for q in $(pgrep -U "$(id -u)" -x "tmux: server" 2>/dev/null); do '
+    + 'ls -l "/proc/$q/fd" 2>/dev/null | grep -q "socket:\\[$i\\]" && p=$q && n=$((n+1)); done; done; '
+    + '[ "$n" = 1 ] && { [ -d "$d" ] || mkdir -m 700 "$d" || [ -d "$d" ]; } && { [ -S "$s" ] || { kill -USR1 "$p" && r=1; }; } && k=0 '
+    + '&& until [ -S "$s" ] || [ $k -ge 20 ]; do sleep 0.1; k=$((k+1)); done; '
+    + '[ "$r" = 1 ] && [ -S "$s" ] && echo orst-socket-recovered; }; command -v tmux && tmux -V\'';
 
 /** A canned exec that resolves with the given stdout (stderr empty). */
 const execWith = (stdout: string) => vi.fn(async () => ({ stdout, stderr: '' }));
@@ -32,11 +38,44 @@ describe('probeTmux — available', () => {
         expect(await probeTmux(execWith('tmux 3.4'))).toEqual({ available: true, version: '3.4' });
     });
 
-    it('issues exactly `command -v tmux && tmux -V`, once', async () => {
+    it('issues exactly the pinned probe command, once', async () => {
         const exec = execWith('tmux 3.2a');
         await probeTmux(exec);
         expect(exec).toHaveBeenCalledTimes(1);
         expect(exec).toHaveBeenCalledWith(PROBE_COMMAND);
+    });
+});
+
+// A tmux server whose socket file was deleted (seen on a real host: the whole
+// `/tmp/tmux-<uid>` directory vanished while the server ran on) keeps every session alive
+// but unreachable. `tmux ls` then answered "no server", the reconcile pruned the window's
+// sessions as dead, and the next terminal started a SECOND server — the user's running
+// Claude Code sessions were orphaned, which reads exactly like "it killed my terminals".
+// tmux's documented recovery is SIGUSR1: the server recreates its socket. The probe is the
+// first tmux command of every connect, so it does that before anything else asks tmux.
+describe('probeTmux — lost server socket', () => {
+    it('signals only the one server listening on the missing default socket, never chmod-ing a directory', () => {
+        expect(PROBE_COMMAND).toContain('[ -S "$s" ] ||');
+        expect(PROBE_COMMAND).toContain('/proc/net/unix');
+        expect(PROBE_COMMAND).toContain('[ "$n" = 1 ] &&');
+        expect(PROBE_COMMAND).toContain('kill -USR1 "$p"');
+        expect(PROBE_COMMAND).not.toContain('pkill');
+        expect(PROBE_COMMAND).not.toContain('chmod');
+        expect(PROBE_COMMAND).not.toContain('mkdir -p');
+    });
+
+    it('stays one line with no history-expansion character, so csh login shells accept it', () => {
+        expect(PROBE_COMMAND).not.toContain('\n');
+        expect(PROBE_COMMAND).not.toContain('!');
+    });
+
+    it('reports a recovered socket alongside the capability', async () => {
+        const exec = execWith('orst-socket-recovered\n/usr/bin/tmux\ntmux 3.4\n');
+        expect(await probeTmux(exec)).toEqual({ available: true, version: '3.4', path: '/usr/bin/tmux', socketRecovered: true });
+    });
+
+    it('does not report a recovery when no marker was printed', async () => {
+        expect(await probeTmux(execWith('/usr/bin/tmux\ntmux 3.4\n'))).not.toHaveProperty('socketRecovered');
     });
 });
 

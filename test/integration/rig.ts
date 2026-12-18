@@ -49,6 +49,7 @@ export const WORKERS = {
     hardening: 'w5',
     deadlines: 'w6',
     lifecycle: 'w7',
+    socketRecovery: 'w8',
 } as const;
 
 /** Parse `RIG_TARGETS`; empty when the rig is not up. */

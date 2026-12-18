@@ -39,17 +39,53 @@ export interface TmuxCapability {
     readonly path?: string;
     /** Why tmux is unavailable. Absent when `available` is true. */
     readonly reason?: TmuxUnavailableReason;
+    /** Present when the probe found this user's tmux server cut off from its deleted socket
+     * and restored it — worth one log line, since it explains sessions that seemed gone. */
+    readonly socketRecovered?: true;
 }
 
-/** Exact remote command: resolve the binary, then print its version. Wrapped in
+/** Printed by the probe when it restored a lost server socket. */
+const SOCKET_RECOVERED_MARKER = 'orst-socket-recovered';
+
+/** Restore the socket of a tmux server that lost it, before anything else asks tmux.
+ * A server whose socket file (or its whole `tmux-<uid>` directory) was deleted keeps every
+ * session alive but unreachable: `tmux ls` then says "no server", the reconcile prunes the
+ * window's sessions as dead and the next terminal starts a SECOND server — the user's live
+ * terminals orphaned, which reads exactly like "it killed them" (seen on a real host).
+ * tmux's documented recovery is SIGUSR1: the server recreates its socket.
+ *
+ * Only when the default socket is missing, and only to the ONE `tmux: server` of this user
+ * still listening on exactly that path — found by the listening inode in `/proc/net/unix`
+ * (an unlinked socket keeps its path there; the whole path, every space kept (read through `ENVIRON`: `-v` would decode
+ * backslash escapes), compared with
+ * repeated slashes collapsed — tmux 3.0a binds `/tmp//tmux-<uid>/default`) and that server's
+ * own fds. The socket is re-checked just before the signal, so a server another window started
+ * in between is not displaced (what is left is a window of microseconds, not a round-trip). Never a server of
+ * another `-L`/`-S` socket, and nothing at all when two servers claim the path (each was
+ * started after an earlier deletion; which one the user wants is not ours to guess). The
+ * directory is created (0700) only when missing — an existing one, a symlink included, is
+ * never chmod-ed; a concurrent probe that loses that race still re-checks and waits. Prints a marker only once the socket is back. One line without `!`: a csh
+ * login shell rejects newlines and history-expands `!`. Linux-only by design (`/proc`);
+ * elsewhere it finds no server and does nothing. */
+const SOCKET_RECOVERY = 'd="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"; s="$d/default"; [ -S "$s" ] || { p=; r=; n=0; '
+    + 'for i in $(S="$s" awk "BEGIN { s = ENVIRON[\\"S\\"]; gsub(\\"/+\\", \\"/\\", s) } NF >= 8 { p = \\$0; sub(\\"^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ \\", \\"\\", p); gsub(\\"/+\\", \\"/\\", p) } NF >= 8 && \\$4 == \\"00010000\\" && p == s {print \\$7}" /proc/net/unix 2>/dev/null); do '
+    + 'for q in $(pgrep -U "$(id -u)" -x "tmux: server" 2>/dev/null); do '
+    + 'ls -l "/proc/$q/fd" 2>/dev/null | grep -q "socket:\\[$i\\]" && p=$q && n=$((n+1)); done; done; '
+    + '[ "$n" = 1 ] && { [ -d "$d" ] || mkdir -m 700 "$d" || [ -d "$d" ]; } && { [ -S "$s" ] || { kill -USR1 "$p" && r=1; }; } && k=0 '
+    + '&& until [ -S "$s" ] || [ $k -ge 20 ]; do sleep 0.1; k=$((k+1)); done; '
+    + `[ "$r" = 1 ] && [ -S "$s" ] && echo ${SOCKET_RECOVERED_MARKER}; }`;
+
+/** Exact remote command: restore a lost server socket ({@link SOCKET_RECOVERY}), resolve
+ * the binary, then print its version. Wrapped in
  * `sh -c '…'` so it runs under POSIX sh even when the remote login shell is
  * csh/tcsh — those lack a `command` builtin and treat `&&` differently, so the raw
  * form errors and tmux would be silently disabled on those hosts. If tmux is
  * absent, `command -v tmux` exits non-zero and `&&` short-circuits, so no version
  * line is printed — that absence is how we detect "not installed" (the real
  * `SSHConnection#exec` surfaces no exit code, so detection is by parsed stdout). On
- * success stdout is two lines: the resolved path (`command -v`) then `tmux <version>`. */
-const PROBE_COMMAND = `sh -c 'command -v tmux && tmux -V'`;
+ * success stdout is two lines: the resolved path (`command -v`) then `tmux <version>`,
+ * after the recovery marker when a socket was restored. */
+const PROBE_COMMAND = `sh -c '${SOCKET_RECOVERY}; command -v tmux && tmux -V'`;
 
 /** Minimum tmux the session model's options require. Bumping this is a real
  * compatibility decision — keep it as named constants, not inline magic numbers. */
@@ -108,7 +144,13 @@ export async function probeTmux(exec: TmuxExec, platform?: string, deadlineMs = 
     if (!meetsFloor) {
         return { available: false, version, reason: 'too-old' };
     }
-    return path ? { available: true, version, path } : { available: true, version };
+    const capability: TmuxCapability = path ? { available: true, version, path } : { available: true, version };
+    return socketRecovered(stdout) ? { ...capability, socketRecovered: true } : capability;
+}
+
+/** Whether the probe printed {@link SOCKET_RECOVERED_MARKER} on a line of its own. */
+function socketRecovered(stdout: string): boolean {
+    return stdout.split('\n').some(line => line.trim() === SOCKET_RECOVERED_MARKER);
 }
 
 /** Extract the version token `tmux -V` prints (the `<version>` in `tmux <version>`),

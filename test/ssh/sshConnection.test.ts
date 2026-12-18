@@ -371,3 +371,22 @@ describe('addTunnel(): a failed channel open destroys the accepted socket', () =
         await openAndExpectDropped({ remoteSocketPath: '/tmp/x.sock' });
     }, 5000);
 });
+
+// A failed connect stayed cached in `__$connectPromise`, so every later `connect()` on the
+// same instance returned that rejection without trying again — which made retrying a
+// transient first-connect failure (`common/connectRetry.ts`, wired in the resolver)
+// impossible without rebuilding the whole connection config.
+describe('connect(): a failed connect is not cached', () => {
+    it('makes a real new attempt on the next connect()', async () => {
+        const conn = new SSHConnection({ host: 'h', username: 'u' });
+        const first = conn.connect();
+        fakeClients[0].emit('error', Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' }));
+        fakeClients[0].emit('close');
+        await expect(first).rejects.toThrow('ETIMEDOUT');
+
+        const second = conn.connect();
+        expect(fakeClients).toHaveLength(2);
+        fakeClients[1].emit('ready');
+        await expect(second).resolves.toBe(conn);
+    });
+});

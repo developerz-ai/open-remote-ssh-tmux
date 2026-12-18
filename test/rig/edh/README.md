@@ -81,6 +81,7 @@ killed and per-row files removed (remote-installed extensions, `~/.tmux.conf`, h
 | `50-proxyjump` | base pass | a jump container `edh-jump`; the remote also on an internal network as `edh-hidden`, which the client cannot resolve; `ProxyJump edh-jump` → connects, tmux terminal, the remote's SSH peer is the jump |
 | `51-password-auth` | base pass | user `wpw` (password only, random per run): the password input box → xdotool types it → connected, tmux session for `wpw`, password not in the log |
 | `52-hostkey-prompt` | base pass | empty `known_hosts`: connect stops at the host-key modal (screenshot), Enter accepts → connected and the remote's ed25519 key recorded; the second connect wires with no prompt |
+| `60-socket-deleted` | field bug 2026-12-18 | the tmux socket dir deleted while the window is closed: reopen restores the socket (log line), same session + creation time, same single tmux server, `sleep` alive, marker in scrollback, nothing pruned, 1 tmux / 0 plain |
 
 "Tabs" are counted as the children of the remote VS Code pty host: one process per terminal
 VS Code keeps, `tmux: client` for ours and the login shell for a plain one. Both machines

@@ -86,7 +86,7 @@ remote install scripts) and is organised by responsibility. Preserve that; each 
 | `src/ssh/sshDestination.ts` | Parse/format a `user@host:port` destination. |
 | `src/ssh/identityFiles.ts` | Discover & load identity/key files. |
 | `src/ssh/hostfile.ts` | known_hosts handling. |
-| `src/common/*` | Cross-cutting leaf utilities: `logger.ts`, `ports.ts`, `files.ts`, `platform.ts`, `disposable.ts`, `deadline.ts` (`withDeadline` / `DeadlineError` — bounds any remote round-trip), `shellQuote.ts` (`escapeShellArg` and the PowerShell counterpart — the one shell-quoting implementation, re-exported by `tmuxSession.ts`), `envCollection.ts` (diff-before-write of the terminal environment so reconnects do not prompt to relaunch live terminals). Depend on nothing in the project. |
+| `src/common/*` | Cross-cutting leaf utilities: `logger.ts`, `ports.ts`, `files.ts`, `platform.ts`, `disposable.ts`, `deadline.ts` (`withDeadline` / `DeadlineError` — bounds any remote round-trip), `connectRetry.ts` (`isTransientConnectError` / `retryTransient` — a window's first SSH connect retries a cold network), `shellQuote.ts` (`escapeShellArg` and the PowerShell counterpart — the one shell-quoting implementation, re-exported by `tmuxSession.ts`), `envCollection.ts` (diff-before-write of the terminal environment so reconnects do not prompt to relaunch live terminals). Depend on nothing in the project. |
 | `src/scripts/*.sh \| *.ps1` | Remote-side install scripts (templated by `serverSetup`). |
 
 Dependency direction: `extension` → feature modules → `ssh/*` / `serverSetup`
