@@ -23,6 +23,7 @@ import { ServerVersion } from './serverConfig';
 import { probeTmux, type TmuxCapability } from './tmux/tmuxBootstrap';
 import { applyEnvCollection } from './common/envCollection';
 import { withDeadline } from './common/deadline';
+import { retryTransient } from './common/connectRetry';
 
 const PASSWORD_RETRY_COUNT = 3;
 const PASSPHRASE_RETRY_COUNT = 3;
@@ -589,6 +590,26 @@ export function connectionsToClose(sshConnection: ClosableConnection | undefined
     return [sshConnection, ...proxyConnections].filter((connection): connection is ClosableConnection => connection !== undefined);
 }
 
+/** Fork: how long the first connect of a window keeps retrying a transient network failure. */
+const FIRST_CONNECT_RETRY_BUDGET_MS = 60_000;
+
+/**
+ * Fork: connect to the destination, retrying a transient network failure on a window's
+ * first resolve. VS Code retries only reconnects; a failed attempt #1 left the window
+ * broken until a manual reload — and it failed routinely when several remote windows were
+ * restored at once after the PC woke (happy-eyeballs ETIMEDOUT in ~300 ms, ENOTFOUND while
+ * DNS came up). A proxied connect rides a one-shot stream, so it is never retried here.
+ */
+export function connectDestination(
+    connection: { connect(): Promise<unknown> },
+    options: { resolveAttempt: number; proxied: boolean; onRetry: (err: unknown, delayMs: number) => void },
+): Promise<unknown> {
+    if (options.resolveAttempt !== 1 || options.proxied) {
+        return connection.connect();
+    }
+    return retryTransient(() => connection.connect(), { budgetMs: FIRST_CONNECT_RETRY_BUDGET_MS, onRetry: options.onRetry });
+}
+
 /**
  * One resolve attempt's disposable state, structurally typed — no ssh2, no
  * `child_process` — so the release order and failure-isolation below are unit
@@ -940,7 +961,12 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                     hostVerifier: this.buildHostVerifier(sshHostName, sshPort, sshHostConfig),
                     authHandler: (arg0, arg1, arg2) => (sshAuthHandler(arg0, arg1, arg2 as NextAuth), undefined),
                 });
-                await this.sshConnection.connect();
+                // Fork: retried on a window's first resolve (see `connectDestination`).
+                await connectDestination(this.sshConnection, {
+                    resolveAttempt: context.resolveAttempt,
+                    proxied: proxyStream !== undefined,
+                    onRetry: (err, delayMs) => this.logger.info(`SSH connect failed (${err instanceof Error ? err.message || err.name : String(err)}), retrying in ${delayMs / 1000}s`),
+                });
 
                 const envVariables: Record<string, string | null> = {};
                 if (agentForward) {
@@ -971,6 +997,10 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                 );
                 if (!this.tmuxCapability.available) {
                     this.logger.info(`Persistent terminals unavailable: ${this.tmuxCapability.reason}`);
+                }
+                if (this.tmuxCapability.socketRecovered) {
+                    // Fork: the tmux server had lost its socket; the probe restored it.
+                    this.logger.info('Persistent terminals: restored the tmux server socket, which had been deleted');
                 }
 
                 for (const key of Object.keys(envVariables)) {

@@ -293,6 +293,8 @@ export default class SSHConnection extends EventEmitter {
                 } else {
                     // Fork: a close with no prior 'error' left `__err` null, and a null
                     // rejection surfaced to the user as the error text "null".
+                    // Fork: and a failed connect is not cached, so the next connect() retries.
+                    this.__$connectPromise = null;
                     reject(this.__err ?? new Error('SSH connection closed before it was ready'));
                 }
             }).connect(this.config);
