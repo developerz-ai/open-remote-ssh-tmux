@@ -739,7 +739,12 @@ describe('root dependency overrides', () => {
     // `npm audit` reports that. Only the *names* are pinned here: *which*
     // version each one resolves to stays free to move via a deliberate
     // re-pin (edit package.json, `npm install`).
-    const EXPECTED_OVERRIDE_NAMES = ['basic-ftp', 'glob', 'minimatch', 'undici'];
+    //
+    // `minimatch`, `pacote`, `semver` and `tar` cover what `@zokugun/artifact` pins exactly
+    // (minimatch GHSA proto-key cache bypass; pacote 21's sigstore <=4.1.1; semver 7.8.5's
+    // range ReDoS; tar GHSA-ph3c-p786-j4rp, fixed in 7.5.24). tar stays on 7: pacote cannot
+    // extract with tar 8's API, and `update:artifacts` depends on it.
+    const EXPECTED_OVERRIDE_NAMES = ['basic-ftp', 'glob', 'minimatch', 'pacote', 'semver', 'tar', 'undici'];
 
     /**
      * The pins the checks below run against: the manifest's `overrides` map,
@@ -887,7 +892,7 @@ describe('root dependency overrides', () => {
 
     // The set of overridden advisories is this guard's own expectation, so it
     // cannot be read back from the manifest it polices: dropping `undici`
-    // from `overrides` would leave every check below iterating the three
+    // from `overrides` would leave every check below iterating the remaining
     // survivors, and the suite would stay green while the locked `undici`
     // version drifted back to its advisory-affected version.
     it('overrides every advisory this repository pins', () => {
