@@ -72,6 +72,19 @@ describeRig('probeTmux restores a deleted server socket (real tmux)', target => 
         expect((await rig.tmux('display-message', '-p', '#{pid}')).stdout.trim()).toBe(serverPid);
     });
 
+    it('two windows probing at once: both return with the session reachable', async () => {
+        expect((await rig.tmux('new-session', '-d', '-s', 'kept')).code).toBe(0);
+        const serverPid = (await rig.tmux('display-message', '-p', '#{pid}')).stdout.trim();
+        await rig.run('rm -rf "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"');
+
+        const results = await Promise.all([probeTmux(rig.rawExec, 'linux'), probeTmux(rig.rawExec, 'linux')]);
+
+        expect(results.every(capability => capability.available)).toBe(true);
+        expect(results.some(capability => capability.socketRecovered)).toBe(true);
+        expect((await rig.tmux('has-session', '-t', '=kept')).code).toBe(0);
+        expect((await rig.tmux('display-message', '-p', '#{pid}')).stdout.trim()).toBe(serverPid);
+    });
+
     it('nothing to recover when no server runs', async () => {
         await rig.run('rm -rf "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"');
 
@@ -93,8 +106,7 @@ describeRig('probeTmux restores a deleted server socket (real tmux)', target => 
         expect(await inode()).toBe(before);
     });
 
-    it('a TMUX_TMPDIR with a space in it is recovered too', async () => {
-        const tmpdir = '/tmp/orst sockets';
+    it.each(['/tmp/orst sockets', '/tmp/orst  two  spaces'])('a TMUX_TMPDIR with spaces in it (%j) is recovered too', async tmpdir => {
         const withTmpdir = (command: string) => rig.rawExec(`env TMUX_TMPDIR='${tmpdir}' ${command}`);
         await rig.run(`mkdir -p '${tmpdir}' && TMUX_TMPDIR='${tmpdir}' ${RIG_TMUX} new-session -d -s kept`);
         await rig.run(`rm -rf '${tmpdir}'/tmux-$(id -u)`);

@@ -14,10 +14,10 @@ import { LIFETIME_PROBE_COMMAND, parseLifetimeFacts, PROBE_DEADLINE_MS, probeLif
  * `sh -c '…'` so it runs under POSIX sh even when the remote login shell is
  * csh/tcsh (which choke on `command -v` and POSIX `&&`). */
 const PROBE_COMMAND = 'sh -c \'d="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"; s="$d/default"; [ -S "$s" ] || { p=; r=; n=0; '
-    + 'for i in $(awk -v s="$s" "BEGIN { gsub(\\"/+\\", \\"/\\", s) } NF >= 8 { p = \\$8; for (j = 9; j <= NF; j++) p = p \\" \\" \\$j; gsub(\\"/+\\", \\"/\\", p) } NF >= 8 && \\$4 == \\"00010000\\" && p == s {print \\$7}" /proc/net/unix 2>/dev/null); do '
+    + 'for i in $(awk -v s="$s" "BEGIN { gsub(\\"/+\\", \\"/\\", s) } NF >= 8 { p = \\$0; sub(\\"^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ \\", \\"\\", p); gsub(\\"/+\\", \\"/\\", p) } NF >= 8 && \\$4 == \\"00010000\\" && p == s {print \\$7}" /proc/net/unix 2>/dev/null); do '
     + 'for q in $(pgrep -U "$(id -u)" -x "tmux: server" 2>/dev/null); do '
     + 'ls -l "/proc/$q/fd" 2>/dev/null | grep -q "socket:\\[$i\\]" && p=$q && n=$((n+1)); done; done; '
-    + '[ "$n" = 1 ] && { [ -d "$d" ] || mkdir -m 700 "$d"; } && { [ -S "$s" ] || { kill -USR1 "$p" && r=1; }; } && k=0 '
+    + '[ "$n" = 1 ] && { [ -d "$d" ] || mkdir -m 700 "$d" || [ -d "$d" ]; } && { [ -S "$s" ] || { kill -USR1 "$p" && r=1; }; } && k=0 '
     + '&& until [ -S "$s" ] || [ $k -ge 20 ]; do sleep 0.1; k=$((k+1)); done; '
     + '[ "$r" = 1 ] && [ -S "$s" ] && echo orst-socket-recovered; }; command -v tmux && tmux -V\'';
 
