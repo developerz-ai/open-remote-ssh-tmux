@@ -1,4 +1,5 @@
 import { execFileSync } from 'child_process';
+import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -7,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Log from '../src/common/logger';
 import { DeadlineError } from '../src/common/deadline';
 import { escapePowerShellArg, escapeShellArg } from '../src/common/shellQuote';
+import { foundReleases } from '../src/fetchRelease';
 import type SSHConnection from '../src/ssh/sshConnection';
 import {
     buildCmdInstallCommand,
@@ -20,12 +22,10 @@ import {
     installCodeServer,
     INSTALL_DEADLINE_MS,
     installFailureReason,
-    logInstallScript,
     parseListeningOn,
     parseServerInstallOutput,
     parseWindowsShellProbe,
     PLATFORM_DETECT_DEADLINE_MS,
-    redactConnectionToken,
     redactSecrets,
     ServerInstallError,
     ServerInstallOptions,
@@ -47,6 +47,7 @@ vi.mock('../src/serverConfig', async (importOriginal) => ({
 }));
 vi.mock('../src/fetchRelease', () => ({
     fetchRelease: vi.fn(async () => ({ version: '1.0.0', build: '1' })),
+    foundReleases: new Map(),
 }));
 
 // `compileTemplate` reads `<extensionPath>/src/scripts/<templateName>` off
@@ -470,80 +471,24 @@ describe('generatePowerShellInstallScript', () => {
     });
 });
 
-// `Log.trace` is not level-gated (src/common/logger.ts) — it always appends to
-// the "Remote - SSH" output channel. Both the compiled install script and the
-// script's stdout carry the server connection token, so a user pasting that
-// channel into a bug report published the auth token for their remote server.
-describe('redactConnectionToken', () => {
-    it('redacts the token assignment in the bash script text', () => {
-        expect(redactConnectionToken('SERVER_CONNECTION_TOKEN="0f1e-uuid"'))
-            .toBe('SERVER_CONNECTION_TOKEN="<redacted>"');
-    });
-
-    it('redacts the token assignment in the PowerShell script text', () => {
-        expect(redactConnectionToken(`$SERVER_CONNECTION_TOKEN='0f1e-uuid'`))
-            .toBe(`$SERVER_CONNECTION_TOKEN='<redacted>'`);
-    });
-
-    it('redacts the connectionToken result line emitted on stdout', () => {
-        expect(redactConnectionToken('connectionToken==0f1e-uuid==')).toBe('connectionToken==<redacted>==');
-    });
-
-    it('leaves an empty connectionToken result line alone', () => {
-        // `connectionToken====` carries no secret; rewriting it would make the
-        // log claim a token exists.
-        expect(redactConnectionToken('connectionToken====')).toBe('connectionToken====');
-    });
-
-    it('keeps the rest of the diagnostic content intact', () => {
-        const stdout = 'id: start\nexitCode==0==\nconnectionToken==0f1e-uuid==\nlisteningOn==1234==\nid: end';
-        expect(redactConnectionToken(stdout))
-            .toBe('id: start\nexitCode==0==\nconnectionToken==<redacted>==\nlisteningOn==1234==\nid: end');
-    });
-
-    it('has no token to remove from a generated bash script', () => {
-        // The script is an argument of the remote command: `ps` shows it to every user there.
-        const script = generateBashInstallScript(baseOptions(), extensionPath);
-        expect(script).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/);
-        expect(script).toContain('SERVER_CONNECTION_TOKEN="$(head -c 4096 /dev/urandom');
-    });
-
-    it('removes the real token from a generated PowerShell script', () => {
-        // Pins the redaction pattern against the shipped template rather than
-        // a hand-written sample of it.
-        const script = generatePowerShellInstallScript(baseOptions(), extensionPath);
-        const token = script.match(/SERVER_CONNECTION_TOKEN='([^']+)'/)?.[1];
-        expect(token).toBeTruthy();
-        expect(redactConnectionToken(script)).not.toContain(token!);
-    });
-});
-
-// `remote.SSH.serverDownloadUrlTemplate` may point at a mirror that wants a credential, and a
-// download redirects to a signed address.
+// The connection token, on the script's stdout, authenticates every client of the server.
+// An address may hold the credential of a mirror (`remote.SSH.serverDownloadUrlTemplate`) or
+// the signature of a redirect; where that begins and ends depends on who printed it.
 describe('redactSecrets', () => {
     it.each([
-        ['https://user:hunter2@mirror.example/a.tar.gz', 'https://<redacted>@mirror.example/a.tar.gz'],
-        ['https://mirror.example/a.tar.gz?token=hunter2&x=1', 'https://mirror.example/a.tar.gz?<redacted>'],
-        [`echo 'https://mirror.example/\${arch}?t=hunter2' | sed`, `echo 'https://mirror.example/\${arch}?<redacted>' | sed`],
         ['connectionToken==hunter2==', 'connectionToken==<redacted>=='],
+        ['SERVER_CONNECTION_TOKEN="hunter2"', 'SERVER_CONNECTION_TOKEN="<redacted>"'],
+        [`$SERVER_CONNECTION_TOKEN = 'hunter2'`, `$SERVER_CONNECTION_TOKEN = '<redacted>'`],
+        ['https://user:hunter2@mirror.example/a.tar.gz', '<redacted>'],
+        [`https://user:hunt'er2@mirror.example/a.tar.gz?token='hunter2`, '<redacted>'],
+        ['2026-12-22 URL:https://cdn.example/a?sig=hunter2 [80/80] -> "a.tgz"', '2026-12-22 URL:<redacted> [80/80] -> "a.tgz"'],
     ])('redacts %s', (text, expected) => {
         expect(redactSecrets(text)).toBe(expected);
     });
 
-    it('leaves an ordinary address alone', () => {
-        const text = 'Error downloading server from https://github.com/VSCodium/vscodium/x.tar.gz: 404';
+    it('leaves everything else alone, and an empty token, which would look like one was there', () => {
+        const text = 'id: start\nexitCode==0==\nconnectionToken====\nlisteningOn==1234==\nlogFile==/home/u/.x/.log==\nid: end';
         expect(redactSecrets(text)).toBe(text);
-    });
-
-    it.each([generateBashInstallScript, generatePowerShellInstallScript])('keeps a mirror credential out of the logged script (%o)', (generate) => {
-        const log = new Log('test');
-        const script = generate(baseOptions({ serverDownloadUrlTemplate: 'https://user:hunter2@mirror.example/${arch}?sig=hunter3' }), extensionPath);
-
-        logInstallScript(log, script, 'script-id-123', new Set());
-
-        const logged = (log as unknown as { output: { lines: string[] } }).output.lines.join('\n');
-        expect(logged).toContain('mirror.example');
-        expect(logged).not.toMatch(/hunter[23]/);
     });
 });
 
@@ -556,6 +501,24 @@ describe('install script templates', () => {
     it('locks without bash 4 file descriptors (macOS has 3.2) or `flock -w` (BusyBox has none)', () => {
         expect(sh).not.toMatch(/^[^#]*exec \{/m);
         expect(sh).not.toMatch(/^[^#]*flock [^#]*-w/m);
+    });
+
+    // They come as an argument of the remote command, which others can see there.
+    it('have no connection token in them, but make one on the remote', () => {
+        const withoutSocket = generatePowerShellInstallScript(baseOptions(), extensionPath);
+        for (const script of [sh, withoutSocket]) {
+            expect(script).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-|[0-9a-f]{32}/);
+        }
+        expect(sh).toContain('SERVER_CONNECTION_TOKEN="$(head -c 4096 /dev/urandom');
+        expect(ps1).toMatch(/RandomNumberGenerator\]::Create\(\)\.GetBytes\(\$TOKEN_BYTES\)\n\s*\$SERVER_CONNECTION_TOKEN = -join \(\$TOKEN_BYTES/);
+    });
+
+    it('print the download address nowhere', () => {
+        for (const script of [sh, ps1]) {
+            const printed = script.split('\n').filter(l => l.includes('$SERVER_DOWNLOAD_URL') && /echo|fail_?install|"Error/i.test(l));
+            // PowerShell names it once, to take it out of the error it reports.
+            expect(printed.filter(l => !l.includes(`.Replace($SERVER_DOWNLOAD_URL, 'the server')`))).toEqual([]);
+        }
     });
 
     it('does not hand the install lock to the server it starts', () => {
@@ -587,8 +550,8 @@ describe('install script templates', () => {
 
 describe('installFailureReason', () => {
     it('is the last Error line before the result block', () => {
-        const stdout = 'motd\nError modifying product.json\nError downloading server from https://u:p@h/x?t=s: 404\nid: start\nError no\nid: end';
-        expect(installFailureReason(stdout, 'id')).toBe('downloading server from https://<redacted>@h/x?<redacted>: 404');
+        const stdout = 'motd\nError modifying product.json\nError downloading the server: 404\nid: start\nError no\nid: end';
+        expect(installFailureReason(stdout, 'id')).toBe('downloading the server: 404');
     });
 
     it('is undefined when the script gave none', () => {
@@ -695,6 +658,10 @@ describe('installCodeServer', () => {
         return installCodeServer(conn, undefined, 'match', [], [], platform, false, undefined, log, extensionPath, env);
     }
 
+    function logged(log: Log): string {
+        return (log as unknown as { output: { lines: string[] } }).output.lines.join('\n');
+    }
+
     it.each([
         ['Linux', 'Linux\n'],
         ['Linux behind a talkative profile', 'Welcome to C:\\ ~ MINGW64 fans\nLinux\n'],
@@ -738,14 +705,57 @@ describe('installCodeServer', () => {
         expect(remote.options).toEqual([{ env: { LC_SECRET: 'hunter2$(id)' } }]);
         const script = Buffer.from(/^echo (\S+)/.exec(remote.commands[0])![1], 'base64').toString();
         expect(script).not.toContain('hunter2');
-        expect((log as unknown as { output: { lines: string[] } }).output.lines.join('\n')).not.toContain('hunter2');
+        expect(logged(log)).not.toContain('hunter2');
     });
 
-    // End to end: whatever the two scripts carry or print, the token in use is not in the log.
     it.each([
         ['bash', { uname: 'Linux\n' }],
         ['PowerShell', { probe: windowsAnswers.powershell }],
-    ])('logs the script and output of a %s install without the connection token', async (_name, answers) => {
+    ])('keeps a credential in the download address out of the log and the error (%s); the log has the host', async (_name, answers) => {
+        const url = `https://ci:hunt'er2@mirror.example/\${arch}?sig='hunter3`;
+        const remote = fakeRemote({
+            ...answers,
+            install: `Error downloading ${url}: 404\nID: start\nexitCode==1==\nID: end\nID-finished\n`,
+            stderr: `${url}:\n2026-12-22 ERROR 404\nURL:https://cdn.example/a?sig=hunter4 -> "a"`,
+        });
+        const log = new Log('test');
+
+        const err = await installCodeServer(remote.conn, url, 'match', [], [], undefined, false, undefined, log, extensionPath).catch((e: Error) => e) as Error;
+
+        expect(err.message).toContain('404');
+        expect(logged(log)).toContain('mirror.example');
+        expect(`${logged(log)}${err.message}`).not.toMatch(/hunt|er2/);
+    });
+
+    it('sends no cmd.exe command that is over the limit, marker included', async () => {
+        const lengths: number[] = [];
+        // Hex does not compress much, so this walks over the limit in small steps.
+        const noise = Array.from({ length: 700 }, (_, i) => createHash('sha256').update(String(i)).digest('hex')).join('');
+        for (let size = 3_000; size < 7_000; size += 20) {
+            const remote = fakeRemote({ probe: windowsAnswers.cmd, install: listening });
+            await installCodeServer(remote.conn, undefined, 'match', [], [], undefined, false, `C:\\${noise.slice(0, size)}`, new Log('test'), extensionPath)
+                .catch((err: Error) => expect(err.message).toBe('Command line too long'));
+            lengths.push(...remote.commands.slice(2).map(c => c.length));
+        }
+        expect(Math.max(...lengths)).toBeLessThanOrEqual(CMD_MAX_COMMAND_LENGTH);
+        // It did get there.
+        expect(Math.max(...lengths)).toBeGreaterThan(CMD_MAX_COMMAND_LENGTH - 60);
+        expect(lengths.length).toBeLessThan(200);
+    });
+
+    it('asks for the release again after a failed install: the one it had may have been withdrawn', async () => {
+        foundReleases.set('latest', { version: '1.0.0', build: '1' });
+        await install(fakeRemote({ install: listening }).conn, 'linux');
+        expect(foundReleases.size).toBe(1);
+
+        await failure({ install: 'Error downloading the server: 404\nID: start\nexitCode==1==\nID: end\nID-finished\n' });
+        expect(foundReleases.size).toBe(0);
+    });
+
+    it.each([
+        ['bash', { uname: 'Linux\n' }],
+        ['PowerShell', { probe: windowsAnswers.powershell }],
+    ])('logs the output of a %s install without the connection token', async (_name, answers) => {
         const token = '0f1e2d3c4b5a69788796a5b4c3d2e1f0';
         const remote = fakeRemote({ ...answers, install: listening.replace('abc', token), stderr: `+ connectionToken==${token}==` });
         const log = new Log('test');
@@ -753,13 +763,8 @@ describe('installCodeServer', () => {
         const result = await install(remote.conn, undefined, log);
 
         expect(result.connectionToken).toBe(token);
-        const logged = (log as unknown as { output: { lines: string[] } }).output.lines.join('\n');
-        expect(logged).toContain('connectionToken==<redacted>==');
-        expect(logged).not.toContain(token);
-        const templated = /SERVER_CONNECTION_TOKEN='([0-9a-f-]{36})'/.exec(remote.commands[remote.commands.length - 1])?.[1];
-        if (templated) {
-            expect(logged).not.toContain(templated);
-        }
+        expect(logged(log)).toContain('connectionToken==<redacted>==');
+        expect(logged(log)).not.toContain(token);
     });
 
     // authResolver.ts turns a ServerInstallError into NotAvailable, on which VS Code gives up
@@ -781,9 +786,9 @@ describe('installCodeServer', () => {
     });
 
     it('is final, with the reason, when the install failed', async () => {
-        const err = await failure({ install: 'Error downloading server from https://h/x: 404\nID: start\nexitCode==1==\nID: end\nID-finished\n' });
+        const err = await failure({ install: 'Error downloading the server: 404\nID: start\nexitCode==1==\nID: end\nID-finished\n' });
         expect(err).toBeInstanceOf(ServerInstallError);
-        expect(err.message).toBe(`Couldn't install vscode server on remote server, downloading server from https://h/x: 404`);
+        expect(err.message).toBe(`Couldn't install vscode server on remote server, downloading the server: 404`);
     });
 
     it('is final when the script could not run at all', async () => {
@@ -808,51 +813,6 @@ describe('parseListeningOn', () => {
     it('throws a ServerInstallError when the value is missing or empty', () => {
         expect(() => parseListeningOn(undefined)).toThrow(ServerInstallError);
         expect(() => parseListeningOn('')).toThrow(ServerInstallError);
-    });
-});
-
-// The full install script was dumped into the log on every connect (37x in one field
-// log). It is logged once per session; a later identical script logs a hash line.
-describe('logInstallScript', () => {
-    function lines(log: Log): string[] {
-        return (log as unknown as { output: { lines: string[] } }).output.lines;
-    }
-
-    it('logs the script once, then only a hash line for the same script', () => {
-        const log = new Log('test');
-        const seen = new Set<string>();
-        const first = generateBashInstallScript(baseOptions({ id: 'aaaaaaaaaaaaaaaaaaaaaaaa' }), extensionPath);
-        const again = generateBashInstallScript(baseOptions({ id: 'bbbbbbbbbbbbbbbbbbbbbbbb' }), extensionPath);
-
-        logInstallScript(log, first, 'aaaaaaaaaaaaaaaaaaaaaaaa', seen);
-        const afterFirst = lines(log).length;
-        logInstallScript(log, again, 'bbbbbbbbbbbbbbbbbbbbbbbb', seen);
-
-        const added = lines(log).slice(afterFirst);
-        expect(added).toHaveLength(1);
-        expect(added[0]).toMatch(/sha256:[0-9a-f]{12}/);
-        expect(added[0]).not.toContain('Server installation script');
-    });
-
-    it('logs a changed script in full again', () => {
-        const log = new Log('test');
-        const seen = new Set<string>();
-
-        logInstallScript(log, generateBashInstallScript(baseOptions(), extensionPath), 'script-id-123', seen);
-        const afterFirst = lines(log).length;
-        logInstallScript(log, generateBashInstallScript(baseOptions({ commit: 'cafef00d' }), extensionPath), 'script-id-123', seen);
-
-        expect(lines(log).length - afterFirst).toBe(2);
-    });
-
-    it('never logs the connection token', () => {
-        const log = new Log('test');
-        const script = generatePowerShellInstallScript(baseOptions(), extensionPath);
-        const token = script.match(/SERVER_CONNECTION_TOKEN='([^']+)'/)![1];
-
-        logInstallScript(log, script, 'script-id-123', new Set());
-
-        expect(lines(log).join('\n')).not.toContain(token);
     });
 });
 

@@ -206,16 +206,6 @@ export function verifyHostKey(host: string, key: Buffer, knownHostsContent: stri
 }
 
 /**
- * Fork: whether a `@cert-authority` line covers `host`. We do not verify certificates, so for
- * such a host "not on file" may only mean "not something we can check".
- */
-export function hasCertAuthority(host: string, knownHostsContent: string): boolean {
-    return knownHostsContent.split(/\r?\n/)
-        .map(parseKnownHostsLine)
-        .some((record) => record?.marker === MARKER_CERT_AUTHORITY && hostFieldMatches(record.hostsField, host));
-}
-
-/**
  * The key types (known_hosts field 2) on file for `host`, in file order, each once.
  * Marker lines hold no host key and keyless lines are malformed; both are skipped, as
  * in {@link verifyHostKey}.
@@ -393,15 +383,15 @@ function hostKeyType(key: Buffer): string {
  *
  * `hostWithoutPort` ({@link knownHostsNameWithoutPort}) is tried when `host` is not on file.
  * Only the same key counts there: another key under the bare name belongs to the server on
- * port 22 and says nothing about this one. A revoked key is refused under either name.
+ * port 22 and says nothing about this one. A revoked key is refused under either name, also
+ * when it is on file under the other.
  */
 export async function verifyKnownHost(
     params: {
         host: string;
         hostWithoutPort?: string;
         key: Buffer;
-        /** `certAuthority`: see {@link hasCertAuthority}. */
-        promptForUnknownHost: (host: string, fingerprint: string, certAuthority: boolean) => Promise<boolean>;
+        promptForUnknownHost: (host: string, fingerprint: string) => Promise<boolean>;
     },
     knownHosts: string | KnownHostsFiles = knownHostsFiles(undefined, undefined),
 ): Promise<{ verdict: HostKeyVerdict; verified: boolean; recordError?: unknown }> {
@@ -410,21 +400,19 @@ export async function verifyKnownHost(
     const files = typeof knownHosts === 'string' ? { user: [knownHosts], global: [] } : knownHosts;
 
     // One verdict over every file's records: a revocation in any file still wins.
-    let content = '';
     const currentVerdict = async (): Promise<HostKeyVerdict> => {
-        content = await readKnownHostsFiles([...files.user, ...files.global]);
+        const content = await readKnownHostsFiles([...files.user, ...files.global]);
         const verdict = verifyHostKey(host, key, content);
-        if (verdict !== 'unknown' || hostWithoutPort === undefined) {
-            return verdict;
+        const withoutPort = hostWithoutPort === undefined ? 'unknown' : verifyHostKey(hostWithoutPort, key, content);
+        if (withoutPort === 'revoked') {
+            return 'revoked';
         }
-        const withoutPort = verifyHostKey(hostWithoutPort, key, content);
-        return withoutPort === 'mismatch' ? 'unknown' : withoutPort;
+        return verdict === 'unknown' && withoutPort === 'known' ? 'known' : verdict;
     };
 
     let verdict = await currentVerdict();
     if (verdict === 'unknown') {
-        const certAuthority = [host, hostWithoutPort].some((name) => name !== undefined && hasCertAuthority(name, content));
-        if (!await promptForUnknownHost(host, hostKeyFingerprint(key), certAuthority)) {
+        if (!await promptForUnknownHost(host, hostKeyFingerprint(key))) {
             return { verdict, verified: false };
         }
         verdict = await currentVerdict();

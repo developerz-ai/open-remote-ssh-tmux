@@ -15,7 +15,7 @@ import { gatherIdentityFiles, isPassphraseRequired } from './ssh/identityFiles';
 import { exists as fileExists } from './common/files';
 import { findRandomPort } from './common/ports';
 import { disposeAll } from './common/disposable';
-import { installCodeServer, findServerInstallPath, redactSecrets } from './serverSetup';
+import { installCodeServer, findServerInstallPath } from './serverSetup';
 import { AttemptOvertakenError, connectFailureDetail, isFatalResolveError, ProxyCommandRejectedError, redactedError, type ResolveAttempt } from './connectFailure';
 import { ConnectPrompts, LoginCancelledError } from './connectPrompts';
 import { HostKeyVerifier } from './hostKeyVerifier';
@@ -26,7 +26,6 @@ import { ServerVersion } from './serverConfig';
 import { probeTmux, type TmuxCapability } from './tmux/tmuxBootstrap';
 import { applyEnvCollection } from './common/envCollection';
 import { withDeadline } from './common/deadline';
-import { errorText } from './common/errorText';
 import { retryTransient } from './common/connectRetry';
 
 const PASSWORD_RETRY_COUNT = 3;
@@ -509,6 +508,17 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
     /** Fork: verifies the host key of the destination and of every jump host. */
     private readonly hostKeys: HostKeyVerifier;
 
+    /**
+     * Fork: who and where the current connection goes, as read when dialling. The terminal
+     * layer names its sessions after it: reading the config again could name another host by
+     * now, and would run its `Match exec` commands once more.
+     */
+    private target: { readonly hostName: string; readonly user: string; readonly port: number } | undefined;
+
+    getTarget(): { readonly hostName: string; readonly user: string; readonly port: number } | undefined {
+        return this.target;
+    }
+
     /** Exposed for tmux terminal provider wiring — the SSH connection after resolve completes. */
     getSSHConnection(): SSHConnection | undefined {
         return this.sshConnection;
@@ -654,6 +664,11 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                 const localUser = () => os.userInfo().username || '';
                 const { config: sshHostConfig, hostName: sshHostName, user: sshUser, port: sshPort } = resolveTarget(sshDest, sshconfig, localUser);
 
+                if (/^(yes|always)$/i.test(sshHostConfig['CanonicalizeHostname'] ?? '')) {
+                    // Fork: ssh would also dial, and look up in known_hosts, the name under CanonicalDomains.
+                    this.logger.info(`SSH config: CanonicalizeHostname is not fully supported. Host blocks for the full name can apply, but the connection goes to ${sshHostName}, and its host key is looked up under that name`);
+                }
+
                 // Fork: whichever of ProxyJump/ProxyCommand comes first wins — see chooseProxy().
                 // Fork: a jump host's own proxy is followed too — see resolveProxyChain().
                 const { hops: proxyJumps, proxyCommand } = resolveProxyChain({ dest: sshDest, config: sshHostConfig }, (host, user) => sshconfig.getHostConfiguration(host, user), localUser);
@@ -755,6 +770,7 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                     hostVerifier: this.hostKeys.buildHostVerifier(sshHostName, sshPort, sshHostKeyConfig, attempt, sshPrompts),
                     authHandler: (arg0, arg1, arg2) => (sshAuthHandler(arg0, arg1, arg2 as NextAuth), undefined),
                 });
+                this.target = { hostName: sshHostName, user: sshUser, port: sshPort };
                 await connect(destination, proxyStream !== undefined, sshPrompts);
                 assertCurrent();
                 destination.on('ssh:disconnect', () => { attempt.linkLost = true; });
@@ -795,11 +811,12 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                 );
                 assertCurrent();
                 this.remotePlatform = installResult.platform;
-                // Fork: a probe that got no answer says nothing new about the tmux it found before:
-                // the running terminals are still on that one. Without its path and TMUX_TMPDIR
-                // the terminal layer asks the default server, and reads "no such session" as gone.
+                // Fork: a probe that found no tmux says nothing new about the one found before: it
+                // may have gone unanswered, or run in the middle of a package upgrade, and the
+                // running terminals are still on that one. Without its path and TMUX_TMPDIR the
+                // terminal layer asks the default server, and reads "no such session" as gone.
                 const { path, tmpdir } = this.tmuxCapability ?? {};
-                this.tmuxCapability = tmuxCapability.reason === 'unreachable' ? { ...tmuxCapability, path, tmpdir } : tmuxCapability;
+                this.tmuxCapability = tmuxCapability.available ? tmuxCapability : { ...tmuxCapability, path, tmpdir };
                 if (!this.tmuxCapability.available) {
                     this.logger.info(`Persistent terminals unavailable: ${this.tmuxCapability.reason}`);
                 }
@@ -913,11 +930,12 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                     }
                 }
 
+                // Fork: the same text as in the dialog — VS Code shows this message too.
+                const detail = connectFailureDetail(e);
                 if (fatal || !(e instanceof Error)) {
-                    throw vscode.RemoteAuthorityResolverError.NotAvailable(redactSecrets(errorText(e)));
+                    throw vscode.RemoteAuthorityResolverError.NotAvailable(detail);
                 } else {
-                    // Fork: redacted — VS Code shows this message too.
-                    throw vscode.RemoteAuthorityResolverError.TemporarilyNotAvailable(redactSecrets(e.message));
+                    throw vscode.RemoteAuthorityResolverError.TemporarilyNotAvailable(detail);
                 }
             }
         });
@@ -1056,9 +1074,7 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
     private getSSHAuthHandler(sshUser: string, sshHostName: string, identityKeys: SSHKey[], preferredAuthentications: string[], sshAgentSock: string | undefined, userPrompts: ConnectPrompts) {
         let passwordRetryCount = PASSWORD_RETRY_COUNT;
         let keyboardRetryCount = PASSWORD_RETRY_COUNT;
-        // Fork: set when the server let an agent key sign — see where it is read.
-        let agentKeySigned = false;
-        identityKeys = identityKeys.slice();
+        const allIdentityKeys = identityKeys;
         return async (methodsLeft: string[] | null, _partialSuccess: boolean | null, callback: NextAuth) => {
             // ssh2 invokes this handler without awaiting it (it's a plain
             // callback-style API), so a throw/rejection anywhere below (e.g. the
@@ -1069,20 +1085,12 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
             // next auth method") always fires.
             try {
                 if (methodsLeft === null) {
+                    // Fork: a new dial. A first connect that is reset after the only key was
+                    // offered is dialled again, and must offer it again.
+                    identityKeys = allIdentityKeys.slice();
+                    passwordRetryCount = keyboardRetryCount = PASSWORD_RETRY_COUNT;
                     this.logger.info(`Trying no-auth authentication`);
 
-                    return callback({
-                        type: 'none',
-                        username: sshUser,
-                    });
-                }
-                if (agentKeySigned) {
-                    // Fork: the server accepted the agent key and still wants more
-                    // (`AuthenticationMethods publickey,password`). ssh2 records which methods
-                    // are left only for the other auth types, so `methodsLeft` still says
-                    // `publickey` and the second factor was never asked for. `none` makes the
-                    // server repeat its list. Only then: each `none` counts towards MaxAuthTries.
-                    agentKeySigned = false;
                     return callback({
                         type: 'none',
                         username: sshUser,
@@ -1111,13 +1119,6 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                                 override getIdentities(callback: ssh2.IdentityCallback<ParsedKey>): void {
                                     // Invariant: agentSupport is only ever set alongside a resolved parsedKey (see identityFiles.ts).
                                     callback(undefined, [identityKey.parsedKey!]);
-                                }
-                                override sign(pubKey: ParsedKey, data: Buffer, options?: ssh2.SigningRequestOptions | ssh2.SignCallback, cb?: ssh2.SignCallback): boolean {
-                                    const [request, done] = typeof options === 'function' ? [undefined, options] : [options, cb];
-                                    return super.sign(pubKey, data, request, (err, signature) => {
-                                        agentKeySigned = !err;
-                                        done?.(err, signature);
-                                    });
                                 }
                             }(sshAgentSock!)
                         });

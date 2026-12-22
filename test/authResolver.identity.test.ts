@@ -173,6 +173,12 @@ describe('resolveAgentSocket', () => {
         expect(resolve('${OTHER}')).toBe('/other/agent');
         expect(resolve('$MISSING')).toBeUndefined();
     });
+
+    it('is a path with ${NAME} in it, and none when that is not set', () => {
+        const from = { RUNTIME: '/run/%h', DIR: 'a' };
+        expect(resolve('${RUNTIME}/${DIR}/%n.sock', false, from)).toBe('/run/%h/a/box.sock');
+        expect(resolve('${MISSING}/agent.sock')).toBeUndefined();
+    });
 });
 
 describe('resolvePreferredAuthentications', () => {

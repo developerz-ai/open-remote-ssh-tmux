@@ -34,7 +34,14 @@ describe('connect() over a stream that is already gone', () => {
         sock.destroy();
         await once(sock, 'close');
 
-        await expect(connection({ sock, username: 'u', readyTimeout: 1000 }).connect()).rejects.toThrow(/already closed/);
+        const conn = connection({ sock, username: 'u', readyTimeout: 1000 });
+        await expect(conn.connect()).rejects.toThrow(/already closed/);
+
+        // Not for good: with another stream it connects.
+        const server = new TestSSHServer();
+        cleanups.push(() => server.close());
+        const fresh = net.connect(await server.listen(), '127.0.0.1');
+        await expect(conn.connect({ sock: fresh })).resolves.toBe(conn);
     });
 
     it('rejects when the stream has ended without being destroyed', async () => {

@@ -225,8 +225,7 @@ export function resolveProxyChain(
             return { hops, proxyCommand: choice.kind === 'command' ? choice.value : undefined };
         }
         const listed = choice.value.split(',').map((entry) => entry.trim()).filter((entry) => !!entry).map((entry): ProxyJumpHop => {
-            // An entry may also be an `ssh://[user@]host[:port]` URI (ssh_config(5)).
-            const dest = SSHDestination.parse(entry.replace(/^ssh:\/\//i, ''));
+            const dest = SSHDestination.parse(entry);
             return { dest, config: getHostConfiguration(dest.hostname, dest.user) };
         });
         const itself = listed.findIndex((entry) => identity(entry) === path[0]);
@@ -278,7 +277,8 @@ export function identityTokens(target: { hostName: string; alias: string; port: 
 /**
  * Fork: the agent socket for one target, as OpenSSH reads `IdentityAgent`: `none` means no
  * agent, `SSH_AUTH_SOCK` and `$NAME` name an environment variable, anything else is a path
- * with `%` tokens. Unset, it is the environment's agent. Upstream took all of them as paths.
+ * with `%` tokens and `${NAME}`. Unset, it is the environment's agent. Upstream took all of
+ * them as paths. A variable that is not set means no agent (ssh gives up on the connection).
  */
 export function resolveAgentSocket(
     identityAgent: string | undefined,
@@ -293,11 +293,13 @@ export function resolveAgentSocket(
     if (identityAgent.toLowerCase() === 'none') {
         return undefined;
     }
-    const variable = /^\$(?:\{(\w+)\}|(\w+))$/.exec(identityAgent);
+    const variable = /^\$(\w+)$/.exec(identityAgent);
     if (variable) {
-        return env[variable[1] || variable[2]] || undefined;
+        return env[variable[1]] || undefined;
     }
-    return untildify(expandTokens(identityAgent, tokens));
+    // Split first, so that a `%` in a variable's value is not expanded: odd parts are the names.
+    const parts = identityAgent.split(/\$\{(\w+)\}/).map((part, i) => i % 2 ? env[part] : expandTokens(part, tokens));
+    return parts.includes(undefined) ? undefined : untildify(parts.join('')) || undefined;
 }
 
 /** Fork: a `UserKnownHostsFile` we cannot make sense of; not retryable (the config will not change). */
@@ -361,21 +363,11 @@ export function expandKnownHostsFiles(
 /**
  * Fork: whether the config asks for `StrictHostKeyChecking yes`: refuse a host that is not on
  * file instead of asking about it. Only ever stricter — `no` and `accept-new` would skip the
- * question, and are not honoured.
- *
- * Not when ssh could know a key that we do not see — from a command, from DNS, or under a
- * canonical name: refusing would lock the user out of a host `ssh` connects to, so we ask.
- * (A certificate authority is the fourth such case; `verifyKnownHost` reports it.)
- *
- * Options are looked up in any spelling: the config keeps the user's.
+ * question, and are not honoured. Looked up in any spelling: the config keeps the user's.
  */
 export function refusesUnknownHosts(hostConfig: Readonly<Record<string, unknown>>): boolean {
-    const option = (wanted: string): string => {
-        const value = Object.entries(hostConfig).find(([name]) => name.toLowerCase() === wanted)?.[1];
-        return (Array.isArray(value) ? value.join(' ') : typeof value === 'string' ? value : '').trim().toLowerCase();
-    };
-    return ['yes', 'true'].includes(option('stricthostkeychecking'))
-        && ['knownhostscommand', 'verifyhostkeydns', 'canonicalizehostname'].every((name) => ['', 'no', 'false', 'none'].includes(option(name)));
+    const value = Object.entries(hostConfig).find(([name]) => name.toLowerCase() === 'stricthostkeychecking')?.[1];
+    return typeof value === 'string' && /^(yes|true)$/i.test(value.trim());
 }
 
 /** Fork: a target's `PreferredAuthentications`, in its order — a jump host has its own. */

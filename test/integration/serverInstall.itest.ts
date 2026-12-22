@@ -26,7 +26,7 @@ vi.mock('../../src/serverConfig', async (importOriginal) => ({
 /** Starts like the real launcher: a script that stays the parent of the server. */
 const FAKE_SERVER = `#!/usr/bin/env sh
 ROOT="$(dirname "$(dirname "$(readlink -f "$0")")")"
-[ -f "$ROOT/out/main.js" ] || { echo "Error: Cannot find module '$ROOT/out/main.js'"; exit 1; }
+[ -s "$ROOT/out/main.js" ] || { echo "Error: Cannot find module '$ROOT/out/main.js'"; exit 1; }
 sleep 1
 echo "Extension host agent listening on $$"
 while :; do sleep 1; done
@@ -43,9 +43,11 @@ exit 0
 const FAKE_WGET = `#!/bin/sh
 while [ $# -gt 0 ]; do case "$1" in -O) out=$2; shift ;; esac; url=$1; shift; done
 sleep 1
+echo "$out" >> "$HOME/orst-server/downloads"
 case "$url" in
   */good) cat "$HOME/orst-server/good.tgz" > "$out" ;;
   */daemon) cat "$HOME/orst-server/daemon.tgz" > "$out" ;;
+  */incomplete) cat "$HOME/orst-server/incomplete.tgz" > "$out" ;;
   */truncated) head -c 5000 "$HOME/orst-server/good.tgz" > "$out" ;;
   */page) echo '<!DOCTYPE html><title>Log in</title>' > "$out" ;;
   *) echo "wget: server returned error: HTTP/1.1 404 Not Found" >&2; exit 1 ;;
@@ -69,6 +71,7 @@ echo main > src/out/main.js
 tar -czf good.tgz ./src/bin/fake-server ./src/node ./src/product.json ./src/out/main.js
 # "./src" is two components, and the installer strips one.
 mkdir r && tar -xzf good.tgz -C r --strip-components 2 && tar -czf good.tgz -C r ./bin/fake-server ./node ./product.json ./out/main.js
+tar -czf incomplete.tgz -C r ./bin/fake-server ./node ./product.json
 mv r/bin/fake-server r/bin/server
 echo ${encoded(DAEMON_LAUNCHER)} | base64 -d > r/bin/fake-server; chmod +x r/bin/fake-server
 tar -czf daemon.tgz -C r .
@@ -77,7 +80,7 @@ tar -czf daemon.tgz -C r .
 const CLEAN = `
 pkill -KILL -u "$(id -u)" -f 'server --start-server'
 pkill -KILL -u "$(id -u)" -f 'sleep 98765'
-rm -rf "$HOME/orst-server" "$HOME/orst install" "$HOME/bin/wget" "$HOME/bin/od" "$HOME/.bash_profile"
+rm -rf "$HOME/orst-server" "$HOME/orst install" "$HOME/bin" "$HOME/.bash_profile"
 true
 `;
 
@@ -141,6 +144,7 @@ describeRig('server install', (target: RigTarget) => {
         ['truncated', /unexpected end of file/i],
         ['page', /it is a web page/],
         ['missing', /404 Not Found/],
+        ['incomplete', /no out\/main\.js/],
     ])('keeps nothing of a %s download, says why, and installs on the next connect', async (what, reason) => {
         const failure = await connect('u-bash', `bad-${what}`, what).catch((err: Error) => err);
 
@@ -173,18 +177,37 @@ describeRig('server install', (target: RigTarget) => {
     });
 
     // Each on its own user, so they can run side by side: the first waits half a minute.
-    it.concurrent('installs in spite of a lock whose installer is gone', async () => {
-        await sessions.get('u-bash')!.ok(leakLock('leaked'));
+    it.concurrent('installs once, for all windows, in spite of a lock whose installer is gone', async () => {
+        const rig = sessions.get('u-bash')!;
+        await rig.ok(leakLock('leaked'));
+        // They all find out at the same moment; this keeps them at replacing the lock for a while.
+        await rig.ok(`echo ${encoded('#!/bin/sh\ncase "$*" in *server_install.lock*) sleep "0.$(( $$ % 10 ))" ;; esac\nexec /bin/rm "$@"\n')} | base64 -d > "$HOME/bin/rm"; chmod +x "$HOME/bin/rm"`);
 
-        await expect(connect('u-bash', 'leaked')).resolves.toMatchObject({ exitCode: 0 });
-        // The lock works again: the windows after this one share its server.
-        const windows = await Promise.all([connect('u-bash', 'leaked'), connect('u-bash', 'leaked')]);
-        expect(new Set(windows.map(w => w.connectionToken)).size).toBe(1);
+        const windows = await Promise.all(Array.from({ length: 5 }, () => connect('u-bash', 'leaked')));
+
+        expect(new Set(windows.map(w => `${w.listeningOn} ${w.connectionToken}`)).size).toBe(1);
+        expect(await rig.ok('grep -c /leaked/ "$HOME/orst-server/downloads"')).toBe('1');
         expect(await serverCount('u-bash', 'leaked')).toBe('1');
     }, 90_000);
 
-    it.concurrent('waits for the address of a server whose launcher has exited', async () => {
-        await expect(connect('u-zsh', 'daemon', 'daemon')).resolves.toMatchObject({ exitCode: 0 });
+    it.concurrent('waits for the address of a server whose launcher has exited, and finds that server again', async () => {
+        const first = await connect('u-zsh', 'daemon', 'daemon');
+        const again = await connect('u-zsh', 'daemon', 'daemon');
+
+        expect(again).toMatchObject({ listeningOn: first.listeningOn, connectionToken: first.connectionToken });
+    });
+
+    it.concurrent('installs again what an interrupted 1.5.1 left half-extracted, once it has failed to start', async () => {
+        const rig = sessions.get('u-dash')!;
+        await rig.ok(`mkdir -p "$HOME/orst install/half/bin/${COMMIT}" && cd "$HOME/orst install/half/bin/${COMMIT}" && tar -xzf "$HOME/orst-server/good.tgz" && : > out/main.js`);
+
+        // Offline, it is still tried: the reason may be another one, and gone.
+        for (const what of ['missing', 'missing']) {
+            await expect(connect('u-dash', 'half', what)).rejects.toThrow(ServerInstallError);
+            expect(await rig.ok(`ls "$HOME/orst install/half/bin/${COMMIT}"`)).toContain('product.json');
+        }
+        const attempts = [await connect('u-dash', 'half').catch(() => undefined), await connect('u-dash', 'half').catch(() => undefined)];
+        expect(attempts[1]).toMatchObject({ exitCode: 0 });
     });
 
     it.concurrent('starts a reachable server when the data directory was deleted under a running one', async () => {
@@ -195,12 +218,27 @@ describeRig('server install', (target: RigTarget) => {
         expect(second.listeningOn).not.toBe(first.listeningOn);
     });
 
-    it.concurrent('replaces an installed server of another commit', async () => {
+    it.concurrent('replaces an installed server of another commit, and never leaves the host without one', async () => {
+        const rig = sessions.get('u-tcsh')!;
+        const dir = `"$HOME/orst install/commit/bin"`;
+        const installedCommit = () => rig.ok(`cat ${dir}/${COMMIT}/product.json`);
         await connect('u-tcsh', 'commit');
-        await sessions.get('u-tcsh')!.ok(`cd "$HOME/orst install/commit/bin/${COMMIT}" && echo '{ "commit": "badbadbad" }' > product.json`);
+        await rig.ok(`echo '{ "commit": "badbadbad" }' > ${dir}/${COMMIT}/product.json`);
+
+        // The new one cannot be moved into place.
+        await rig.ok(`echo ${encoded('#!/bin/sh\ncase "$*" in *.installing.*) echo "mv: no" >&2; exit 1 ;; esac\nexec /bin/mv "$@"\n')} | base64 -d > "$HOME/bin/mv"; chmod +x "$HOME/bin/mv"`);
+        await expect(connect('u-tcsh', 'commit')).rejects.toThrow(/moving the server/);
+        expect(await installedCommit()).toContain('badbadbad');
+        await rig.ok('rm "$HOME/bin/mv"');
+
+        // Interrupted between the two moves, and then no network.
+        await rig.ok(`cd ${dir} && mv ${COMMIT} .${COMMIT}.old`);
+        await expect(connect('u-tcsh', 'commit', 'missing')).rejects.toThrow(/404/);
+        expect(await installedCommit()).toContain('badbadbad');
 
         await connect('u-tcsh', 'commit');
-        expect(await sessions.get('u-tcsh')!.ok(`cat "$HOME/orst install/commit/bin/${COMMIT}/product.json"`)).toContain(COMMIT);
+        expect(await installedCommit()).toContain(COMMIT);
+        expect(await rig.ok(`ls -A ${dir}`)).toBe(COMMIT);
     });
 
     it.concurrent('is not affected by what the login profile does to the shell, nor by a missing od', async () => {

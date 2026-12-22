@@ -39,6 +39,10 @@ SERVER_DATA_DIR=%%SERVER_DATA_DIR%%
 SERVER_DATA_DIR_FLAG=(%%SERVER_DATA_DIR_FLAG%%)
 SERVER_DIR="$SERVER_DATA_DIR/bin/$DISTRO_COMMIT"
 SERVER_SCRIPT="$SERVER_DIR/bin/$SERVER_APP_NAME"
+# Fork: in a server tree whose server would not start; the next connect installs it again.
+FAILED_MARK="$SERVER_DIR/.failed"
+# Fork: the tree being replaced, until the new one is in its place.
+OLD_DIR="$SERVER_DATA_DIR/bin/.$DISTRO_COMMIT.old"
 SERVER_LOGFILE="$SERVER_DATA_DIR/.$DISTRO_COMMIT.log"
 SERVER_PIDFILE="$SERVER_DATA_DIR/.$DISTRO_COMMIT.pid"
 SERVER_TOKENFILE="$SERVER_DATA_DIR/.$DISTRO_COMMIT.token"
@@ -74,7 +78,8 @@ print_install_results_and_exit() {
 # Exit code 1 is final; 2 means "try again", which keeps a reconnecting window retrying.
 fail_install() {
   echo "Error $2"
-  [[ -z $STAGING_DIR ]] || rm -rf -- "$STAGING_DIR"
+  # $FAILED_MARK: without a new server, the one that is there gets another chance.
+  [[ -z $STAGING_DIR ]] || rm -rf -- "$STAGING_DIR" "$FAILED_MARK"
   print_install_results_and_exit "$1"
 }
 
@@ -184,6 +189,23 @@ commit_matches() {
   [[ -z $commit || $commit == "$DISTRO_COMMIT" ]]
 }
 
+# Fork: the file that is missing in the server tree $1, if any: the launcher, or one it starts.
+# A full disk leaves them empty.
+missing_file() {
+  local file
+  if [[ ! -s "$1/bin/$SERVER_APP_NAME" ]]; then
+    echo "bin/$SERVER_APP_NAME"
+    return
+  fi
+  grep -oE '\$ROOT/(node|out/[A-Za-z0-9._/-]+\.js)' "$1/bin/$SERVER_APP_NAME" | while read -r file; do
+    file="${file#\$ROOT/}"
+    if [[ ! -s "$1/$file" ]]; then
+      echo "$file"
+      break
+    fi
+  done
+}
+
 download_with() {
   case $1 in
     wget)
@@ -202,21 +224,22 @@ download_with() {
 
 # Fork: whether pid $1 is our server. /proc first, because BusyBox ps has neither -p nor -A
 # (upstream #348) and some images have no ps: the server then looked dead on every reconnect,
-# and a second one was started. Matching whole arguments, a reused pid cannot pass for it.
+# and a second one was started. Matching whole arguments, a reused pid cannot pass for it. Known
+# by its token file, not by $SERVER_SCRIPT, which may be a launcher that starts another program.
 is_server_process() {
-  local arg has_script='' has_start=''
+  local arg has_token='' has_start=''
   if [[ -r /proc/self/cmdline ]]; then
     while IFS= read -r -d '' arg; do
-      if [[ $arg == "$SERVER_SCRIPT" ]]; then
-        has_script=yes
+      if [[ $arg == "$SERVER_TOKENFILE" ]]; then
+        has_token=yes
       elif [[ $arg == --start-server ]]; then
         has_start=yes
       fi
     done 2>/dev/null <"/proc/$1/cmdline"
-    [[ -n $has_script && -n $has_start ]]
+    [[ -n $has_token && -n $has_start ]]
   else
-    # -ww: some versions cut the line at 80 columns, before the end of $SERVER_SCRIPT.
-    [[ "$(ps -ww -o args= -p "$1" 2>/dev/null)" == *"$SERVER_SCRIPT"*--start-server* ]]
+    # -ww: some versions cut the line at 80 columns, before the token file.
+    [[ "$(ps -ww -o args= -p "$1" 2>/dev/null)" == *--start-server*"$SERVER_TOKENFILE"* ]]
   fi
 }
 
@@ -232,7 +255,7 @@ find_server_process() {
     done
   else
     ps -ww -A -o pid= -o args= 2>/dev/null | while read -r pid args; do
-      if [[ $args == *"$SERVER_SCRIPT"*--start-server* ]]; then
+      if [[ $args == *--start-server*"$SERVER_TOKENFILE"* ]]; then
         echo "$pid"
         break
       fi
@@ -318,6 +341,13 @@ try_install_lock() {
 # failed every other window. But a lock without a living holder is not waited for any longer
 # than that: up to 1.5.1 the server inherited it, and kept it for its whole life when the
 # installer was killed. The file is then replaced, and with it the lock.
+lock_holder_lives() {
+  local holder
+  holder="$(cat -- "$LOCKFILE" 2>/dev/null)"
+  [[ $holder =~ ^[0-9]+$ ]] && kill -0 "$holder" 2>/dev/null
+}
+
+LOCKED=
 while true; do
   finish_if_server_is_up
   if ! exec 9<>"$LOCKFILE"; then
@@ -329,17 +359,25 @@ while true; do
     break
   fi
 
-  LOCK_HOLDER="$(cat -- "$LOCKFILE" 2>/dev/null)"
-  if [[ $LOCK_HOLDER =~ ^[0-9]+$ ]] && kill -0 "$LOCK_HOLDER" 2>/dev/null; then
-    if (( SECONDS >= 300 )); then
-      fail_install 2 "another connection to this host has been installing the server for 5 minutes (process $LOCK_HOLDER there); try again when it is done"
+  if (( SECONDS >= 300 )); then
+    rmdir -- "$LOCKFILE.stale" 2>/dev/null
+    fail_install 2 "another connection to this host has been installing the server for 5 minutes (it holds $LOCKFILE); try again when it is done"
+  elif (( SECONDS >= 30 )) && ! lock_holder_lives && mkdir -- "$LOCKFILE.stale" 2>/dev/null; then
+    # One window at a time, and looked at again: by now another one may have replaced the lock,
+    # and taken it a moment ago.
+    sleep 1
+    if ! lock_holder_lives; then
+      echo "Warning: $LOCKFILE is held by no installer, replacing it" >&2
+      rm -rf -- "$LOCKFILE" "$LOCKFILE.d"
+      if exec 9<>"$LOCKFILE" && try_install_lock; then
+        echo $$ > "$LOCKFILE"
+        LOCKED=yes
+      fi
     fi
-  elif (( SECONDS >= 30 )); then
-    echo "Warning: $LOCKFILE is held by no installer, replacing it" >&2
-    if ! rm -rf -- "$LOCKFILE" "$LOCKFILE.d"; then
+    rmdir -- "$LOCKFILE.stale"
+    if [[ -n $LOCKED ]]; then
       break
     fi
-    continue
   fi
   if (( SECONDS < 10 )); then
     sleep 0.2 || sleep 1
@@ -348,8 +386,13 @@ while true; do
   fi
 done
 
+# Fork: an installer was interrupted between the two moves below.
+if [[ ! -e $SERVER_DIR && -d $OLD_DIR ]]; then
+  mv -- "$OLD_DIR" "$SERVER_DIR"
+fi
+
 # Check if server script is already installed
-if [[ ! -f "$SERVER_SCRIPT" ]] || ! commit_matches "$SERVER_DIR"; then
+if [[ ! -f "$SERVER_SCRIPT" || -e $FAILED_MARK ]] || ! commit_matches "$SERVER_DIR"; then
   case "$PLATFORM" in
     darwin | linux | alpine | freebsd )
       ;;
@@ -384,11 +427,13 @@ if [[ ! -f "$SERVER_SCRIPT" ]] || ! commit_matches "$SERVER_DIR"; then
         DOWNLOADED=yes
         break
       fi
+      # Fork: the address stays out of the log and the dialog, a mirror's credential may be in it.
+      DOWNLOAD_ERROR="${DOWNLOAD_ERROR//"$SERVER_DOWNLOAD_URL"/the server}"
       echo "$DOWNLOAD_ERROR" >&2
     fi
   done
   if [[ -z $DOWNLOADED ]]; then
-    fail_install 1 "downloading server from $SERVER_DOWNLOAD_URL: ${DOWNLOAD_ERROR##*$'\n'}"
+    fail_install 1 "downloading the server: ${DOWNLOAD_ERROR##*$'\n'} (see remote.SSH.serverDownloadUrlTemplate)"
   fi
 
   # Fork: -o, or root would keep the archive's owner - an ordinary user's uid on this host.
@@ -397,25 +442,27 @@ if [[ ! -f "$SERVER_SCRIPT" ]] || ! commit_matches "$SERVER_DIR"; then
     if head -c 512 "$SERVER_ARCHIVE" | grep -qiE '<(!doctype|html)'; then
       TAR_ERROR="it is a web page, not a server archive (a proxy or login page?)"
     fi
-    fail_install 1 "extracting server from $SERVER_DOWNLOAD_URL: $(echo "$TAR_ERROR" | grep -m 1 .)"
+    fail_install 1 "extracting the downloaded server: $(echo "$TAR_ERROR" | grep -m 1 .)"
   fi
 
-  if [[ ! -s "$STAGING_DIR/server/bin/$SERVER_APP_NAME" ]]; then
-    fail_install 1 "server contents are corrupted: no bin/$SERVER_APP_NAME in $SERVER_DOWNLOAD_URL"
+  MISSING_FILE="$(missing_file "$STAGING_DIR/server")"
+  if [[ -n $MISSING_FILE ]]; then
+    fail_install 1 "server contents are corrupted: no $MISSING_FILE in the downloaded archive"
   fi
 
   if ! commit_matches "$STAGING_DIR/server"; then
-    fail_install 1 "$SERVER_DOWNLOAD_URL is not the server for commit $DISTRO_COMMIT, which this client needs (see remote.SSH.serverDownloadUrlTemplate and remote.SSH.serverValidation)"
+    fail_install 1 "the downloaded server is not the one for commit $DISTRO_COMMIT, which this client needs (see remote.SSH.serverDownloadUrlTemplate and remote.SSH.serverValidation)"
   fi
 
-  # Without a lock another installer may have finished first; its server may be running.
-  if [[ ! -f "$SERVER_SCRIPT" ]] || ! commit_matches "$SERVER_DIR"; then
-    if ! MOVE_ERROR="$(rm -rf -- "${SERVER_DIR:?}" 2>&1 && mv -- "$STAGING_DIR/server" "$SERVER_DIR" 2>&1)"; then
-      fail_install 1 "moving the server to $SERVER_DIR: $MOVE_ERROR"
-    fi
-    SERVER_REPLACED=yes
+  # The old tree is set aside, and only deleted when the new one is in its place.
+  rm -rf -- "$OLD_DIR"
+  if ! MOVE_ERROR="$({ [[ ! -e $SERVER_DIR ]] || mv -- "$SERVER_DIR" "$OLD_DIR"; } 2>&1 && mv -- "$STAGING_DIR/server" "$SERVER_DIR" 2>&1)"; then
+    [[ -e $SERVER_DIR || ! -e $OLD_DIR ]] || mv -- "$OLD_DIR" "$SERVER_DIR"
+    fail_install 1 "moving the server to $SERVER_DIR: $MOVE_ERROR"
   fi
-  rm -rf -- "$STAGING_DIR"
+  SERVER_REPLACED=yes
+  rm -rf -- "$OLD_DIR" "$STAGING_DIR"
+  STAGING_DIR=
 else
   echo "Server script already installed in $SERVER_SCRIPT"
 fi
@@ -496,7 +543,9 @@ while true; do
   SERVER_WAITED=$(( SECONDS - SERVER_WAIT_STARTED ))
   if [[ -z $SERVER_ALIVE ]] && (( SERVER_STATUS != 0 || SERVER_WAITED >= 17 )); then
     SERVER_ERROR="$(grep -iE -m 1 'error|not found|denied|cannot|no space' "$SERVER_LOGFILE" 2>/dev/null)"
-    fail_install 1 "server did not start successfully: ${SERVER_ERROR:-see $SERVER_LOGFILE on the remote host} (if its files are damaged, delete $SERVER_DIR there and reconnect)"
+    # Fork: its files may be damaged; 1.5.1 took a half-extracted server for an installed one.
+    [[ -z $SERVER_STARTED ]] || touch -- "$FAILED_MARK"
+    fail_install 1 "server did not start successfully: ${SERVER_ERROR:-see $SERVER_LOGFILE on the remote host} (the next connect installs it again)"
   fi
   if (( SERVER_WAITED >= 60 )); then
     SERVER_ERROR="$(grep . "$SERVER_LOGFILE" 2>/dev/null | tail -n 1) (last line of $SERVER_LOGFILE on the remote host)"
@@ -509,6 +558,11 @@ while true; do
   fi
   sleep 0.5 || sleep 1
 done
+
+# Fork: the launcher has left the server in the background: that is the one to look for.
+if [[ -z $SERVER_ALIVE ]]; then
+  find_server_process > "$SERVER_PIDFILE"
+fi
 
 # Finish server setup
 finish_with_running_server

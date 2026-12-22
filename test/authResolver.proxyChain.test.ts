@@ -31,6 +31,7 @@ describe('resolveProxyChain', () => {
     // OpenSSH runs `ssh -J a … b`, and -J overrides what `b` is configured with.
     it('takes an entry written as an ssh URI', () => {
         expect(chain('Host box\n    ProxyJump ssh://ops@bastion:2200,ssh://last\n', 'box').hops).toEqual(['ops@bastion:2200', 'last']);
+        expect(chain('Host box\n    ProxyJump ssh://alice%40corp@gate\nMatch originalhost gate user alice@corp\n    ProxyJump outer\n', 'box').hops).toEqual(['outer', 'alice@corp@gate']);
     });
 
     it('follows only the first entry of a list', () => {

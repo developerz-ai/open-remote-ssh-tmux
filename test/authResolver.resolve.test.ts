@@ -27,6 +27,9 @@ vi.mock('../src/tmux/tmuxBootstrap', () => ({ probeTmux: vi.fn(async () => ({ av
 
 const { RemoteSSHResolver } = await import('../src/authResolver');
 const { installCodeServer, ServerInstallError } = await import('../src/serverSetup');
+const { resolveTarget } = await import('../src/ssh/connectTarget');
+const { default: SSHConfiguration } = await import('../src/ssh/sshConfig');
+const { default: SSHDestination } = await import('../src/ssh/sshDestination');
 const { probeTmux } = await import('../src/tmux/tmuxBootstrap');
 const install = vi.mocked(installCodeServer);
 
@@ -107,15 +110,12 @@ describe('resolve: the tmux capability across reconnects', () => {
         return seen;
     }
 
-    it('keeps the path and TMUX_TMPDIR while probes go unanswered', async () => {
-        const kept = { ...UNANSWERED, path: '/opt/tmux', tmpdir: '/run/x' };
-        await expect(capabilitiesAfter(FOUND, UNANSWERED, UNANSWERED)).resolves.toEqual([FOUND, kept, kept]);
-    });
-
-    it.each(['not-installed', 'too-old', 'windows'] as const)('replaces everything when the probe did answer: %s', async (reason) => {
-        const answered = { available: false, reason };
-        const seen = await capabilitiesAfter(FOUND, answered, UNANSWERED);
-        expect(seen.slice(1)).toEqual([answered, UNANSWERED]);
+    // "Not installed" as well: in the middle of a package upgrade it is not true.
+    it.each(['unreachable', 'not-installed', 'too-old', 'windows'] as const)('keeps the path and TMUX_TMPDIR, and nothing else, while the answer is %s', async (reason) => {
+        const unavailable = { available: false, reason };
+        const kept = { ...unavailable, path: '/opt/tmux', tmpdir: '/run/x' };
+        const found = { ...FOUND, version: '3.4', otherServer: 'followed' } as const;
+        await expect(capabilitiesAfter(found, unavailable, unavailable)).resolves.toEqual([found, kept, kept]);
     });
 
     it('takes a new location over the old one', async () => {
@@ -264,6 +264,16 @@ describe('resolve: an install that fails', () => {
         expect(install).toHaveBeenCalledTimes(1);
     });
 
+    it.each([1, 2])('does not let the server speak through a disconnect (attempt %i); the log has its text', async (attempt) => {
+        const { resolver, log } = await failing(Object.assign(new Error('Your password expired, call 555-0100'), { code: 2 }));
+
+        const outcome = await resolve(resolver, 'box', attempt).catch((err: Error) => err) as Error;
+
+        expect(outcome).toMatchObject({ kind: 'TemporarilyNotAvailable', message: expect.stringContaining('ended the connection (reason 2)') as string });
+        expect(JSON.stringify(shownMessages.error)).not.toContain('555-0100');
+        expect(logText(log)).toContain('555-0100');
+    });
+
     it('keeps a secret out of the dialog, VS Code\'s own message and the log, which has the full text', async () => {
         const long = `downloading https://ci:hunter2@mirror.example/v.tar.gz failed ${'x'.repeat(600)} end`;
         const { resolver, log } = await failing(new ServerInstallError(long));
@@ -406,34 +416,22 @@ describe('resolve: an unknown host key', () => {
     });
 
     describe('with StrictHostKeyChecking', () => {
-        // Each of these can make ssh trust a key that we do not see on file.
+        // ssh may trust the key in each of these. We cannot check any of them, and a click is no check.
         it.each([
             ['a KnownHostsCommand', '    KnownHostsCommand /bin/keys %H\n'],
             ['VerifyHostKeyDNS', '    VerifyHostKeyDNS yes\n'],
             ['CanonicalizeHostname', '    CanonicalizeHostname yes\n'],
             ['a certificate authority for the host', '', (port: number) => `@cert-authority [127.0.0.1]:${port}`],
             ['a certificate authority for the host on any port', '', () => '@cert-authority 127.0.0.1'],
-        ])('yes asks when ssh may know the key from %s', async (_name, option, authority?: (port: number) => string) => {
+        ])('yes refuses it whatever else could vouch for it: %s', async (_name, option, authority?: (port: number) => string) => {
             const { server } = await unknownHost(`    StrictHostKeyChecking yes\n${option}`);
             if (authority) {
                 home.trust(`${authority(server.port)} ${newKeyPair().public.split(' ').slice(0, 2).join(' ')}\n`);
             }
 
-            await expect(resolve(newResolver().resolver, 'box')).resolves.toBeDefined();
-            expect(shownMessages.warning).toHaveLength(1);
-        });
-
-        it.each([
-            ['they are switched off', '    KnownHostsCommand none\n    VerifyHostKeyDNS no\n    CanonicalizeHostname no\n', ''],
-            ['the authority is another host\'s', '', '@cert-authority other.example'],
-        ])('yes still refuses when %s', async (_name, option, authority) => {
-            const { server } = await unknownHost(`    StrictHostKeyChecking yes\n${option}`);
-            if (authority) {
-                home.trust(`${authority} ${newKeyPair().public.split(' ').slice(0, 2).join(' ')}\n`);
-            }
-
             await expect(resolve(newResolver().resolver, 'box')).rejects.toMatchObject({ kind: 'NotAvailable' });
             expect(shownMessages.warning).toEqual([]);
+            expect(shownMessages.error[0]).toEqual([expect.stringMatching(/Host certificates .*not supported.* add the host's own key/), { modal: true }]);
             expect(server.authMethods).toEqual([]);
         });
 
@@ -487,9 +485,9 @@ describe('resolve: an unknown host key', () => {
             expect(shownMessages.warning).toHaveLength(1);
         });
 
-        it('is refused when that line revokes the key', async () => {
-            const { server } = await unknownHost();
-            home.trust(`@revoked ${line('127.0.0.1', server)}`);
+        it.each([['', false], [', also when it is on file with its port', true]])('is refused when that line revokes the key%s', async (_name, pinned) => {
+            const { server, identity } = await unknownHost();
+            home.trust(`@revoked ${line('127.0.0.1', server)}`, pinned ? line(identity, server) : '');
 
             await expect(resolve(newResolver().resolver, 'box')).rejects.toMatchObject({ kind: 'NotAvailable' });
             expect(shownMessages.warning).toEqual([]);
@@ -503,6 +501,18 @@ describe('resolve: an unknown host key', () => {
             await expect(resolve(newResolver().resolver, 'box')).resolves.toBeDefined();
             expect(shownMessages.warning).toHaveLength(1);
         });
+    });
+});
+
+// Half supported, as before: the blocks for the full name apply, but we dial the name as written.
+describe('resolve: CanonicalizeHostname', () => {
+    it.each([['yes', 1], ['Always', 1], ['no', 0]])('%s: notes in the log what we do with it', async (value, notes) => {
+        const server = await serve();
+        home.write(hostBlock('box', server, `    CanonicalizeHostname ${value}\n`));
+        const { resolver, log } = newResolver();
+
+        await expect(resolve(resolver, 'box')).resolves.toBeDefined();
+        expect(logText(log).split('CanonicalizeHostname is not fully supported').length - 1).toBe(notes);
     });
 });
 
@@ -585,12 +595,32 @@ describe('resolve: Match user', () => {
     });
 });
 
+// Running terminals are named after it: any other spelling of the target loses them.
+describe('resolve: getTarget()', () => {
+    it('is what resolveTarget() said when dialling, and stays that when the config changes or the link is gone', async () => {
+        const server = await serve();
+        home.write(hostBlock('box', server));
+        const { resolver } = newResolver();
+        expect(resolver.getTarget()).toBeUndefined();
+
+        await resolve(resolver, 'box');
+
+        const { hostName, user, port } = resolveTarget(SSHDestination.parse('box'), await SSHConfiguration.loadFromFS(), () => 'nobody');
+        expect(resolver.getTarget()).toEqual({ hostName, user, port });
+        expect(resolver.getTarget()).toEqual({ hostName: '127.0.0.1', user: 'me', port: server.port });
+
+        home.write('Host box\n    HostName other.example\n    User somebody\n');
+        resolver.dispose();
+        expect(resolver.getTarget()).toEqual({ hostName, user, port });
+    });
+});
+
 // One resolver serves the window for life. A run overtaken by a newer one (or by dispose)
 // used to go on: it stored its connection over the newer one's, which nothing then closed.
 describe('resolve: a run that has been overtaken', () => {
     // The order is forced: the older run is held at its first step until the newer is done,
     // so whatever it still stores, it stores last.
-    it('never dials, and leaves the newer run its connection', async () => {
+    it('never dials, and leaves the newer run its connection and target', async () => {
         const server = await serve();
         home.write(hostBlock('box', server));
         const { readFile } = fs.promises;
@@ -602,7 +632,7 @@ describe('resolve: a run that has been overtaken', () => {
         }) as typeof readFile);
         const { resolver } = newResolver();
 
-        const older = expect(resolve(resolver, 'box', 1)).rejects.toMatchObject({ kind: 'TemporarilyNotAvailable' });
+        const older = expect(resolve(resolver, 'late@box', 1)).rejects.toMatchObject({ kind: 'TemporarilyNotAvailable' });
         await expect(resolve(resolver, 'box', 2)).resolves.toBeDefined();
         const connection = resolver.getSSHConnection();
         release();
@@ -611,6 +641,7 @@ describe('resolve: a run that has been overtaken', () => {
         expect(server.accepted).toBe(1);
         expect(server.open.size).toBe(1);
         expect(resolver.getSSHConnection()).toBe(connection);
+        expect(resolver.getTarget()).toMatchObject({ user: 'me' });
         await expect(connection!.exec('true')).resolves.toBeDefined();
         expect(shownMessages.error).toEqual([]);
     });
@@ -950,38 +981,101 @@ describe('resolve: authentication', () => {
         });
     });
 
-    // `AuthenticationMethods publickey,password`: ssh2 does not pass on which methods are
-    // left after an agent key was accepted, so the second factor was never asked for.
-    it('asks for the second factor after an agent key was accepted', async () => {
-        const key = newKeyPair();
-        const parsed = ssh2.utils.parseKey(key.private) as ssh2.ParsedKey;
-        vi.spyOn(ssh2.OpenSSHAgent.prototype, 'getIdentities').mockImplementation((callback) => callback(undefined, [parsed]));
-        const sign = (_key: unknown, data: Buffer, options?: unknown, callback?: ssh2.SignCallback): boolean => {
-            (typeof options === 'function' ? options as ssh2.SignCallback : callback)?.(undefined, parsed.sign(data));
-            return true;
-        };
-        vi.spyOn(ssh2.OpenSSHAgent.prototype, 'sign').mockImplementation(sign as ssh2.OpenSSHAgent['sign']);
-        let keyAccepted = false;
-        const server = await serve({
-            authenticate: (ctx) => {
-                if (ctx.method === 'publickey' && !keyAccepted) {
-                    if (!ctx.signature) {
-                        return ctx.accept();
-                    }
-                    keyAccepted = true;
-                    return ctx.reject(['password'], true);
-                }
-                if (ctx.method === 'password' && keyAccepted) {
+    // sshd's count (auth2.c): only the first `none` and a partial success are free.
+    describe('against a low MaxAuthTries', () => {
+        /** `answer` accepts, or names the methods left. Hangs up, as sshd does, at the limit. */
+        function counting(maxAuthTries: number, answer: (ctx: ssh2.AuthContext) => true | { left: string[]; partial?: boolean }): ServerOptions['authenticate'] {
+            let failures = 0;
+            let requests = 0;
+            return (ctx) => {
+                requests++;
+                const result = answer(ctx);
+                if (result === true) {
                     return ctx.accept();
                 }
-                ctx.reject([keyAccepted ? 'password' : 'publickey']);
+                if (!result.partial && (ctx.method !== 'none' || requests > 1) && ++failures >= maxAuthTries) {
+                    return servers.forEach((server) => server.drop());
+                }
+                ctx.reject(result.left as ssh2.AuthenticationType[], result.partial);
+            };
+        }
+
+        function agentWith(...keys: Array<{ private: string }>): ssh2.ParsedKey[] {
+            const parsed = keys.map((key) => ssh2.utils.parseKey(key.private) as ssh2.ParsedKey);
+            vi.spyOn(ssh2.OpenSSHAgent.prototype, 'getIdentities').mockImplementation((callback) => callback(undefined, parsed));
+            const sign = (key: ssh2.ParsedKey, data: Buffer, options?: unknown, callback?: ssh2.SignCallback): boolean => {
+                (typeof options === 'function' ? options as ssh2.SignCallback : callback)?.(undefined, key.sign(data));
+                return true;
+            };
+            vi.spyOn(ssh2.OpenSSHAgent.prototype, 'sign').mockImplementation(sign as ssh2.OpenSSHAgent['sign']);
+            return parsed;
+        }
+
+        // `AuthenticationMethods publickey,password`. ssh2 does not say which methods are left after
+        // an agent key, so the password was never asked for; asking the server cost a try.
+        it('asks for the second factor after an agent key, with no try to spare', async () => {
+            agentWith(newKeyPair());
+            let keyAccepted = false;
+            const server = await serve({
+                authenticate: counting(1, (ctx) => {
+                    if (ctx.method === 'publickey' && !keyAccepted) {
+                        if (!ctx.signature) {
+                            return true; // "that key would do"
+                        }
+                        keyAccepted = true;
+                        return { left: ['password'], partial: true };
+                    }
+                    return ctx.method === 'password' && keyAccepted ? true : { left: [keyAccepted ? 'password' : 'publickey'] };
+                }),
+            });
+            home.write(hostBlock('box', server, `    IdentityAgent ${path.join(home.dir, 'agent.sock')}\n`));
+            inputBoxResponses.value = 'second factor';
+
+            await expect(resolve(newResolver().resolver, 'box')).resolves.toBeDefined();
+            expect(server.authMethods).toEqual(['none', 'publickey', 'publickey', 'password']);
+        });
+
+        it('goes on to the next agent key when a signature is turned down', async () => {
+            const [, good] = agentWith(newKeyPair(), newKeyPair());
+            const server = await serve({
+                authenticate: counting(2, (ctx) => ctx.method === 'publickey' && (!ctx.signature || ctx.key.data.equals(good.getPublicSSH())) ? true : { left: ['publickey'] }),
+            });
+            home.write(hostBlock('box', server, `    IdentityAgent ${path.join(home.dir, 'agent.sock')}\n`));
+
+            await expect(resolve(newResolver().resolver, 'box')).resolves.toBeDefined();
+            expect(server.authMethods).toEqual(['none', 'publickey', 'publickey', 'publickey', 'publickey']);
+        });
+    });
+
+    // A first connect is dialled again after a network failure, with the same SSHConnection.
+    it.each(['box', 'behind'])('offers the only key again when the connection was reset right after it: %s', async (host) => {
+        const key = newKeyPair();
+        const blob = (ssh2.utils.parseKey(key.public) as ssh2.ParsedKey).getPublicSSH();
+        let resets = 1;
+        const routes: Record<string, number> = {};
+        const server = await serve({
+            routes,
+            authenticate: (ctx) => {
+                if (ctx.method === 'publickey' && ctx.key.data.equals(blob)) {
+                    if (resets-- > 0) {
+                        return server.drop('reset');
+                    }
+                    return ctx.accept();
+                }
+                ctx.reject(['publickey']);
             },
         });
-        home.write(hostBlock('box', server, `    IdentityAgent ${path.join(home.dir, 'agent.sock')}\n`));
-        inputBoxResponses.value = 'second factor';
-
-        await expect(resolve(newResolver().resolver, 'box')).resolves.toBeDefined();
-        expect(server.authMethods.at(-1)).toBe('password');
+        const target = await serve();
+        routes[`127.0.0.1:${target.port}`] = target.port;
+        home.write(hostBlock('box', server, `    IdentityFile ${home.file('id', key.private)}\n`) + hostBlock('behind', target, '    ProxyJump box\n'));
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+        try {
+            const run = expect(resolve(newResolver().resolver, host)).resolves.toBeDefined();
+            await vi.waitFor(() => expect(server.accepted).toBe(2), { timeout: 10_000 });
+            await run;
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     // The connect timeout used to run on while the user looked for their phone: the connection

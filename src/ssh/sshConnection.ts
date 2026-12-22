@@ -5,7 +5,7 @@ import * as net from 'net';
 import * as fs from 'fs';
 import * as stream from 'stream';
 import { StringDecoder } from 'string_decoder';
-import { Client, ClientChannel, ClientErrorExtensions, ExecOptions, ShellOptions, ConnectConfig } from 'ssh2';
+import { AuthenticationType, Client, ClientChannel, ClientErrorExtensions, ExecOptions, ShellOptions, ConnectConfig } from 'ssh2';
 import { Server } from 'net';
 import { SocksConnectionInfo, createServer as createSocksServer } from 'simple-socks';
 import { escapeShellArg } from '../common/shellQuote';
@@ -87,6 +87,32 @@ const DEFAULT_READY_TIMEOUT_MS = 20_000;
  */
 function isDeadStream(sock: stream.Readable | undefined): boolean {
     return !!sock && (sock.destroyed || sock.readableEnded || (sock as stream.Duplex).writable === false);
+}
+
+/**
+ * Fork: `config` for one dial, with an auth handler that always gets the methods the server
+ * accepts now. After an agent key ssh2 passes on the list from before it, so the second factor
+ * of `AuthenticationMethods publickey,password` was never asked for, and asking the server to
+ * repeat the list (`none`) counts as a failed login. The server's answer is only in ssh2's
+ * debug output. That goes no further than this: it holds what the server sent, unredacted.
+ */
+function withCurrentAuthMethods(config: SSHConnectConfig): SSHConnectConfig {
+    const { authHandler } = config;
+    if (typeof authHandler !== 'function') {
+        return config;
+    }
+    let current: AuthenticationType[] | undefined;
+    return {
+        ...config,
+        debug: (message) => {
+            const answer = /^Inbound: Received USERAUTH_FAILURE \((.*)\)$/.exec(message);
+            if (answer) {
+                current = answer[1].split(',') as AuthenticationType[];
+            }
+        },
+        // `null` starts the login: nothing has been answered yet.
+        authHandler: (methodsLeft, partialSuccess, next) => authHandler(methodsLeft && (current ?? methodsLeft), partialSuccess, next),
+    };
 }
 
 /**
@@ -331,6 +357,11 @@ export default class SSHConnection extends EventEmitter {
             return this.__$connectPromise;
         }
 
+        // Fork: see isDeadStream(). Not cached: a new config.sock starts over.
+        if (isDeadStream(this.config.sock)) {
+            return Promise.reject(new Error('The stream to connect through is already closed'));
+        }
+
         // Only count real connection attempts. Every call that hits the cache
         // above (shell()/exec()/tunnel handlers all call connect() whenever they
         // need the connection) must not inflate `__retries` — the 'close'
@@ -352,12 +383,6 @@ export default class SSHConnection extends EventEmitter {
                     this.config.privateKey = fs.readFileSync(this.config.identity);
                 }
                 delete this.config.identity;
-            }
-
-            // Fork: see isDeadStream(). Final: only a new config.sock could change it.
-            if (isDeadStream(this.config.sock)) {
-                reject(new Error('The stream to connect through is already closed'));
-                return;
             }
 
             //Start ssh server connection
@@ -407,7 +432,7 @@ export default class SSHConnection extends EventEmitter {
                     this.__$connectPromise = null;
                     reject(this.__err ?? new Error('SSH connection closed before it was ready'));
                 }
-            }).connect({ ...this.config, readyTimeout: 0 });
+            }).connect({ ...withCurrentAuthMethods(this.config), readyTimeout: 0 });
             // Fork: ours instead of ssh2's `readyTimeout` — see ReadyDeadline. Reporting 'close'
             // settles a connect whose stream never does (a channel through a dead jump host).
             this.connecting = {

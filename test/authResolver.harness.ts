@@ -113,10 +113,15 @@ export class TestServer {
         return this;
     }
 
-    /** Cut every open connection, as a dropped network does. */
-    drop(): void {
+    /** Cut every open connection, as a dropped network does; `reset`: the client gets ECONNRESET. */
+    drop(how?: 'reset'): void {
         for (const client of this.open) {
-            (client as unknown as { _sock: net.Socket })._sock.destroy();
+            const { _sock: socket } = client as unknown as { _sock: net.Socket };
+            if (how === 'reset') {
+                socket.resetAndDestroy();
+            } else {
+                socket.destroy();
+            }
         }
     }
 

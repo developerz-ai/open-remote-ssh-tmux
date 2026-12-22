@@ -1,7 +1,6 @@
 # Server installation script
 
-# Fork: this file holds a connection token, is written for one connect only, and has been read
-# in full by now.
+# Fork: this file is written for one connect only, and has been read in full by now.
 Remove-Item -LiteralPath $PSCommandPath -Force -ea si
 
 $TMP_DIR="$env:TEMP\$([System.IO.Path]::GetRandomFileName())"
@@ -124,6 +123,12 @@ function failInstall($message) {
   exit 0
 }
 
+# Fork: an installer was interrupted between the two moves below.
+$OLD_DIR="$SERVER_DIR.old"
+if(!(Test-Path $SERVER_DIR) -and (Test-Path $OLD_DIR)) {
+  Move-Item $OLD_DIR $SERVER_DIR
+}
+
 # Check if server script is already installed
 if(!(Test-Path $SERVER_SCRIPT) -or !(commitMatches $SERVER_DIR)) {
   # Fork: as in the .sh, everything happens beside $SERVER_DIR, and moves there only when it is
@@ -153,34 +158,34 @@ if(!(Test-Path $SERVER_SCRIPT) -or !(commitMatches $SERVER_DIR)) {
     # (not just connect), so it aborted valid downloads on slower links.
     Invoke-RestMethod @REQUEST_ARGUMENTS
   } catch {
-    failInstall "downloading server from $SERVER_DOWNLOAD_URL - $($_.ToString())"
+    # Fork: the address stays out of the log and the dialog, a mirror's credential may be in it.
+    failInstall "downloading the server - $($_.ToString().Replace($SERVER_DOWNLOAD_URL, 'the server')) (see remote.SSH.serverDownloadUrlTemplate)"
   }
 
   if(!(Test-Path "vscode-server.tar.gz")) {
-    failInstall "downloading server from $SERVER_DOWNLOAD_URL"
+    failInstall "downloading the server (see remote.SSH.serverDownloadUrlTemplate)"
   }
 
   tar -xf vscode-server.tar.gz --strip-components 1
 
   if($LASTEXITCODE -ne 0) {
-    failInstall "extracting server from $SERVER_DOWNLOAD_URL - it is not a complete server archive, or the disk is full"
+    failInstall "extracting the downloaded server - it is not a complete server archive, or the disk is full"
   }
 
   del vscode-server.tar.gz
 
   if(!(Test-Path "$STAGING_DIR\bin\$SERVER_APP_NAME.cmd")) {
-    failInstall "server contents are corrupted: no bin\$SERVER_APP_NAME.cmd in $SERVER_DOWNLOAD_URL"
+    failInstall "server contents are corrupted: no bin\$SERVER_APP_NAME.cmd in the downloaded archive"
   }
 
   if(!(commitMatches $STAGING_DIR)) {
-    failInstall "$SERVER_DOWNLOAD_URL is not the server for commit $DISTRO_COMMIT, which this client needs (see remote.SSH.serverDownloadUrlTemplate and remote.SSH.serverValidation)"
+    failInstall "the downloaded server is not the one for commit $DISTRO_COMMIT, which this client needs (see remote.SSH.serverDownloadUrlTemplate and remote.SSH.serverValidation)"
   }
 
   cd $SERVER_DATA_DIR
   # Moving the old directory out of the way is all or nothing, where deleting it stops half-way
   # at the first file in use. Both moves are tried for 15 seconds, because a virus scanner may
   # still have the new files open.
-  $OLD_DIR="$SERVER_DIR.old"
   Remove-Item -Recurse -Force -ea si $OLD_DIR
   for($I = 1; ; $I++) {
     try {
@@ -236,7 +241,10 @@ else {
     del -Force $SERVER_TOKENFILE
   }
 
-  $SERVER_CONNECTION_TOKEN=%%SERVER_CONNECTION_TOKEN%%
+  # Fork: made here, as in the .sh: this script comes in a command line, which is no place for it.
+  $TOKEN_BYTES = New-Object byte[] 16
+  [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($TOKEN_BYTES)
+  $SERVER_CONNECTION_TOKEN = -join ($TOKEN_BYTES | ForEach-Object { $_.ToString("x2") })
   [System.IO.File]::WriteAllLines($SERVER_TOKENFILE, $SERVER_CONNECTION_TOKEN)
 
   # psQuote (not a bare '…') on the two paths: they are built from

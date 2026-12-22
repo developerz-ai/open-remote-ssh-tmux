@@ -111,7 +111,7 @@ export class HostKeyVerifier {
                 host: identity,
                 hostWithoutPort,
                 key,
-                promptForUnknownHost: async (id, fingerprint, certAuthority) => strict && !certAuthority
+                promptForUnknownHost: async (id, fingerprint) => strict
                     ? this.refuseNewHostKey(id, fingerprint)
                     : prompts.ask(() => this.promptNewHostKey(id, fingerprint)),
             }, files).then(
@@ -148,7 +148,8 @@ export class HostKeyVerifier {
 
     /**
      * Fork: the host-key algorithm order for a target, from the key types its
-     * known-hosts files (the same ones {@link buildHostVerifier} reads) hold for it.
+     * known-hosts files (the same ones {@link buildHostVerifier} reads) hold for it. When
+     * they hold none, the types under the host's name without the port, which it accepts too.
      */
     async preferredHostKeyAlgorithms(
         host: string,
@@ -157,7 +158,9 @@ export class HostKeyVerifier {
     ): Promise<Pick<ssh2.ConnectConfig, 'algorithms'>> {
         const identity = knownHostsLookupName(host, port, hostConfig.HostKeyAlias);
         const files = knownHostsFiles(hostConfig.UserKnownHostsFile, hostConfig.GlobalKnownHostsFile);
-        return hostKeyAlgorithms(await readKnownHostKeyTypes(identity, files));
+        const keyTypes = await readKnownHostKeyTypes(identity, files);
+        const hostWithoutPort = knownHostsNameWithoutPort(host, port, hostConfig.HostKeyAlias);
+        return hostKeyAlgorithms(keyTypes.length || hostWithoutPort === undefined ? keyTypes : await readKnownHostKeyTypes(hostWithoutPort, files));
     }
 
     /**
@@ -174,11 +177,15 @@ export class HostKeyVerifier {
         return answer === cont;
     }
 
-    /** Fork: an unknown host under `StrictHostKeyChecking yes` — see refusesUnknownHosts(). */
+    /**
+     * Fork: an unknown host under `StrictHostKeyChecking yes` — see refusesUnknownHosts(). ssh
+     * may trust the key all the same, by a host certificate, KnownHostsCommand or DNS. We can
+     * check none of them, and a click in a dialog is not a check, so the user has to record it.
+     */
     private refuseNewHostKey(identity: string, fingerprint: string): false {
         this.logger.error(`Host key verification failed for ${identity}: no key on file, and StrictHostKeyChecking is on`);
         void vscode.window.showErrorMessage(
-            `No host key is on file for '${identity}', and your SSH config sets StrictHostKeyChecking to yes, so the connection was refused. The host presented ${fingerprint}; if that is right, add the key to your known_hosts file and reconnect.`,
+            `No host key is on file for '${identity}', and your SSH config sets StrictHostKeyChecking to yes, so the connection was refused. Host certificates and other sources of host keys (KnownHostsCommand, VerifyHostKeyDNS) are not supported here. The host presented ${fingerprint}; if that is right, add the host's own key to your known_hosts file and reconnect.`,
             { modal: true }
         );
         return false;
