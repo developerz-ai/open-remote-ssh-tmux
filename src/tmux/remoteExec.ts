@@ -51,24 +51,20 @@ export function onTmuxServer(script: string, server: TmuxServer | undefined): st
         : `TMUX_TMPDIR=${escapeShellArg(server.tmpdir)}; export TMUX_TMPDIR; unset TMUX; ${script}`;
 }
 
-/** The line printed before the command: what precedes it came from the login shell. */
+/** The line printed before the command, with the pid of the shell that runs it: what precedes it
+ * came from the login shell. */
 const OUTPUT_MARKER = '__out';
-const OUTPUT_LINE_RE = new RegExp(`(?:^|\\n)${OUTPUT_MARKER}\\n`);
+const OUTPUT_LINE_RE = new RegExp(`(?:^|\\n)${OUTPUT_MARKER} (\\d+)\\n`);
 
 /** Marker prefix of the exit-status line the wrapper appends. */
 const RC_MARKER = '__rc=';
-
-/** The exit-status marker, whole and on a line of its own, so output that merely contains the
- * token (a session called `__rc=0`) or was cut off inside it can never be mistaken for it. The
- * LAST such line counts; an exit trap of the login shell may still print after it. */
-const RC_LINE_RE = new RegExp(`\\n${RC_MARKER}(\\d+)\\n`, 'g');
 
 /** Wrap `command` so the remote shell marks where its output (stdout and stderr) starts and prints its exit status
  * on a final marker line. The leading `\n`s keep the markers on their own lines even when the
  * output before them does not end with a newline. */
 export function wrapWithExitCode(command: string): string {
-    const start = `printf '\\n${OUTPUT_MARKER}\\n'`;
-    return loginShellCommand(`${start}; ${start} >&2; ${command}; printf '\\n${RC_MARKER}%s\\n' "$?"`);
+    const start = `printf '\\n${OUTPUT_MARKER} %s\\n' "$$"`;
+    return loginShellCommand(`${start}; ${start} >&2; ${command}; printf '\\n${RC_MARKER}%s %s\\n' "$?" "$$"`);
 }
 
 /** What came after the start marker; all of it when there is no marker (the callers' parsers skip
@@ -81,9 +77,15 @@ function afterStart(output: string): string {
 /** Split a {@link wrapWithExitCode} run into the command's own output and its exit status. No
  * status marker → `code: undefined`: the answer was cut short, so its last line is dropped
  * unless it is complete. Half a line can read as a different answer, and callers end sessions
- * and forget terminals on what a line says. */
+ * and forget terminals on what a line says.
+ *
+ * The status line is whole, on a line of its own, and from the shell that wrote the start line:
+ * a folder or a session may be called `__rc=0`, and an answer cut off after that is not a
+ * success. The LAST such line counts; an exit trap of the login shell may still print after it. */
 export function parseExitCode(stdout: string): { stdout: string; code: number | undefined } {
-    const rc = [...stdout.matchAll(RC_LINE_RE)].pop();
+    const shell = OUTPUT_LINE_RE.exec(stdout)?.[1];
+    const rcLine = new RegExp(`\\n${RC_MARKER}(\\d+)${shell === undefined ? '' : ` ${shell}`}\\n`, 'g');
+    const rc = [...stdout.matchAll(rcLine)].pop();
     return rc
         ? { stdout: afterStart(stdout.slice(0, rc.index)), code: parseInt(rc[1], 10) }
         : { stdout: afterStart(stdout.slice(0, stdout.lastIndexOf('\n') + 1)), code: undefined };

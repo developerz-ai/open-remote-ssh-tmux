@@ -173,6 +173,35 @@ describe('watchTmuxLayerInputs (05 b/h: settings and folder changes without a re
         expect(stillOff()).toBe(false);
     });
 
+    // No tmux on the host any more, say: nothing is wired, but the setting is on.
+    it('also when turning them back on wired nothing', async () => {
+        const layers = [fakeLayer(), undefined];
+        const { controller, change, reactions } = harness({ wire: async () => layers.shift() });
+        await controller.resolved();
+        change({ enabled: 'off' });
+        await settle();
+        const stillOff = reactions.offerCleanup.mock.calls[0][1];
+
+        change({ enabled: 'auto' });
+        await settle();
+
+        expect(controller.wired).toBe(false);
+        expect(stillOff()).toBe(false);
+    });
+
+    it('turning them off and on again without wiring anything: no clear and no offer', async () => {
+        const { controller, change, reactions } = harness({ wire: async () => undefined });
+        void controller.resolved(); // still wiring
+
+        change({ enabled: 'off' });
+        change({ enabled: 'auto' });
+        await settle();
+
+        expect(controller.wired).toBe(false);
+        expect(reactions.clearDefaultProfile).not.toHaveBeenCalled();
+        expect(reactions.offerCleanup).not.toHaveBeenCalled();
+    });
+
     it('turning them off while wiring is in flight clears our default only once that wiring has landed', async () => {
         let land!: (value: TmuxTerminalLayer) => void;
         const { controller, change, reactions } = harness({ wire: () => new Promise<TmuxTerminalLayer>(resolve => {

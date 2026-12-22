@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { SLOT_MAPPING_STATE_KEY } from '../../src/tmux/terminalProvider';
 import { buildEndSessionsCommand } from '../../src/tmux/endSessions';
-import { allEnded, fakeExec, FakeRemote, fakeState, flush, type LaunchOptions, makeProvider, ME, name, optionsOf, row, targetSession, useVirtualTime, wait } from './providerHarness';
+import {
+    CREATED, fakeExec, FakeRemote, fakeState, flush, isKill, type LaunchOptions, makeProvider, ME, name, optionsOf, row,
+    targetSession, useVirtualTime, wait,
+} from './providerHarness';
 
 // What a closed terminal means for its session, and closes that race everything else. The rest of the
 // provider's contract is in the sibling `terminalProvider.*.test.ts` files.
@@ -64,7 +67,7 @@ describe('explicit close kills the session (no invisible leftovers)', () => {
 
     /** Every `kill-session` command the provider issued. */
     const kills = (exec: ReturnType<typeof fakeExec>): string[] =>
-        exec.mock.calls.map(c => c[0]).filter(c => c.includes('kill-session'));
+        exec.mock.calls.map(c => c[0]).filter(c => isKill(c));
 
     /** Open slot 0 and hand back a `Terminal` double closed for `reason`. */
     async function openThenClose(reason: number | undefined, over: Parameters<typeof makeProvider>[0] = {}) {
@@ -83,7 +86,7 @@ describe('explicit close kills the session (no invisible leftovers)', () => {
     it('kills the tmux session when the user closes the terminal (reason 3)', async () => {
         const { exec, provider, state } = await openThenClose(3);
 
-        expect(kills(exec)).toEqual([buildEndSessionsCommand([{ name: name(0), owner: ME }])]);
+        expect(kills(exec)).toEqual([buildEndSessionsCommand([{ name: name(0), created: CREATED, owner: ME }])]);
         // The mapping goes with it: leaving it would make the next reload try to restore a
         // session that no longer exists, costing a pointless has-session round-trip.
         expect(provider.mappedSlots()).toEqual([]);
@@ -134,7 +137,7 @@ describe('explicit close kills the session (no invisible leftovers)', () => {
         // user can see (and close) it again. Silently swallowing the failure is what must
         // not happen to the rest of the close handling.
         const exec = vi.fn(async (command: string) => {
-            if (command.includes('kill-session')) {
+            if (isKill(command)) {
                 throw new Error('channel closed');
             }
             return { stdout: '', stderr: '' };
@@ -219,13 +222,9 @@ describe('races', () => {
     it('does not reuse a slot whose kill is still in flight', async () => {
         let releaseKill!: () => void;
         const killGate = new Promise<void>(res => { releaseKill = res; });
-        const exec = vi.fn(async (command: string) => {
-            if (command.includes('kill-session')) {
-                await killGate;
-            }
-            return { stdout: '', stderr: '' };
-        }) as unknown as ReturnType<typeof fakeExec>;
-        const { provider } = makeProvider({ exec });
+        const remote = new FakeRemote();
+        remote.intercept = command => isKill(command) ? killGate : undefined;
+        const { provider } = makeProvider({ rawExec: remote.exec });
 
         const profile = await provider.provideTerminalProfile(); // slot 0
         const term = {
@@ -250,7 +249,7 @@ describe('races', () => {
         let releaseKill!: () => void;
         const killGate = new Promise<void>(res => { releaseKill = res; });
         const remote = new FakeRemote();
-        remote.intercept = command => command.includes('kill-session') ? killGate : undefined;
+        remote.intercept = command => isKill(command) ? killGate : undefined;
         const opened: LaunchOptions[] = [];
         const { provider } = makeProvider({ rawExec: remote.exec, opened });
 
@@ -287,17 +286,13 @@ describe('races', () => {
     });
 
     it('keeps the slot of a session it could not end to itself, and frees it once that worked', async () => {
-        let failing = true;
-        const exec = vi.fn(async (command: string) => {
-            if (command.includes('kill-session')) {
-                if (failing) {
-                    throw new Error('channel closed');
-                }
-                return { stdout: allEnded(command), stderr: '' };
+        const remote = new FakeRemote();
+        remote.intercept = command => {
+            if (isKill(command)) {
+                throw new Error('channel closed');
             }
-            return { stdout: '', stderr: '' };
-        }) as unknown as ReturnType<typeof fakeExec>;
-        const { provider } = makeProvider({ exec });
+        };
+        const { provider } = makeProvider({ rawExec: remote.exec });
         const profile = await provider.provideTerminalProfile();
         const term = {
             creationOptions: optionsOf(profile),
@@ -308,7 +303,7 @@ describe('races', () => {
         await flush();
 
         expect(targetSession(optionsOf(await provider.provideTerminalProfile()))).toBe(name(1));
-        failing = false;
+        remote.intercept = () => undefined;
         await wait(5100); // when the kill is sent again
         expect(targetSession(optionsOf(await provider.provideTerminalProfile()))).toBe(name(0));
     });
@@ -318,25 +313,28 @@ describe('races', () => {
     // the only thing telling the next window which session belongs to which slot.
     it('persists slot state in order under concurrent writes', async () => {
         const writes: Array<Record<string, string>> = [];
+        let started = 0;
         const state = {
             keys: (): string[] => [],
             get: (_key: string, def?: unknown): unknown => def,
             update: async (key: string, value: unknown): Promise<void> => {
                 if (key === SLOT_MAPPING_STATE_KEY) {
-                    // Invert the natural completion order: an unserialised implementation
-                    // lets the earlier, smaller snapshot land last.
-                    const delay = 20 - writes.length * 10;
-                    await new Promise(res => setTimeout(res, Math.max(delay, 0)));
+                    // The first write is slow: an unserialised implementation lets it land last.
+                    const isFirst = started++ === 0;
+                    await wait(isFirst ? 50 : 0);
                     writes.push(value as Record<string, string>);
                 }
             },
         };
         const { provider } = makeProvider({ state });
 
-        await Promise.all([
+        const both = Promise.all([
             provider.provideTerminalProfile(),
             provider.provideTerminalProfile(),
         ]);
+        await wait(25);
+        expect(started).toBe(1); // the second waits for the first
+        await both;
         await flush();
 
         expect(Object.keys(writes[writes.length - 1])).toHaveLength(2); // newest snapshot wins
@@ -365,7 +363,7 @@ describe('close without a user reason (05 g)', () => {
     it('an absent reason (VS Code < 1.71) never kills, and is logged as unknown', async () => {
         const { exec, log } = await openThenClose(undefined, [row(name(0), false)]);
 
-        expect(exec.mock.calls.some(call => call[0].includes('kill-session'))).toBe(false);
+        expect(exec.mock.calls.some(call => isKill(call[0]))).toBe(false);
         expect(log.trace).toHaveBeenCalledWith(expect.stringContaining('slot 0 closed (unknown)'));
     });
 

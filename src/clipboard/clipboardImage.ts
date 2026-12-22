@@ -101,7 +101,8 @@ export function buildLocalCaptureCandidates(platform: string, outPath: string): 
                         + 'try { '
                         + `$stream = [IO.File]::Open(${escapePowerShellArg(outPath)}, 'Create'); `
                         // Print Screen and many capture tools leave the alpha bytes of a 32-bit
-                        // bitmap at zero, and WPF then saves a fully transparent PNG.
+                        // bitmap at zero, and WPF then saves a fully transparent PNG. Real
+                        // transparency goes too: only a look at every pixel tells the two apart.
                         + '$opaque = New-Object Windows.Media.Imaging.FormatConvertedBitmap($img, [Windows.Media.PixelFormats]::Rgb24, $null, 0); '
                         + '$encoder = New-Object Windows.Media.Imaging.PngBitmapEncoder; '
                         + '$encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($opaque)) | Out-Null; '

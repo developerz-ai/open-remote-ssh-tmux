@@ -20,7 +20,7 @@ const FOLDER_CHECK_DEADLINE_MS = 15000;
 /** What "Go to Running Terminal..." works with in this window, as it is at this moment. */
 export function runningTerminalsDeps(window: {
     readonly context: Pick<vscode.ExtensionContext, 'workspaceState'>;
-    readonly resolver: Pick<RemoteSSHResolver, 'getAuthority' | 'getSSHConnection' | 'getTmuxCapability'>;
+    readonly resolver: Pick<RemoteSSHResolver, 'getAuthority' | 'getSSHConnection' | 'getTarget' | 'getTmuxCapability'>;
     readonly terminals: Pick<PersistentTerminals, 'layer' | 'goTo' | 'focusRequests' | 'workspaceFileWindows'>;
     readonly history: Pick<RemoteLocationHistory, 'getHistory'>;
     readonly logger: Log;
@@ -37,7 +37,7 @@ export function runningTerminalsDeps(window: {
         clientId: resolveClientId(vscode.env.machineId, context.workspaceState),
         currentFolder: folder?.authority.startsWith(`${REMOTE_SSH_AUTHORITY}+`) ? canonicalWorkspaceKey(folder.path) : undefined,
         list: async () => listRunningTerminals(tmuxExec(resolver), capability?.path, {
-            hostKeys: await currentHostKeys(authority, logger),
+            hostKeys: await currentHostKeys(authority, logger, resolver.getTarget()),
             knownFolders: history.getHistory(host),
         }),
         openSessionNames: () => terminals.layer?.openSessions() ?? new Set(),

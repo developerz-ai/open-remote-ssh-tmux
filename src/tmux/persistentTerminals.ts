@@ -144,7 +144,7 @@ export class PersistentTerminals implements vscode.Disposable {
             // first connect, when nothing has been asked of the remote yet. Rewiring then read
             // "no answer" as "no tmux" and told the user to install it.
             connected: () => this.resolver.getTmuxCapability() !== undefined,
-            currentIdentity: () => currentTmuxIdentity(this.log),
+            currentIdentity: () => currentTmuxIdentity(this.log, this.resolver.getTarget()),
             clearDefaultProfile: () => void this.defaultProfile.reconcile(false, () => !this.layers.wired),
             offerCleanup: (identity, stillOff) => {
                 const sessions = { reaper: this.newReaper(), identities: workspaceIdentities(identity) };
@@ -161,7 +161,7 @@ export class PersistentTerminals implements vscode.Disposable {
 
     /**
      * A connect succeeded — *every* one, reconnects included: the controller wires the layer
-     * once and only refreshes it thereafter, since re-swapping the profile provider per
+     * once and as a rule only refreshes it thereafter, since re-swapping the profile provider per
      * reconnect would needlessly churn the registration and orphan the live one. Returns at
      * once; the resolver calls this on the connect path.
      */
@@ -187,7 +187,7 @@ export class PersistentTerminals implements vscode.Disposable {
         if (reason === 'windows' || reason === 'not-installed') {
             return undefined;
         }
-        const identity = this.layers.current?.identity ?? await currentTmuxIdentity(this.log);
+        const identity = this.layers.current?.identity ?? await currentTmuxIdentity(this.log, this.resolver.getTarget());
         return identity ? { reaper: this.newReaper(), identities: workspaceIdentities(identity) } : undefined;
     }
 

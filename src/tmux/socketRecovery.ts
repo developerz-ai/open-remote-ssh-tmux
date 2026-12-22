@@ -1,5 +1,5 @@
 // Reaching a tmux server whose socket file is gone. A script, not a command of its own: it opens
-// the capability probe and every command that lists sessions or can start a server, so it costs no
+// the capability probe and, as {@link REACH_SERVER}, every command that lists sessions or can start a server, so it costs no
 // round trip, and as good as nothing (`id` and one `test`) while the socket is there.
 
 /** Printed by {@link RESTORE_SOCKET} when it restored a socket. */
@@ -41,3 +41,11 @@ export const RESTORE_SOCKET = 'd="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"; s="$d/def
     + '[ "$n" = 1 ] && { [ -d "$d" ] || mkdir -m 700 "$d" || [ -d "$d" ]; } && [ -O "$d" ] && { [ -S "$s" ] || { kill -USR1 "$p" && r=1; }; } && k=0 '
     + '&& until [ -S "$s" ] || [ $k -ge 20 ]; do sleep 0.1; k=$((k+1)); done; '
     + `[ "$r" = 1 ] && [ -S "$s" ] && echo ${SOCKET_RECOVERED_MARKER}; }`;
+
+/**
+ * {@link RESTORE_SOCKET} for a command that needs the server: when the one server it asked has not
+ * brought its socket back in time (it is suspended, or the host is too busy), nothing after this
+ * runs and the exit status is missing, i.e. "could not ask". Going on would list no sessions, or
+ * start a second server, which the first then cuts off when it does get to its socket.
+ */
+export const REACH_SERVER = `${RESTORE_SOCKET}; [ "$r" != 1 ] || [ -S "$s" ] || exit 1`;

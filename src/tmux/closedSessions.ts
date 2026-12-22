@@ -10,23 +10,28 @@ import { UNANSWERED_RETRY_MS, type RemoteSession, type TmuxLog, type WorkspaceSe
 //    closing it, exactly as in stock open-remote-ssh; anything less leaves a session running that
 //    nothing will ever show again (an early version hid such sessions, reported as "1 lost");
 //  - this window created it for a terminal that never came, and tmux itself says that nobody has
-//    ever been attached to it ({@link ClosedSessions.killUnusedClaim}).
+//    ever been attached to it ({@link ClosedSessions.killUnusedClaim}). "This window" is also the
+//    one it was before a reload: while tmux hung, a claim waits on the host, and it runs when tmux
+//    goes on, whoever sent it long gone. The session carries this window's owner tag, and nothing
+//    here knows it: no tab, no mapping, no claim still out ({@link ClosedSessions.killOwed}).
 //
 // "We asked and got no answer" is not on the list. It once was, by accident: a claim that got no
 // answer and a tab the user closed shared one state, and a reload over a link that refused its
 // first second ended every running terminal. They are kept apart by name here.
 //
+// Either way the session is named by when it was created, too: a slot, and so a name, is used again,
+// and a kill can arrive late.
+//
 // A session somebody is attached to is never ended. VS Code reports a tab that was detached, or
 // dragged to another window, as closed by the user too (`endSessions.ts`); that one is left alone
 // for as long as it is in use there.
-
-/** How often one attempt looks again at a session its command spared although nobody uses it. */
-const MAX_LOOKS = 3;
 
 /** A session being ended by this window, which holds its slot from the close until it is over:
  * whatever has that name meanwhile is the session it started with. */
 interface Pursuit {
     readonly kind: 'closed-by-user' | 'unused-claim';
+    /** `#{session_created}` of the session to end, once that is known. */
+    created: number | undefined;
     /** Between two attempts, or out of them. */
     idle: boolean;
 }
@@ -34,6 +39,8 @@ interface Pursuit {
 export interface ClosedSessionsDeps {
     readonly sessions: WorkspaceSessions;
     readonly mapping: SlotMapping;
+    /** `slot` has a tab, or this window holds it for one: a claim that is still out does. */
+    readonly isOpen: (slot: number) => boolean;
     /** Save the mapping. Never rejects. */
     readonly save: () => void;
     readonly isDisposed: () => boolean;
@@ -60,14 +67,15 @@ export class ClosedSessions {
     /** The user closed `slot`'s tab: end its session, unless the tab turns out to have moved. The
      * command leaves at once: the window may be reloaded the next moment. */
     killClosedByUser(slot: number): void {
-        this.note(slot, { state: 'closed', created: this.deps.sessions.createdAt(slot) });
-        void this.pursue(slot, 'closed-by-user');
+        const created = this.deps.sessions.createdAt(slot);
+        this.note(slot, { state: 'closed', created });
+        void this.pursue(slot, 'closed-by-user', created);
     }
 
     /** This window claimed `slot` and no terminal will come for it. The claim may not even have
      * landed, and what is there may be something else altogether: only tmux's word decides. */
-    killUnusedClaim(slot: number): void {
-        void this.pursue(slot, 'unused-claim');
+    killUnusedClaim(slot: number, created?: number): void {
+        void this.pursue(slot, 'unused-claim', created);
     }
 
     /** `slot` has a tab again, or its session is another machine's. Nothing is owed any more. */
@@ -78,14 +86,25 @@ export class ClosedSessions {
 
     /**
      * Go through what is owed, against the remote as a connect has just read it: kills that were
-     * never confirmed are sent again, and notes that no longer fit what is there are dropped.
+     * never confirmed are sent again, claims nobody is waiting for any more are ended, and notes
+     * that no longer fit what is there are dropped.
      */
     killOwed(remote: ReadonlyMap<number, RemoteSession>): void {
-        for (const [slot, pursuit] of [...this.pursuits]) {
-            if (pursuit.kind === 'unused-claim' && remote.has(slot) && !isUnusedClaim(remote.get(slot))) {
-                this.settled(slot); // not what we created: restore it like any other
-            } else if (pursuit.idle) {
-                void this.pursue(slot, pursuit.kind);
+        const { mapping, isOpen } = this.deps;
+        for (const [slot, { kind, created, idle }] of [...this.pursuits]) {
+            const session = remote.get(slot);
+            const isAnother = session !== undefined && (kind === 'unused-claim'
+                ? !isUnusedClaim(session)
+                : created !== undefined && created !== session.created);
+            if (isAnother) {
+                this.settled(slot); // not what is to be ended: restore it like any other
+            } else if (idle) {
+                void this.pursue(slot, kind, created);
+            }
+        }
+        for (const [slot, session] of remote) {
+            if (isUnusedClaim(session) && !isOpen(slot) && !mapping.has(slot) && !this.isHeld(slot)) {
+                this.killUnusedClaim(slot, session.created);
             }
         }
         for (const slot of this.deps.mapping.closedSlots()) {
@@ -106,7 +125,7 @@ export class ClosedSessions {
         const isTheSame = session?.owner === 'me' && created === session.created;
         if (isTheSame && state === 'closed') {
             log.trace(`tmux terminal: slot ${slot} was closed by the user — killing it again`);
-            void this.pursue(slot, 'closed-by-user');
+            void this.pursue(slot, 'closed-by-user', created);
         } else if (session?.owner === 'me' && session.attached && (isTheSame || created === undefined)) {
             log.trace(`tmux terminal: slot ${slot} is in use in a tab that is not this window's — left alone`);
         } else {
@@ -124,24 +143,25 @@ export class ClosedSessions {
      *              ends the tab's process 250 ms to 5 s after the close
      *              - `gone`: over
      *              - `spared`: somebody was still attached. The remote goes on trying to 8 s
-     *   at ~9 s    a look at the list: gone, another machine's, or in use in a tab that moved: over.
-     *              Nobody on it: killed again, three looks in all ({@link killOnceUnused})
+     *   at ~9 s    a look at the list, and it is over: gone, another machine's, in use in a tab that
+     *              moved, or left there since. Nothing is killed so long after the close
      *   no answer  that attempt is over. The next follow after 5, 15, 45 and 60 s
      *   then       nothing more by itself. The note stays, and the next list a connect or its
      *              retry gets answered starts over ({@link killOwed}), in this window or a later one
+     *
+     * An unused claim gets one try per attempt, and needs no note: its session says it all.
      */
-    private async pursue(slot: number, kind: Pursuit['kind']): Promise<void> {
-        const pursuit: Pursuit = { kind, idle: false };
+    private async pursue(slot: number, kind: Pursuit['kind'], created: number | undefined): Promise<void> {
+        const pursuit: Pursuit = { kind, created, idle: false };
         this.pursuits.set(slot, pursuit);
-        const isCurrent = (): boolean => this.pursuits.get(slot) === pursuit;
         for (const pause of [...UNANSWERED_RETRY_MS, undefined]) {
-            const outcome = await (kind === 'closed-by-user' ? this.killOnceUnused(slot, isCurrent) : this.killIfNeverAttached(slot));
-            if (!isCurrent()) {
+            const outcome = await (kind === 'closed-by-user' ? this.killOnceUnused(slot, pursuit) : this.killIfNeverAttached(slot, pursuit));
+            if (!this.isCurrent(slot, pursuit)) {
                 return; // its tab is back, it was closed once more, or the layer is off
             }
             if (outcome !== 'unconfirmed') {
                 this.pursuits.delete(slot);
-                this.note(slot, outcome === 'moved' ? { state: 'moved', created: this.deps.sessions.createdAt(slot) } : undefined);
+                this.note(slot, outcome === 'moved' ? { state: 'moved', created: pursuit.created } : undefined);
                 return;
             }
             pursuit.idle = true;
@@ -149,57 +169,53 @@ export class ClosedSessions {
                 return;
             }
             await delay(pause);
-            if (!isCurrent()) {
+            if (!this.isCurrent(slot, pursuit)) {
                 return;
             }
             pursuit.idle = false;
         }
     }
 
-    /** One attempt to end the session of a tab the user closed, as soon as nobody is attached to it
-     * (the first three steps of {@link pursue}). */
-    private async killOnceUnused(slot: number, isCurrent: () => boolean): Promise<'settled' | 'moved' | 'unconfirmed'> {
+    /** One attempt to end the session of a tab the user closed (the first three steps of
+     * {@link pursue}). */
+    private async killOnceUnused(slot: number, pursuit: Pursuit): Promise<'settled' | 'moved' | 'unconfirmed'> {
         const { sessions, log } = this.deps;
-        let untagged = false;
-        for (let looks = 0; looks < MAX_LOOKS; looks++) {
-            const verdict = await sessions.kill(sessions.nameOf(slot), untagged ? undefined : sessions.clientId);
-            if (verdict !== 'spared') {
-                return verdict === 'gone' ? 'settled' : 'unconfirmed';
+        if (pursuit.created === undefined) {
+            const remote = await sessions.read();
+            const session = remote?.find(candidate => candidate.slot === slot);
+            if (session?.owner !== 'me') {
+                return remote === undefined ? 'unconfirmed' : 'settled';
             }
-            await delay(DONE_TRYING_MS);
-            const remote = isCurrent() ? await sessions.read() : undefined;
-            if (remote === undefined) {
-                return 'unconfirmed';
-            }
-            const session = remote.find(candidate => candidate.slot === slot);
-            if (session === undefined) {
-                return 'settled';
-            }
-            if (session.owner === 'other') {
-                log.trace(`tmux terminal: ${session.name} is in use on another machine now — not killing it`);
-                return 'settled';
-            }
-            if (session.attached) {
-                log.trace(`tmux terminal: slot ${slot} is still in use — its tab was detached or moved, session kept`);
-                return 'moved';
-            }
-            // Its client left just after the remote stopped trying, or it is from before owner tags.
-            untagged = session.owner === 'unknown';
+            // No other session of ours can have the name: this window holds the slot.
+            pursuit.created = session.created;
+            this.note(slot, { state: 'closed', created: session.created });
         }
-        return 'unconfirmed';
+        const verdict = await sessions.kill({ name: sessions.nameOf(slot), created: pursuit.created, owner: sessions.clientId });
+        if (verdict !== 'spared') {
+            return verdict === 'gone' ? 'settled' : 'unconfirmed';
+        }
+        await delay(DONE_TRYING_MS);
+        const remote = this.isCurrent(slot, pursuit) ? await sessions.read() : undefined;
+        const session = remote?.find(candidate => candidate.slot === slot);
+        if (session?.owner === 'other') {
+            log.trace(`tmux terminal: ${session.name} is in use on another machine now — not killing it`);
+        } else if (remote === undefined || (session?.attached && session.created === pursuit.created)) {
+            log.trace(`tmux terminal: slot ${slot} is still in use — its tab was detached or moved, session kept`);
+            return 'moved';
+        }
+        // Nobody on it now: its client stayed longer than VS Code gives the process of a tab that was
+        // closed, and left for another reason. That is no close, so the next connect shows it again.
+        return 'settled';
     }
 
-    private async killIfNeverAttached(slot: number): Promise<'settled' | 'unconfirmed'> {
-        const { sessions, log } = this.deps;
-        const remote = await sessions.read();
-        if (remote === undefined) {
-            return 'unconfirmed';
-        }
-        if (!isUnusedClaim(remote.find(session => session.slot === slot))) {
-            return 'settled'; // it never landed, or that is not it
-        }
-        log.trace(`tmux terminal: slot ${slot} was claimed for a terminal that did not come — killing it`);
-        return await sessions.kill(sessions.nameOf(slot), sessions.clientId) === 'unconfirmed' ? 'unconfirmed' : 'settled';
+    /** `spared` settles it too: that is not what this window created, or somebody has used it. */
+    private async killIfNeverAttached(slot: number, { created }: Pursuit): Promise<'settled' | 'unconfirmed'> {
+        this.deps.log.trace(`tmux terminal: slot ${slot} was claimed for a terminal that did not come — killing it if nobody used it`);
+        return await this.deps.sessions.killUnused(slot, created) === 'unconfirmed' ? 'unconfirmed' : 'settled';
+    }
+
+    private isCurrent(slot: number, pursuit: Pursuit): boolean {
+        return this.pursuits.get(slot) === pursuit;
     }
 
     private note(slot: number, tab: ClosedTab | undefined): void {

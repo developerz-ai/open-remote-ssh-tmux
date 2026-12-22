@@ -1,9 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { SLOT_MAPPING_STATE_KEY } from '../../src/tmux/terminalProvider';
-import { buildClearClosedCommand } from '../../src/tmux/tmuxSession';
 import {
-    deferred, type ExecResult, fakeExec, FakeRemote, fakeState, flush, type LaunchOptions, makeProvider, ME, name, optionsOf, OTHER,
-    owned, row, targetSession, terminalOn, USER_CLOSE, useVirtualTime, wait, windowOn,
+    deferred, type ExecResult, fakeExec, FakeRemote, fakeState, flush, isKill, type LaunchOptions, makeProvider, ME, name,
+    optionsOf, OTHER, owned, row, targetSession, terminalOn, USER_CLOSE, useVirtualTime, wait, windowOn,
 } from './providerHarness';
 
 // One workspace, several machines: ownership, staleness, offers and take-overs. The rest of the
@@ -149,6 +148,23 @@ describe('hand-off ownership (03: owner tag, staleness, offer)', () => {
         await flush();
 
         expect(opened).toEqual([]);
+    });
+
+    it('takes a yes for the session it was asked about, not for a new one with its name', async () => {
+        const remote = new FakeRemote();
+        remote.add(name(0), { owner: OTHER, clients: [remote.now] });
+        const answer = deferred<boolean>();
+        const { provider, opened } = windowOn(remote, [], { offerTakeOver: () => answer.promise });
+        await provider.initialize({ awaitRevive: false });
+        await wait(1000);
+        remote.sessions.delete(name(0));
+        remote.add(name(0), { owner: OTHER, created: remote.now, clients: [remote.now] });
+
+        answer.resolve(true);
+        await wait(1000);
+
+        expect(opened).toEqual([]);
+        expect(provider.mappedSlots()).toEqual([]);
     });
 
     it('does not ask again on a reconnect after the user said not now', async () => {
@@ -316,7 +332,7 @@ describe('hand-off ownership (03: owner tag, staleness, offer)', () => {
         it('keeps the session, forgets the slot, does not re-attach, logs one info line', async () => {
             const { exec, opened, provider, log } = await evict(2, owned(name(0), true, OTHER));
 
-            expect(exec.mock.calls.some(([command]) => command.includes('kill-session'))).toBe(false);
+            expect(exec.mock.calls.some(([command]) => isKill(command))).toBe(false);
             expect(opened).toEqual([]);
             expect(provider.mappedSlots()).toEqual([]);
             const lines = log.info.mock.calls.map(c => String(c[0])).filter(line => /another machine/.test(line));
@@ -387,35 +403,6 @@ describe('hand-off ownership (03: owner tag, staleness, offer)', () => {
             await flush();
 
             expect(opened).toEqual([]);
-        });
-
-        // A reload drops the connection too, so the watch marks this window's own sessions
-        // on the way out. The reloaded window is the same client: the marker is withdrawn on
-        // its first reconcile, so no other machine reads a live window as gone.
-        it('withdraws its own markers on reconcile, in one round-trip', async () => {
-            const state = fakeState({ [SLOT_MAPPING_STATE_KEY]: { '0': name(0), '1': name(1) } });
-            const exec = fakeExec({
-                list: [owned(name(0), true, ME) + closedBy(ME, NOW - 2), owned(name(1), false, ME) + closedBy(ME, NOW - 2), owned(name(2), true, OTHER) + closedBy(OTHER, NOW)],
-                existing: [name(0), name(1)],
-                clients: clients([name(2), NOW - 5]),
-            });
-            const { provider } = makeProvider({ state, exec, offerTakeOver: async () => false });
-
-            await provider.initialize();
-            await flush();
-
-            const clears = exec.mock.calls.map(([command]) => command).filter(command => command.includes('set-option'));
-            expect(clears).toEqual([buildClearClosedCommand([name(0), name(1)])]);
-        });
-
-        it('makes no extra round-trip when no marker names it', async () => {
-            const state = fakeState({ [SLOT_MAPPING_STATE_KEY]: { '0': name(0) } });
-            const exec = fakeExec({ list: [owned(name(0), true, ME)], existing: [name(0)] });
-            const { provider } = makeProvider({ state, exec });
-
-            await provider.initialize();
-
-            expect(exec.mock.calls.some(([command]) => command.includes('set-option'))).toBe(false);
         });
 
         // Nothing is sent at close time any more: the window's own requests cannot outrun

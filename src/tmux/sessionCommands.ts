@@ -28,9 +28,12 @@ import { TMUX_BIN } from './tmuxSyntax';
  * it replaced what the real close had recorded.
  *
  * It only MARKS. A reload and a network blip drop the connection too, and a window that comes
- * back must find its terminals still attached; so nothing is detached here, the marker is
- * withdrawn by the window's next reconcile ({@link buildClearClosedCommand}), and another
- * machine reads it only alongside the client's input time (`isClientStale`).
+ * back must find its terminals still attached; so nothing is detached here, and another machine
+ * reads the marker only alongside the client's input time (`isClientStale`). The watch of the
+ * window that is back withdraws it, on every session the window owns. It has to be this command
+ * that does it, after it ended the older watches: sent separately, the withdrawal could get
+ * there first and an older watch set the marker again. Every session, marked or not, because
+ * the last `set-option` of a watch that was just ended may still be on its way to tmux.
  *
  * Next to the marker goes the program that is in the foreground at that moment
  * ({@link RUNNING_OPTION}), which is what "finished while you were away" is told from
@@ -48,10 +51,13 @@ import { TMUX_BIN } from './tmuxSyntax';
 export function buildCloseWatchCommand(owner: string, tmuxPath = TMUX_BIN, tmpdir?: string): string {
     const id = escapeShellArg(checkedOwner(owner));
     const tmux = escapeShellArg(tmuxPath);
-    const script = `trap '' HUP; ${endOlderWatches(owner)}said=$(cat); if [ -n "$said" ]; then echo ${WATCH_STOPPED_MARKER}; exit 0; fi; exec >/dev/null 2>&1; now=$(date +%s); `
-        + `${tmux} list-sessions -F '#{${OWNER_OPTION}} #{session_name}' | while read -r o n; do `
-        + `[ "$o" = ${id} ] && ${tmux} set-option -t "=$n:" ${CLOSED_OPTION} "${checkedOwner(owner)}:$now" `
-        + `${escapeShellArg(';')} set-option -F -t "=$n:" ${RUNNING_OPTION} ${escapeShellArg('#{pane_current_command}')}; done`;
+    const onEachOfOurs = (command: string): string =>
+        `${tmux} list-sessions -F '#{${OWNER_OPTION}} #{session_name}' </dev/null | while read -r o n; do [ "$o" = ${id} ] && ${tmux} ${command}; done`;
+    const withdraw = onEachOfOurs(`set-option -t "=$n:" ${CLOSED_OPTION} ${CLOSED_CLEARED}`);
+    const mark = onEachOfOurs(`set-option -t "=$n:" ${CLOSED_OPTION} "${checkedOwner(owner)}:$now" `
+        + `${escapeShellArg(';')} set-option -F -t "=$n:" ${RUNNING_OPTION} ${escapeShellArg('#{pane_current_command}')}`);
+    const script = `trap '' HUP; ${endOlderWatches(owner)}{ ${withdraw}; } >/dev/null 2>&1; `
+        + `said=$(cat); if [ -n "$said" ]; then echo ${WATCH_STOPPED_MARKER}; exit 0; fi; exec >/dev/null 2>&1; now=$(date +%s); ${mark}`;
     return loginShellCommand(onTmuxServer(script, { tmpdir }));
 }
 
@@ -103,18 +109,6 @@ export function buildSetOwnerCommand(name: string, owner: string, clientPid: num
         + `&& { ${secondIsOver} || { sleep 1; ${secondIsOver}; }; } `
         + `&& ${tmux} list-clients -t "=${name}" -F ${escapeShellArg('#{client_pid}')} | grep -qx ${clientPid} `
         + `&& ${tmux} if-shell -F -t "=${name}:" "#{==:${state},$seen}" "set-option -t =${name}: ${OWNER_OPTION} ${checkedOwner(owner)}"`;
-}
-
-/**
- * Withdraw this window's close markers from `names` — it is connected again (a reload, a
- * reconnect), so another machine must not read its terminals as abandoned. Overwritten rather
- * than unset (see {@link CLOSED_OPTION}); a session that is gone is no error.
- */
-export function buildClearClosedCommand(names: readonly string[], tmuxPath = TMUX_BIN): string {
-    const tmux = escapeShellArg(tmuxPath);
-    return names
-        .map(name => `${tmux} set-option -t =${escapeShellArg(name)}: ${CLOSED_OPTION} ${CLOSED_CLEARED} 2>/dev/null`)
-        .join('; ');
 }
 
 // `-t <name>` is prefix/fuzzy target matching in tmux — `has-session -t code-<h>-0`
@@ -187,38 +181,55 @@ export function parseHasSessions(stdout: string, count: number): HasSessionAnswe
 /** Printed instead of a kill for a session that met a condition of its caller. */
 const SPARED_ANSWER = '__spared';
 
+/** One session to kill. */
+export interface KillTarget {
+    readonly name: string;
+    /** `#{session_created}` of the very session that is meant. A slot's name is used again, and a
+     * kill can arrive late: it must not end the next session by that name. `undefined`: not known,
+     * which only a kill of a session nobody ever used ({@link KillOptions.onlyNeverAttached}) may
+     * leave open. */
+    readonly created: number | undefined;
+}
+
 /** What must still hold at the moment of the kill; see {@link buildKillSessions}. */
 export interface KillOptions {
     /** Spare a session any client is attached to. */
     readonly spareAttached?: boolean;
-    /** Spare a session that no longer carries this client id as its owner. */
+    /** Spare a session that does not carry this client id as its owner. */
     readonly onlyOwner?: string;
+    /** Spare a session a client has ever been attached to. Tmux's word for "never" is an empty
+     * `#{session_last_attached}`; anything else in it, a 0 included, spares the session. */
+    readonly onlyNeverAttached?: boolean;
     readonly tmuxPath?: string;
 }
 
 /**
- * Kill every session of `names` in ONE round trip, each by exact name, answering in the lines of
+ * Kill every session of `targets` in ONE round trip, each by exact name, answering in the lines of
  * {@link buildHasSessionsCommand}. Read with {@link parseKillSessions}.
  *
- * The conditions are for a caller that decided from a list: by the time the kill arrives another
- * machine may have attached, or taken the session over. tmux itself looks again, in the same
- * command that kills. The test names the session because `if-shell -t` falls back to some other
- * one when its target is gone; the kill is by exact name in any case.
+ * The caller decided from a list. By the time the kill arrives another machine may have attached,
+ * or taken the session over, or a new session may have its name. tmux itself looks again, in the
+ * same command that kills. The test names the session because `if-shell -t` falls back to some
+ * other one when its target is gone; the kill is by exact name in any case.
  */
-export function buildKillSessions(names: readonly string[], opts: KillOptions = {}): string {
-    const foreign = names.find(name => !isOurSession(name));
+export function buildKillSessions(targets: readonly KillTarget[], opts: KillOptions = {}): string {
+    const foreign = targets.find(({ name }) => !isOurSession(name));
     if (foreign !== undefined) {
-        throw new Error(`refusing to kill a foreign session: ${JSON.stringify(foreign)}`);
+        throw new Error(`refusing to kill a foreign session: ${JSON.stringify(foreign.name)}`);
     }
-    // Nested `?` because tmux 2.6 has no `||` in formats.
-    const notOwner = opts.onlyOwner === undefined ? undefined : `#{?#{==:#{${OWNER_OPTION}},${checkedOwner(opts.onlyOwner)}},0,1}`;
-    const spare = opts.spareAttached
-        ? notOwner === undefined ? '#{session_attached}' : `#{?session_attached,1,${notOwner}}`
-        : notOwner;
-    const kill = spare === undefined
-        ? 'kill-session -t "=$n"'
-        : `if-shell -F -t "=$n:" "#{?#{==:#{session_name},$n},${spare},0}" 'display-message -p ${SPARED_ANSWER}' "kill-session -t =$n"`;
-    return `i=0; for n in ${names.join(' ')}; do r=$(${escapeShellArg(opts.tmuxPath ?? TMUX_BIN)} ${kill} 2>&1); `
+    // Each is true for a session to spare. Nested below because tmux 2.6 has no `||` in formats.
+    const unless = (condition: string): string => `#{?${condition},0,1}`;
+    const reasons = [
+        unless('#{?#{==:$c,any},1,#{==:#{session_created},$c}}'),
+        ...opts.spareAttached ? ['#{session_attached}'] : [],
+        ...opts.onlyOwner === undefined ? [] : [unless(`#{==:#{${OWNER_OPTION}},${checkedOwner(opts.onlyOwner)}}`)],
+        ...opts.onlyNeverAttached ? [unless('#{==:#{session_last_attached},}')] : [],
+    ];
+    const spare = reasons.reduceRight((others, reason) => `#{?${reason},1,${others}}`, '0');
+    const words = targets.map(({ name, created }) => `${name}/${created ?? 'any'}`).join(' ');
+    return `i=0; for s in ${words}; do n=\${s%/*}; c=\${s#*/}; `
+        + `r=$(${escapeShellArg(opts.tmuxPath ?? TMUX_BIN)} if-shell -F -t "=$n:" "#{?#{==:#{session_name},$n},${spare},0}" `
+        + `'display-message -p ${SPARED_ANSWER}' "kill-session -t =$n" 2>&1); `
         + `printf '${HAS_TAG} %s %s %s\\n' "$i" "$?" "$r"; i=$((i+1)); done`;
 }
 

@@ -21,6 +21,8 @@ export interface ChannelOptions {
 export interface QueuedChannel {
     on(event: 'close', listener: () => void): unknown;
     end(data: string): unknown;
+    resume(): unknown;
+    readonly stderr: { resume(): unknown };
 }
 
 /** ssh2's own callback shape, called at most once. */
@@ -152,9 +154,10 @@ export class ChannelQueue<C extends QueuedChannel> {
                 return;
             }
             // Granted after it was withdrawn: ssh2 has sent the command by now, so the channel
-            // counts, but its caller has had an answer.
+            // counts, but its caller has had an answer. Somebody has to read it all the same, or
+            // ssh2 never reports its end.
             const waited = this.leave(first);
-            this.hand(channel, err, waited ? first.opened : () => undefined, first.options);
+            this.hand(channel, err, waited ? first.opened : discard, first.options);
             this.askNext();
         };
         try {
@@ -213,6 +216,13 @@ export class ChannelQueue<C extends QueuedChannel> {
             });
         }
         opened(err, channel);
+    }
+}
+
+function discard(err: Error | undefined, channel: QueuedChannel): void {
+    if (!err) {
+        channel.resume();
+        channel.stderr.resume();
     }
 }
 

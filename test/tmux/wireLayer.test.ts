@@ -13,7 +13,7 @@ import type { TmuxCapability } from '../../src/tmux/tmuxBootstrap';
 import { sessionName } from '../../src/tmux/tmuxSession';
 import type { TmuxRemote } from '../../src/tmux/tmuxExec';
 import { wireTmuxTerminalLayer, type WireDeps } from '../../src/tmux/wireLayer';
-import { configOverrides, executedCommands, inspectOverrides, remoteFiles, terminalEvents, updateCalls, updateControl, window as mockWindow, workspace as mockWorkspace } from '../mocks/vscode';
+import { configOverrides, executedCommands, inspectOverrides, remoteFiles, terminalEvents, updateCalls, updateControl, window as mockWindow, windowStateEvent, workspace as mockWorkspace } from '../mocks/vscode';
 import { memento } from '../support/memento';
 import { sshConfigSaying } from '../support/sshConfig';
 import { LIVE_SETTINGS } from './layerHarness';
@@ -34,6 +34,7 @@ function harness(capability: TmuxCapability | undefined = AVAILABLE) {
     const remote = {
         getTmuxCapability: vi.fn((): TmuxCapability | undefined => capability),
         getSSHConnection: vi.fn((): ReturnType<TmuxRemote['getSSHConnection']> => undefined),
+        getTarget: vi.fn((): ReturnType<WireDeps['remote']['getTarget']> => undefined),
     };
     const defaultProfile = new DefaultProfileWriter(log as unknown as Log, () => 'linux');
     const deps = {
@@ -53,7 +54,7 @@ function harness(capability: TmuxCapability | undefined = AVAILABLE) {
 }
 
 /** Terminal listeners the wiring holds right now. */
-const listeners = (): number => terminalEvents.opened.size + terminalEvents.closed.size;
+const listeners = (): number => terminalEvents.opened.size + terminalEvents.closed.size + windowStateEvent.size;
 
 beforeEach(() => {
     configOverrides.clear();
@@ -80,7 +81,7 @@ describe('wireTmuxTerminalLayer: a wired layer', () => {
 
         expect(layer?.identity).toMatchObject({ hostKey: 'me@box:22', workspaceKey: '/w' });
         expect(owners.at(-1)).toBeInstanceOf(TmuxTerminalProvider);
-        expect(listeners()).toBe(2);
+        expect(listeners()).toBe(3);
         expect(updateCalls).toHaveLength(1);
         expect(deps.watchClose).toHaveBeenCalledTimes(1);
         expect(deps.checkLifetime).toHaveBeenCalledExactlyOnceWith('me@box:22');
@@ -99,6 +100,70 @@ describe('wireTmuxTerminalLayer: a wired layer', () => {
         expect(initialize).toHaveBeenCalledExactlyOnceWith({ awaitRevive: false });
         expect(owners).toHaveLength(1);
         expect(updateCalls).toHaveLength(1);
+        controller.unwire();
+    });
+
+    it('names its sessions after the host the window is connected to, and goes on doing so', async () => {
+        const { controller, remote } = harness();
+        remote.getTarget.mockReturnValue({ hostName: '10.0.0.5', user: 'me', port: 22 });
+        const layer = await controller.resolved();
+        expect(layer?.identity.hostKey).toBe('me@10.0.0.5:22');
+
+        // Another address for it in the config by now: renaming would lose the tabs' sessions.
+        remote.getTarget.mockReturnValue({ hostName: '10.8.0.5', user: 'me', port: 22 });
+
+        expect(await controller.resolved()).toBe(layer);
+        controller.unwire();
+    });
+
+    describe('when a reconnect finds another tmux', () => {
+        /** `[terminals started before, terminals started after]` a reconnect that found `next`. */
+        async function reconnectedTo(next: TmuxCapability | undefined) {
+            const h = harness();
+            const before = await h.controller.resolved();
+            h.remote.getTmuxCapability.mockReturnValue(next);
+            const after = await h.controller.resolved();
+            const provider = h.owners.at(-1);
+            h.controller.unwire();
+            return { ...h, rebuilt: after !== before, provider };
+        }
+
+        it.each<[string, TmuxCapability]>([
+            ['somewhere else', { ...AVAILABLE, path: '/opt/bin/tmux' }],
+            ['of another version', { ...AVAILABLE, version: '3.5a' }],
+        ])('%s: starts terminals with that one', async (_what, next) => {
+            const { rebuilt, provider } = await reconnectedTo(next);
+
+            expect(rebuilt).toBe(true);
+            expect(provider).toBeInstanceOf(TmuxTerminalProvider);
+            expect(provider).toMatchObject({ tmuxPath: next.path, tmuxVersion: next.version });
+        });
+
+        // The check can say "none" of a host whose tmux is merely being upgraded; the terminals of
+        // this window run there.
+        it.each<[string, TmuxCapability | undefined, boolean]>([
+            ['that it did not find', { available: false, reason: 'not-installed' }, true],
+            ['that is too old', { available: false, reason: 'too-old', version: '2.1' }, true],
+            ['that it could not ask for', { available: false, reason: 'unreachable' }, false],
+        ])('%s: keeps the layer', async (_what, next, logged) => {
+            const { rebuilt, provider, log } = await reconnectedTo(next);
+
+            expect(rebuilt).toBe(false);
+            expect(provider).toBeInstanceOf(TmuxTerminalProvider);
+            expect(log.info.mock.calls.flat().some(line => line.includes('stay as they are'))).toBe(logged);
+        });
+    });
+
+    it('restores by the hand-off policy of this moment, not of when the wiring began', async () => {
+        const { controller, owners } = harness();
+        vi.mocked(SSHConfiguration.loadFromFS).mockImplementation(async () => {
+            configOverrides.set('remote.SSH.tmux.handOff', 'never'); // changed while the config is read
+            return sshConfigSaying({});
+        });
+
+        await controller.resolved();
+
+        expect(owners.at(-1)).toMatchObject({ surveyor: { handOff: 'never' } });
         controller.unwire();
     });
 
@@ -154,13 +219,15 @@ describe('wireTmuxTerminalLayer: a wired layer', () => {
 });
 
 describe('wireTmuxTerminalLayer: what changed while the user was away', () => {
-    /** Records the order things happen in, and never answers. */
+    /** Records the order things happen in. The host answers a look when `answer` is called. */
     function watched() {
         const h = harness();
         const order: string[] = [];
-        const look = { report: vi.fn(() => new Promise<void>(() => { /* the host is slow */ })) };
+        let answer!: () => void;
+        const look = { report: vi.fn(() => new Promise<void>(() => { /* the host is slow */ })), answered: Promise.resolve() as Promise<unknown> };
         h.deps.lookWhileAway.mockImplementation(() => {
             order.push('look');
+            look.answered = new Promise<void>(resolve => { answer = resolve; });
             return look;
         });
         look.report.mockImplementation(() => {
@@ -171,41 +238,48 @@ describe('wireTmuxTerminalLayer: what changed while the user was away', () => {
         vi.spyOn(TmuxTerminalProvider.prototype, 'initialize').mockImplementation(async () => {
             order.push('restore');
         });
-        return { ...h, order, look };
+        return { ...h, order, look, answer: () => { order.push('answer'); answer(); } };
     }
 
-    it('is asked before the restore starts, and the restore does not wait for the answer', async () => {
-        const { controller, order, look } = watched();
+    // The new watch withdraws the marks of the last close, which is what the look is after, so it
+    // comes last. The restore need not wait for it: it reads the marks of OTHER windows, to see
+    // what it may take over, and whether this window's own are still set makes no difference to it.
+    it('is asked before the restore starts; only the close watch waits for the answer', async () => {
+        const { controller, order, look, answer } = watched();
 
         expect(await controller.resolved()).toBeDefined();
 
-        expect(order).toEqual(['look', 'report', 'watch', 'restore']);
+        expect(order).toEqual(['look', 'report', 'restore']);
         expect(look.report).toHaveBeenCalledWith([{ hostKey: 'me@box:22', workspaceKey: '/w' }, { hostKey: 'box', workspaceKey: '/w' }]);
+        answer();
+        await vi.waitFor(() => expect(order).toEqual(['look', 'report', 'restore', 'answer', 'watch']));
         controller.unwire();
     });
 
-    // The restore clears the marks that say this window is closed. A watch left over from the
-    // connection before could set them again until the new watch ends it, and another machine
-    // then takes the open terminals without asking.
-    it('has the new connection watched before the restore, not after the default-profile write', async () => {
+    it('has the new connection watched without waiting for the default-profile write', async () => {
         updateControl.result = () => new Promise<void>(() => { /* never settles */ });
-        const { controller, order } = watched();
+        const { controller, order, answer } = watched();
         void controller.resolved();
-
         await vi.waitFor(() => expect(updateCalls).toHaveLength(1));
 
-        expect(order).toEqual(['look', 'report', 'watch', 'restore']);
+        answer();
+
+        await vi.waitFor(() => expect(order).toEqual(['look', 'report', 'restore', 'answer', 'watch']));
         controller.unwire();
     });
 
     it('is asked again on every reconnect, in the same order', async () => {
-        const { controller, order } = watched();
+        const { controller, order, answer } = watched();
         await controller.resolved();
+        answer();
+        await vi.waitFor(() => expect(order).toContain('watch'));
         order.length = 0;
 
         await controller.resolved();
+        expect(order).toEqual(['look', 'report', 'restore']);
+        answer();
 
-        expect(order).toEqual(['look', 'report', 'watch', 'restore']);
+        await vi.waitFor(() => expect(order).toEqual(['look', 'report', 'restore', 'answer', 'watch']));
         controller.unwire();
     });
 
@@ -279,6 +353,28 @@ describe('wireTmuxTerminalLayer: going to a terminal', () => {
 
         expect(goTo).toHaveBeenCalledExactlyOnceWith('code-0123456789-3');
         controller.unwire();
+    });
+
+    // Picked in another window while this one is open: VS Code only brings the window to the front.
+    it('looks for a request again when the window gets the focus, once it can have arrived', async () => {
+        const { controller, deps } = harness();
+        await controller.resolved();
+        const goTo = vi.spyOn(TmuxTerminalProvider.prototype, 'goTo').mockResolvedValue('shown');
+        deps.takeFocusRequest.mockResolvedValue('code-0123456789-3').mockClear();
+        vi.useFakeTimers();
+
+        windowStateEvent.fire({ focused: false });
+        windowStateEvent.fire({ focused: true });
+        await vi.advanceTimersByTimeAsync(100);
+        expect(deps.takeFocusRequest).not.toHaveBeenCalled(); // stored in the other window, not here yet
+        await vi.advanceTimersByTimeAsync(400);
+
+        expect(goTo).toHaveBeenCalledExactlyOnceWith('code-0123456789-3');
+
+        windowStateEvent.fire({ focused: true });
+        controller.unwire();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(goTo).toHaveBeenCalledTimes(1); // nothing left to show it
     });
 
     it('goes nowhere without a request, and only logs one it could not read', async () => {
@@ -432,7 +528,7 @@ describe('wireTmuxTerminalLayer: an attempt that does not land leaves nothing be
         const wiring = controller.resolved();
         await vi.waitFor(() => expect(updateCalls).toHaveLength(1)); // the write is in flight
         expect(owners.at(-1)).toBeInstanceOf(TmuxTerminalProvider);
-        expect(listeners()).toBe(2);
+        expect(listeners()).toBe(3);
 
         controller.unwire();
 
@@ -468,7 +564,7 @@ describe('wireTmuxTerminalLayer: an attempt that does not land leaves nothing be
         expect(log.info).toHaveBeenCalledWith(expect.stringContaining('already registered'));
 
         expect(await controller.resolved()).toBeDefined();
-        expect(listeners()).toBe(2);
+        expect(listeners()).toBe(3);
         controller.unwire();
     });
 });

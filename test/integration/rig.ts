@@ -135,23 +135,31 @@ export class RigSession {
      */
     async openLimited(user: string, maxSessions: number): Promise<RigSession> {
         const port = 2200 + maxSessions;
-        await this.ok([
-            'mkdir -p ~/limited && cd ~/limited',
-            '[ -f key ] || ssh-keygen -q -t ed25519 -N "" -f key',
-            `printf 'Port ${port}\nListenAddress 127.0.0.1\nHostKey %s/key\nPidFile none\nUsePAM no\nStrictModes no\nMaxSessions ${maxSessions}\n' "$PWD" > sshd.${maxSessions}`,
-            `/usr/sbin/sshd -D -f "$PWD/sshd.${maxSessions}" > /dev/null 2>&1 < /dev/null & echo $! > pid.${maxSessions}`,
-            `timeout 5 bash -c 'until (: < /dev/tcp/127.0.0.1/${port}) 2>/dev/null; do sleep 0.1; done'`,
-        ].join('\n'));
-        const connection = new SSHConnection({
-            sock: await this.connection.forwardOut('127.0.0.1', 0, '127.0.0.1', port),
-            username: user,
-            privateKey: privateKey(),
-            readyTimeout: 20_000,
-        });
-        await connection.connect();
-        const session = new RigSession(connection);
-        session.beforeClose = () => this.run(`kill "$(cat ~/limited/pid.${maxSessions})"`);
-        return session;
+        // Also before the start: one left over by a failed test would answer in its place.
+        const stop = `while pkill -U "$(id -u)" -f 'limited/sshd[.]${maxSessions}( |$)'; do sleep 0.1; done`;
+        try {
+            await this.ok([
+                stop,
+                'mkdir -p ~/limited && cd ~/limited',
+                '[ -f key ] || ssh-keygen -q -t ed25519 -N "" -f key',
+                `printf 'Port ${port}\nListenAddress 127.0.0.1\nHostKey %s/key\nPidFile none\nUsePAM no\nStrictModes no\nMaxSessions ${maxSessions}\n' "$PWD" > sshd.${maxSessions}`,
+                `/usr/sbin/sshd -f "$PWD/sshd.${maxSessions}"`,
+                `timeout 5 bash -c 'until (: < /dev/tcp/127.0.0.1/${port}) 2>/dev/null; do sleep 0.1; done'`,
+            ].join('\n'));
+            const connection = new SSHConnection({
+                sock: await this.connection.forwardOut('127.0.0.1', 0, '127.0.0.1', port),
+                username: user,
+                privateKey: privateKey(),
+                readyTimeout: 20_000,
+            });
+            await connection.connect();
+            const session = new RigSession(connection);
+            session.beforeClose = () => this.run(stop);
+            return session;
+        } catch (err) {
+            await this.run(stop);
+            throw err;
+        }
     }
 
     /** Run `script` under POSIX sh (whatever the login shell) and capture its status. The

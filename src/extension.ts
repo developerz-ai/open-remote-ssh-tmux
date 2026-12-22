@@ -84,18 +84,21 @@ export function activate(context: vscode.ExtensionContext): void {
         () => loadConnectPickSources(recentHosts, locationHistory),
         { add: addNewHost, configure: openSSHConfigFile },
     );
-    context.subscriptions.push(
-        vscode.commands.registerCommand('openremotessh.openEmptyWindow', () => promptOpenRemoteSSHWindow(reuseCurrentWindow(), askDestination)),
-        vscode.commands.registerCommand('openremotessh.openEmptyWindowInCurrentWindow', () => promptOpenRemoteSSHWindow(true, askDestination)),
-        vscode.commands.registerCommand('openremotessh.openConfigFile', () => openSSHConfigFile()),
-        vscode.commands.registerCommand('openremotessh.showLog', () => logger.show()),
-        vscode.commands.registerCommand(KILL_WORKSPACE_SESSIONS_COMMAND_ID, () => killWorkspaceSessions(() => persistentTerminals.sessionsToClose())),
-        vscode.commands.registerCommand('openremotessh.pasteImage', () => pasteImageIntoTerminal(remoteSSHResolver, logger)),
-        vscode.commands.registerCommand('openremotessh.goToRunningTerminal', () => goToRunningTerminal(pickDeps())),
-        vscode.commands.registerCommand('openremotessh.copyDiagnostics', () => copyDiagnostics({
-            context, resolver: remoteSSHResolver, terminals: persistentTerminals, logger,
-        })),
-    );
+    // Each a step of its own: ids are shared by every extension, and the original of this one, if
+    // installed beside it, has taken some of these.
+    const registerCommand = (id: string, run: () => unknown): void => setUp(logger, `the command ${id}`, () => {
+        context.subscriptions.push(vscode.commands.registerCommand(id, run));
+    });
+    registerCommand('openremotessh.openEmptyWindow', () => promptOpenRemoteSSHWindow(reuseCurrentWindow(), askDestination));
+    registerCommand('openremotessh.openEmptyWindowInCurrentWindow', () => promptOpenRemoteSSHWindow(true, askDestination));
+    registerCommand('openremotessh.openConfigFile', () => openSSHConfigFile());
+    registerCommand('openremotessh.showLog', () => logger.show());
+    registerCommand(KILL_WORKSPACE_SESSIONS_COMMAND_ID, () => killWorkspaceSessions(() => persistentTerminals.sessionsToClose()));
+    registerCommand('openremotessh.pasteImage', () => pasteImageIntoTerminal(remoteSSHResolver, logger));
+    registerCommand('openremotessh.goToRunningTerminal', () => goToRunningTerminal(pickDeps()));
+    registerCommand('openremotessh.copyDiagnostics', () => copyDiagnostics({
+        context, resolver: remoteSSHResolver, terminals: persistentTerminals, logger,
+    }));
 
     // Last, so it is disposed last (VS Code goes in this order): writing to a disposed output
     // channel throws, and the resolver still logs while it closes its tunnels — the throw

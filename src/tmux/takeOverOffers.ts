@@ -82,10 +82,11 @@ export class TakeOverOffers {
      * detached (then a plain attach is enough) or closed the session (then there is nothing to
      * take, and `-A` would only create an empty session under its name). Nor is there when the slot
      * has moved on: the user took the session over another way and has closed its tab since, or
-     * its number belongs to a terminal some other window is only just opening.
+     * there is a new session on it, which nobody was asked about.
      */
     private async offer(slots: readonly number[]): Promise<void> {
         const { sessions, tabs, mapping, closed, open, isDisposed, onUnanswered, log } = this.deps;
+        const askedAbout = new Map(slots.map(slot => [slot, sessions.createdAt(slot)]));
         if (!await this.ask(slots) || isDisposed()) {
             log.trace(`tmux terminals: take-over of slot(s) ${slots.join(', ')} not accepted — leaving them to the other machine`);
             return;
@@ -101,8 +102,8 @@ export class TakeOverOffers {
             onUnanswered();
             return;
         }
-        const wanted = remote.filter(({ slot, beingOpened }) =>
-            slots.includes(slot) && !tabs.isOpen(slot) && !closed.isEnding(slot) && !beingOpened);
+        const wanted = remote.filter(({ slot, created }) =>
+            askedAbout.get(slot) === created && !tabs.isOpen(slot) && !closed.isEnding(slot));
         for (const session of wanted) {
             mapping.set(session.slot);
             open(session.slot, session.attached);

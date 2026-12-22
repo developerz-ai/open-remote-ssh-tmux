@@ -3,8 +3,9 @@ import { createRemoteExec } from '../../src/tmux/remoteExec';
 import { SLOT_MAPPING_STATE_KEY, TmuxTerminalProvider, UNREACHABLE_RETRY_MS } from '../../src/tmux/terminalProvider';
 import { buildAttachOrCreateArgv } from '../../src/tmux/tmuxSession';
 import {
-    closedBy, CWD, type ExecResult, fakeExec, FakeRemote, fakeState, flush, HOST, type LaunchOptions, makeProvider, ME, name,
-    optionsOf, OTHER, owned, PROCESS_EXIT, row, targetSession, terminalOn, USER_CLOSE, useVirtualTime, WS,
+    allEnded, claimTarget, closedBy, CWD, type ExecResult, fakeExec, FakeRemote, fakeState, flush, HOST, isKill,
+    type LaunchOptions, makeProvider, ME, name, optionsOf, OTHER, owned, PROCESS_EXIT, row, targetSession, terminalOn, USER_CLOSE,
+    useVirtualTime, WS,
 } from './providerHarness';
 
 // Which slot a terminal gets, how it is claimed, and the options it opens with. The rest of the
@@ -93,11 +94,27 @@ describe('atomic slot claim (05 l: two machines opening a terminal at the same m
         expect(claims(exec)).toHaveLength(3);
     });
 
-    it('keeps the slot when the claim cannot be delivered (the snapshot already said free)', async () => {
+    it('hands out no slot it could not claim, however free the list shows it: tries once more, then a plain shell', async () => {
         const exec = claimExec([], { throwOnClaim: true });
         const { provider } = makeProvider({ exec });
 
-        expect(targetSession(optionsOf(await provider.provideTerminalProfile()))).toBe(name(0));
+        expect(optionsOf(await provider.provideTerminalProfile())).toEqual({});
+        expect(claims(exec)).toHaveLength(2);
+    });
+
+    it('does not join a session another machine created after the claim was lost', async () => {
+        const remote = new FakeRemote();
+        const { provider } = makeProvider({ rawExec: remote.exec });
+        let claimed = 0;
+        remote.intercept = command => {
+            if (claimTarget(command) !== undefined && ++claimed === 1) {
+                throw new Error('connection reset');
+            } else if (claimed === 2 && remote.sessions.size === 0) {
+                remote.add(name(0), { owner: OTHER, created: remote.now }); // just before ours arrives
+            }
+        };
+
+        expect(targetSession(optionsOf(await provider.provideTerminalProfile()))).toBe(name(1));
     });
 
     it('gives up on a remote that refuses every slot with a plain shell, never a guessed slot', async () => {
@@ -170,19 +187,17 @@ describe('no-steal guard under a probe failure', () => {
         expect(optionsOf(await provider.provideTerminalProfile())).toEqual({});
     });
 
-    it('keeps the slot chosen from a good snapshot when only the claim fails', async () => {
-        // The claim only closes the two-machine race; losing it is no reason to drop to a
-        // plain shell when a fresh snapshot already said the slot is free.
-        const exec = vi.fn(async (command: string): Promise<ExecResult> => {
-            if (command.includes('list-sessions')) {
-                return { stdout: row(name(0), true), stderr: '' };
-            }
-            if (command.includes('\'new-session\' \'-d\'')) {
+    it('opens a persistent terminal all the same when one claim is refused', async () => {
+        const remote = new FakeRemote();
+        remote.add(name(0), { owner: OTHER, clients: [remote.now] });
+        const { provider } = makeProvider({ rawExec: remote.exec });
+        let refused = false;
+        remote.intercept = command => {
+            if (claimTarget(command) !== undefined && !refused) {
+                refused = true;
                 throw new Error('connection reset');
             }
-            return { stdout: '', stderr: '' };
-        });
-        const { provider } = makeProvider({ exec });
+        };
 
         expect(targetSession(optionsOf(await provider.provideTerminalProfile()))).toBe(name(1));
     });
@@ -564,7 +579,7 @@ describe('a remote that never answers (deadline-bounded)', () => {
         let alive = false;
         const rawExec = createRemoteExec(
             command => alive
-                ? Promise.resolve({ stdout: command.includes('has-session') ? '' : '\n__rc=0\n', stderr: '' })
+                ? Promise.resolve({ stdout: `${isKill(command) ? allEnded(command) : ''}\n__rc=0\n`, stderr: '' })
                 : new Promise(() => { /* hung */ }),
             DEADLINE_MS,
         );

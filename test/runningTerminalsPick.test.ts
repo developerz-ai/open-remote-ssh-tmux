@@ -83,8 +83,22 @@ describe('buildRunningTerminalItems', () => {
     it('describes an entry', () => {
         const [, item] = buildRunningTerminalItems(snapshot(terminal({ attached: true, owner: OTHER_MACHINE })), view());
         expect(item).toMatchObject({
-            label: 'claude', description: '/srv/api', detail: 'last output 3 min ago · opened 2 days ago · open on another machine',
+            label: 'claude', description: 'api · /srv/api', detail: 'last output 3 min ago · opened 2 days ago · open on another machine',
         });
+    });
+
+    // Two shells opened in the same minute differ in nothing else.
+    it('names an entry like its tab, so that two alike can be told apart', () => {
+        const items = buildRunningTerminalItems(snapshot(
+            terminal({ session: 's1', slot: 0 }), terminal({ session: 's2', slot: 1 }),
+            terminal({ session: 's3', slot: 1, folder: undefined }),
+        ), view());
+        expect(items.filter(item => item.action).map(item => item.description)).toEqual(['api · /srv/api', 'api 2 · /srv/api', 'terminal 2']);
+    });
+
+    it('takes a folder an older version wrote with a slash at the end for the same folder', () => {
+        const [, item] = buildRunningTerminalItems(snapshot(terminal({ session: 's1', folder: '/srv/api/' })), view({ currentFolder: '/srv/api' }));
+        expect(item.action).toEqual({ kind: 'go-to', session: 's1' });
     });
 
     it('shows no age when the host sent no clock', () => {
@@ -218,14 +232,14 @@ describe('goToRunningTerminal', () => {
         expect(deps.goTo).not.toHaveBeenCalled();
     });
 
-    // Opening the folder brings the window that has it to the front; nothing starts in it that
-    // would take the request, so it would still be there when that window is next reloaded.
-    it('open in another window on that folder: goes to the window and leaves no word', async () => {
+    // Opening the folder brings the window that has it to the front, and that window looks for
+    // word when it gets there.
+    it('open in another window on that folder: goes to the window, which shows the terminal', async () => {
         const deps = depsWith({ list: async () => snapshot(terminal({ session: 'there', attached: true, owner: MY_OTHER_WINDOW })) });
         await choose(deps, session('there'));
         expect(deps.isWorkspaceFileWindow).toHaveBeenCalledWith(MY_OTHER_WINDOW);
         expect(deps.openFolder).toHaveBeenCalledWith('/srv/api', false);
-        expect(deps.saveFocus).not.toHaveBeenCalled();
+        expect(deps.saveFocus).toHaveBeenCalledWith('there');
     });
 
     // That window is not on the folder but on a .code-workspace with it: opening the folder would

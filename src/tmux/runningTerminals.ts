@@ -11,6 +11,7 @@ import {
     RUNNING_OPTION,
     type CloseMarker,
 } from './sessionOptions';
+import { REACH_SERVER } from './socketRecovery';
 import { BOOT_TAG, classifyTmuxFailure, NOW_TAG, taggedEpoch } from './tmuxAnswers';
 import { TMUX_BIN } from './tmuxSyntax';
 
@@ -81,6 +82,7 @@ const PANE_TAG = '__pane';
 /** `<tag> <session> <path>`: directories the session's folder may be recovered from. */
 const CWD_TAG = '__cwd';
 const PATH_TAG = '__path';
+const DIRECTORY_RE = /^(__cwd|__path) (\S+) ([^]*)$/;
 
 /** One pane. Every field but the last is a single token (the options hold a client id, a
  * marker, base64 and a program name cut at its first space), so single spaces separate them. */
@@ -91,10 +93,11 @@ const PANE_RE = /^__pane (\S+) (\d+) (\d+) ([01][01]) (\d+) i:(\S*) o:(\S*) c:(\
 /** The remote command: one round trip, run through `RemoteExec`. `-u` because tmux otherwise
  * prints `_` for every non-ASCII byte under a C locale, and a folder `/srv/проект` would never
  * verify. The program is `#{pane_current_command}` only: titles, start commands and process
- * arguments can hold secrets. `#{session_path}` is empty before tmux 3.2. */
+ * arguments can hold secrets. `#{session_path}` is empty before tmux 3.2. Like every list, it
+ * first restores a lost server socket ({@link REACH_SERVER}). */
 export function buildListRunningTerminals(tmuxPath = TMUX_BIN): string {
     const separator = escapeShellArg(';');
-    return `printf '${NOW_TAG} %s\\n' "$(date +%s)"; awk '/^btime /{print "${BOOT_TAG} " $2}' /proc/stat 2>/dev/null; `
+    return `${REACH_SERVER}; printf '${NOW_TAG} %s\\n' "$(date +%s)"; awk '/^btime /{print "${BOOT_TAG} " $2}' /proc/stat 2>/dev/null; `
         + `${escapeShellArg(tmuxPath)} -u list-panes -a -F ${escapeShellArg(PANE_FORMAT)} `
         + `${separator} list-panes -a -F ${escapeShellArg(`${CWD_TAG} #{session_name} #{pane_current_path}`)} `
         + `${separator} list-sessions -F ${escapeShellArg(`${PATH_TAG} #{session_name} #{session_path}`)}`;
@@ -102,10 +105,15 @@ export function buildListRunningTerminals(tmuxPath = TMUX_BIN): string {
 
 /** Read {@link buildListRunningTerminals} output. Without `context` no `folder` is set. */
 export function parseRunningTerminals(stdout: string, context?: FolderContext): RunningTerminalsSnapshot {
-    const lines = stdout.split('\n');
     const active = new Map<string, RegExpExecArray>();
     const lastOutput = new Map<string, number>();
-    for (const line of lines) {
+    const directories = new Map<string, string[]>(); // by `<tag> <session>`
+    for (const line of stdout.split('\n')) {
+        const directory = DIRECTORY_RE.exec(line);
+        if (directory) {
+            const key = `${directory[1]} ${directory[2]}`;
+            directories.set(key, [...directories.get(key) ?? [], directory[3]]);
+        }
         const match = PANE_RE.exec(line);
         if (!match || !isOurSession(match[1])) {
             continue;
@@ -117,7 +125,9 @@ export function parseRunningTerminals(stdout: string, context?: FolderContext): 
     }
     const terminals = [...active].map(([session, match]): RunningTerminal => {
         const [, , created, , , attached, input, owner, closed, folderTag, running, program] = match;
-        const folder = context && recoverFolder(session, folderCandidates(session, folderTag, lines), context);
+        // Where the folder may be read from, best first. All unverified.
+        const candidates = [decodeFolderTag(folderTag), ...[PATH_TAG, CWD_TAG].flatMap(tag => directories.get(`${tag} ${session}`) ?? [])];
+        const folder = context && recoverFolder(session, candidates, context);
         const closedBy = parseClosedMarker(closed);
         const programAtClose = cleanProgram(running);
         return {
@@ -200,14 +210,6 @@ function withParents(path: string): string[] {
         paths.push(parent);
     }
     return paths;
-}
-
-/** Where `session`'s folder may be read from, best first. All unverified. */
-function folderCandidates(session: string, folderTag: string, lines: readonly string[]): string[] {
-    const tagged = (tag: string): string[] => lines
-        .filter(line => line.startsWith(`${tag} ${session} `))
-        .map(line => line.slice(tag.length + session.length + 2));
-    return [decodeFolderTag(folderTag), ...tagged(PATH_TAG), ...tagged(CWD_TAG)];
 }
 
 /** Longest program name shown. */

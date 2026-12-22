@@ -10,6 +10,7 @@ import {
     windowClosedAt,
     type RunningTerminal,
 } from '../../src/tmux/runningTerminals';
+import { REACH_SERVER } from '../../src/tmux/socketRecovery';
 
 // The read side of "Go to Running Terminal..." and of the away notice. What must hold: the
 // user's own tmux sessions never appear, a folder is only reported when the session name proves
@@ -32,7 +33,9 @@ const parse = (...lines: string[]) => parseRunningTerminals(lines.join('\n'), CO
 
 describe('buildListRunningTerminals', () => {
     it('asks one tmux, in UTF-8, and never for a title, a command line or arguments', () => {
-        const command = buildListRunningTerminals('/opt/my tmux');
+        const whole = buildListRunningTerminals('/opt/my tmux');
+        expect(whole.startsWith(`${REACH_SERVER}; `)).toBe(true);
+        const command = whole.slice(REACH_SERVER.length);
         expect(command.match(/tmux/g)).toHaveLength(1);
         expect(command).toContain(`'/opt/my tmux' -u list-panes -a`);
         expect(command).not.toMatch(/title|start_command|args/);

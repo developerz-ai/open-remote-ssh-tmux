@@ -1,7 +1,8 @@
 import { escapeShellArg } from '../common/shellQuote';
 import { pagingBinding, rootKeyBound } from './pagingKeys';
+import { buildKillSessions } from './sessionCommands';
 import { checkedOwner, FOLDER_OPTION, folderTag, OWNER_OPTION } from './sessionOptions';
-import { RESTORE_SOCKET } from './socketRecovery';
+import { REACH_SERVER } from './socketRecovery';
 import { jobTmux, TMUX_BIN, tmuxLiteralPath } from './tmuxSyntax';
 
 // Creating and attaching a session: the command chain a terminal launches, the claim that
@@ -106,6 +107,10 @@ export function tmuxFeatures(version: string | undefined): TmuxFeatures {
         sessionEnvironment: true,
     };
 }
+
+/** How long a claim may take ({@link buildClaimSessionCommand}). Well under the deadline its window
+ * gives it (`TMUX_EXEC_DEADLINE_MS`), so that the two agree on whether it came in time. */
+const CLAIM_GOOD_FOR_SECONDS = 5;
 
 /** Per-session options applied at create time. */
 export interface AttachOrCreateOptions {
@@ -258,8 +263,8 @@ export function buildAttachOrCreateArgv(
         // reporting disabled, so the scroll wheel emits arrow keys straight into the
         // shell — the wheel "scrolls commands" (bash history) instead of the screen.
         // Trade-off (accepted deliberately): with mouse reporting on, drag-selection
-        // belongs to tmux rather than VS Code — hence `set-clipboard` below. Alt+drag
-        // remains the escape hatch to VS Code's own selection.
+        // belongs to tmux rather than VS Code (it reaches the local clipboard as OSC 52).
+        // Alt+drag remains the escape hatch to VS Code's own selection.
         ';', 'set-option', '-t', session, 'mouse', 'on',
         // No tmux prefix in our sessions: C-b was swallowed as tmux's prefix on every
         // version (Claude Code uses it), and a prefix is tmux UI the user never asked for.
@@ -271,13 +276,13 @@ export function buildAttachOrCreateArgv(
         // lower it only while it still holds that old default — a value the user chose
         // stays. (3.5+ defaults to 10 already, so this is a no-op there.)
         ';', 'if-shell', '-F', `#{==:#{escape-time},${LEGACY_ESCAPE_TIME}}`, `set-option -s escape-time ${ESCAPE_TIME}`,
-        // Makes tmux emit OSC52 on copy, so a drag-select inside the remote tmux reaches
-        // the LOCAL clipboard over the SSH link; tmux's default `external` forwards OSC52
-        // only for apps running *inside* tmux, never for tmux's own copy-mode. Without
-        // this, `mouse on` above would trade a broken wheel for broken copy/paste.
-        // `set-clipboard` is a SERVER option (a session-targeted write is silently promoted
-        // — verified on 3.4), so it is changed only from tmux's default: a user who set
-        // `off` keeps it. (An explicit `external` is indistinguishable from the default.)
+        // A program in the terminal may set the LOCAL clipboard (OSC 52), as it may in the
+        // editor's own terminal: that is how a remote tool copies. tmux's default, `external`,
+        // drops that; its own copy mode, i.e. a drag-select, reaches the clipboard with either
+        // (measured on 2.6, 3.4 and 3.8). `set-clipboard` is a SERVER option (a
+        // session-targeted write is silently promoted, verified on 3.4), so this holds for the
+        // user's own sessions on this server too. It is changed only from the default: a user
+        // who set `off` keeps it. (An explicit `external` is indistinguishable from the default.)
         ';', 'if-shell', '-F', '#{==:#{set-clipboard},external}', 'set-option -s set-clipboard on',
         // The keyboard half of the same Invisible-UX problem `mouse on` fixes for the
         // wheel. tmux binds nothing to PageUp in the root table, so the key reaches the
@@ -319,21 +324,34 @@ export function buildAttachOrCreateArgv(
  * attached to the first's brand-new session: one shell, two machines, mirrored (reproduced on
  * the rig).
  *
- * It starts by restoring a lost server socket ({@link RESTORE_SOCKET}): `new-session` would
- * otherwise start a second server and leave the terminals of the first out of reach.
+ * It starts by restoring a lost server socket ({@link REACH_SERVER}): `new-session` would
+ * otherwise start a second server and leave the terminals of the first out of reach. With a server
+ * that does not answer the claim fails, and the terminal is a plain shell this once.
  *
  * Below 3.7 the chain borrows the GLOBAL `history-limit` around the create; a refused create
  * aborts the chain before its restore, so the restore is repeated here on failure (the saved
  * value is the one this chain just stored).
+ *
+ * A claim that took longer than {@link CLAIM_GOOD_FOR_SECONDS} takes itself back: it ends the
+ * session it has just created, as nobody waits for it any more, and fails. While tmux hangs, a
+ * command waits on the host, and it is carried out when tmux goes on, long after its window has
+ * opened a plain shell instead, or was reloaded. No look at the list can be relied on to find such a
+ * session: the chain's `run-shell` lets a list that was sent later answer first (every time, on
+ * 2.6, 3.4 and 3.8).
  */
 export function buildClaimSessionCommand(name: string, cwd: string, opts: Omit<AttachOrCreateOptions, 'takeOver' | 'detached'> = {}): string {
     const tmux = escapeShellArg(opts.tmuxPath ?? TMUX_BIN);
     const argv = buildAttachOrCreateArgv(name, cwd, undefined, { ...opts, detached: true });
-    const chain = `${RESTORE_SOCKET}; ${tmux} ${argv.map(escapeShellArg).join(' ')}`;
-    if (tmuxFeatures(opts.tmuxVersion).liveHistoryLimit) {
-        return chain;
-    }
-    return `${chain} || { rc=$?; ${tmux} set-option -gF history-limit ${escapeShellArg(`#{${SAVED_HISTORY_OPTION}}`)}; (exit $rc); }`;
+    const giveBack = tmuxFeatures(opts.tmuxVersion).liveHistoryLimit
+        ? ''
+        : ` || { rc=$?; ${tmux} set-option -gF history-limit ${escapeShellArg(`#{${SAVED_HISTORY_OPTION}}`)}; (exit $rc); }`;
+    const takeBack = buildKillSessions([{ name, created: undefined }], {
+        spareAttached: true, onlyOwner: opts.owner, onlyNeverAttached: true, tmuxPath: opts.tmuxPath,
+    });
+    // The answer goes through the shell: nobody may be there to read it any more, and tmux failing
+    // to print it must not look like a refused create.
+    return `${REACH_SERVER}; t=$(date +%s); c=$(${tmux} ${argv.map(escapeShellArg).join(' ')}${giveBack}) `
+        + `&& if [ $(($(date +%s)-t)) -le ${CLAIM_GOOD_FOR_SECONDS} ]; then echo "$c"; else { ${takeBack}; } >/dev/null; false; fi`;
 }
 
 /** When the session a {@link buildClaimSessionCommand} run created was created (epoch seconds, the

@@ -9,8 +9,9 @@ export type TmuxTargetVerdict = 'present' | 'absent' | 'unreachable' | 'incompat
 /** tmux's "that session / that server is not there" messages. `error connecting … (No such
  * file or directory)` is how tmux 3.4 reports a missing socket (verified) — no server, so
  * nothing to find — and `Connection refused` a dead server's stale socket. Any other
- * `error connecting` (e.g. `Permission denied`) is a reachability problem, not absence. */
-const ABSENT_RE = /can't find session|session not found|no server running|error connecting to .*\((?:No such file or directory|Connection refused)\)/;
+ * `error connecting` (e.g. `Permission denied`) is a reachability problem, not absence, whatever
+ * the path in it reads like. */
+const ABSENT_RE = /can't find session|session not found|^no server running|^error connecting to .*\((?:No such file or directory|Connection refused)\)$/m;
 
 /** A client/server protocol skew (the tmux binary was upgraded under a running server). */
 const INCOMPATIBLE_RE = /protocol version mismatch/;

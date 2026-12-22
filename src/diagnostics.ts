@@ -94,12 +94,12 @@ export const LOG_LINES: readonly string[] = [
     'Persistent terminals: restored the tmux server socket, which had been deleted',
     'Persistent terminals: the remote did not answer the capability check — plain shells for now, retrying on reconnect',
     'Persistent terminals: the remote did not answer in time — opening a plain shell for this terminal',
+    'Persistent terminals: the host no longer seems to support them ({windows|not-installed|too-old}) — the open ones stay as they are',
     'Persistent terminals: close watch failed: {error}',
     'Persistent terminal settings changed -> {rewire|refresh|offer-cleanup|none}',
     'Persistent terminal housekeeping failed: {error}',
     'Away notice skipped: {error}',
     'Persistent terminals: the server runs one command at a time, so nothing watches for this window closing',
-    'Could not read the workspace settings: {error}',
     'Terminal lifetime: KillUserProcesses={true|false|unknown} Linger={true|false|unknown} -> {at risk|ok}',
     'Tmux terminal layer wired successfully',
     'Tmux wiring failed: {error}',
@@ -123,7 +123,6 @@ export const LOG_LINES: readonly string[] = [
     'tmux terminals: took over {n} session(s) from another machine at the user\'s request',
     'tmux terminals: could not reach the remote to take the terminals over',
     'tmux terminals: slot {n} was taken over by another machine — session kept, not re-attaching',
-    'tmux terminals: this window is back on {n} session(s)',
     'tmux housekeeping: {n} killed, {n} old sessions kept',
     // One terminal.
     'tmux terminal: new slot {n} ({session})',
@@ -155,7 +154,7 @@ const ERROR_KINDS = [
 const ERROR_TEXTS = [
     /^SSH connection is closed$/,
     /^SSH connection is not available$/,
-    /^(tmux command|tmux probe|reading the workspace settings|the look at what changed|the default terminal profile write|the remote command) did not finish within \d{1,7}ms$/,
+    /^(tmux command|tmux probe|the look at what changed|the default terminal profile write|the remote command) did not finish within \d{1,7}ms$/,
 ];
 
 /** What may be said of an error's text: one of our own messages, else the known code in it. */

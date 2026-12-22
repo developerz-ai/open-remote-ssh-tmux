@@ -28,6 +28,9 @@ export interface AwayLook {
     /** Say what changed in the terminals of `identities`, if anything did, once the answer is in.
      * Never rejects. */
     report(identities: readonly WorkspaceIdentity[]): Promise<void>;
+    /** Settles when the host has answered, or will not in time. Until then nothing may withdraw the
+     * close marks: they are what it is asked for. Never rejects. */
+    readonly answered: Promise<unknown>;
 }
 
 /**
@@ -35,8 +38,9 @@ export interface AwayLook {
  * command on a channel of its own, sent BEFORE the restore asks its first question, and nobody
  * waits for it. The restore changes nothing on the remote until that first question has been
  * answered, a whole round trip later, so the look normally gets there first. Where it does not,
- * attaching has moved the output times and withdrawn the close markers, and the verdict on such
- * a sample is silence (`awayNotice.ts`): late means no notice, never a wrong one.
+ * attaching has moved the output times, and the verdict on such a sample is silence
+ * (`awayNotice.ts`): late means no notice, never a wrong one. Only the close watch, which
+ * withdraws the close marks, waits for the look ({@link AwayLook.answered}).
  */
 export class AwayCheck {
     private looked = false;
@@ -57,22 +61,25 @@ export class AwayCheck {
         if (!enabled() || (!starting && !(loss && now() - loss.at >= MIN_AWAY_SECONDS * 1000))) {
             return undefined;
         }
-        const asked = listRunningTerminals(tmuxExec(remote), remote.getTmuxCapability()?.path);
+        const asked = listRunningTerminals(tmuxExec(remote), remote.getTmuxCapability()?.path)
+            .then(snapshot => ({ snapshot, at: now() }));
         const answer = withDeadline(asked, AWAY_LOOK_DEADLINE_MS, 'the look at what changed')
             .catch((err: unknown) => {
                 log.trace(`Away notice skipped: ${errorText(err)}`);
                 return undefined;
             });
         return {
+            answered: answer,
             report: async identities => {
                 try {
-                    const snapshot = await answer;
-                    if (snapshot === undefined) {
+                    const answered = await answer;
+                    if (answered?.snapshot === undefined) {
                         return;
                     }
+                    const { snapshot, at } = answered;
                     // How long ago is the same on both clocks; what time it was is not.
                     const lost = loss && snapshot.now !== undefined
-                        ? { at: snapshot.now - Math.round((now() - loss.at) / 1000), terminals: loss.open.length }
+                        ? { at: snapshot.now - Math.round((at - loss.at) / 1000), terminals: loss.open.length }
                         : undefined;
                     await notifyWhileAway({ identities, snapshot, lost }, { show, reveal, log });
                 } catch (err) {

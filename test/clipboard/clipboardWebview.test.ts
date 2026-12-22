@@ -233,6 +233,16 @@ describe('the page itself', () => {
         expect(posted).toEqual([{ type: 'image', base64: 'image/jpeg' }]);
     });
 
+    // Several copied files arrive as several items; the first one may be a format nothing reads.
+    it('takes the first file it can use, whatever comes before it', async () => {
+        const { posted, fire } = await runPage(() => Promise.reject(new Error('NotAllowedError')));
+        fire('paste', pasted(
+            { type: 'image/bmp', getAsFile: () => blob('image/bmp') },
+            { type: 'image/jpeg', getAsFile: () => blob('image/jpeg') },
+        ));
+        expect(posted).toEqual([{ type: 'image', base64: 'image/jpeg' }]);
+    });
+
     it('answers at once when the pasted item is no file, or there is nothing pasted', async () => {
         const blocked = (): Promise<never> => Promise.reject(new Error('NotAllowedError'));
         const noFile = await runPage(blocked);

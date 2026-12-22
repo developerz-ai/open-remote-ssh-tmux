@@ -3,8 +3,8 @@ import { errorText } from '../common/errorText';
 import { buildEndSessionsCommand, parseEndSessions, type EndTarget } from './endSessions';
 import {
     buildClaimSessionCommand,
-    buildClearClosedCommand,
     buildHasSessionsCommand,
+    buildKillSessions,
     buildListClientPidsCommand,
     buildListClientsCommand,
     buildListSessions,
@@ -14,6 +14,7 @@ import {
     isDuplicateSession,
     parseClaimedSession,
     parseHasSessions,
+    parseKillSessions,
     parseListClientPids,
     parseListClients,
     parseListSessionsClock,
@@ -99,9 +100,6 @@ export interface RemoteSession {
      * names the session's CURRENT owner — one left by an earlier owner says nothing about the
      * client on it now. Remote epoch seconds. */
     readonly closedAt?: number;
-    /** The close marker names this window: left by its previous connection (a reload, a
-     * reconnect), and withdrawn by the next reconcile. */
-    readonly closedByMe: boolean;
     /** Another window created it moments ago and nobody is attached yet
      * ({@link CLAIM_SETTLE_SECONDS}). */
     readonly beingOpened: boolean;
@@ -241,7 +239,6 @@ export class WorkspaceSessions {
                 created: session.createdEpoch,
                 neverAttached: session.neverAttached === true,
                 closedAt: closed !== undefined && closed.client === session.owner ? closed.at : undefined,
-                closedByMe: closed?.client === this.clientId,
                 beingOpened: session.neverAttached === true && owner === 'other'
                     && now !== undefined && now - session.createdEpoch < CLAIM_SETTLE_SECONDS,
             });
@@ -342,18 +339,18 @@ export class WorkspaceSessions {
     }
 
     /**
-     * Kill a session once nobody is attached to it, if it is still `owner`'s by then (`undefined`:
-     * whoever's). Both are tmux's to check, in the command that kills: a window that was asleep or
-     * offline still shows the tabs of sessions taken over meanwhile, and closing one of those is no
-     * reason to end the other machine's work. `spared` means the remote goes on trying for a while
+     * Kill a session once nobody is attached to it, if it is still the one that is meant and still
+     * `owner`'s by then. All of it is tmux's to check, in the command that kills: a window that was
+     * asleep or offline still shows the tabs of sessions taken over meanwhile, and closing one of
+     * those is no reason to end the other machine's work. `spared` means the remote goes on trying for a while
      * (`endSessions.ts`). WHETHER to kill is decided in `closedSessions.ts`, not here.
      *
      * The first command leaves at once: the window may be reloaded the next moment. Tabs closed
      * together with it ("Kill All Terminals") share a second one.
      */
-    kill(name: string, owner: string | undefined): Promise<KillVerdict> {
+    kill(target: EndTarget): Promise<KillVerdict> {
         return new Promise(done => {
-            this.pendingKills.push({ name, owner, done });
+            this.pendingKills.push({ ...target, done });
             if (this.killBatch === undefined) {
                 void this.sendKills();
                 this.killBatch = setTimeout(() => {
@@ -374,16 +371,36 @@ export class WorkspaceSessions {
         const verdicts = parseEndSessions(result?.stdout ?? '', batch.length);
         batch.forEach(({ name, done }, index) => {
             const verdict = verdicts[index];
-            const slot = this.slotOf(name);
-            if (verdict === 'gone' && slot !== undefined) {
-                this.occupied.delete(slot);
-                this.created.delete(slot);
-            }
-            if (verdict === 'unconfirmed' && result !== undefined) {
-                this.log.trace(`tmux terminal: kill of ${name} not confirmed (rc ${result.code ?? 'unknown'})`);
-            }
+            this.noteKill(name, verdict, result);
             done(verdict);
         });
+    }
+
+    /**
+     * Kill `slot`'s session if this window created it and no client has ever been attached to it.
+     * Tmux checks both, in the command that kills, and once: what is spared now has been used.
+     * `created` is unknown when the claim got no answer.
+     */
+    async killUnused(slot: number, created: number | undefined): Promise<KillVerdict> {
+        const name = this.nameOf(slot);
+        const command = buildKillSessions([{ name, created }], {
+            spareAttached: true, onlyOwner: this.clientId, onlyNeverAttached: true, tmuxPath: this.tmuxPath,
+        });
+        const result = await this.ask(command, `kill of ${name}, if unused,`);
+        const [verdict] = parseKillSessions(result?.stdout ?? '', 1);
+        this.noteKill(name, verdict, result);
+        return verdict;
+    }
+
+    private noteKill(name: string, verdict: KillVerdict, result: RemoteExecResult | undefined): void {
+        const slot = this.slotOf(name);
+        if (verdict === 'gone' && slot !== undefined) {
+            this.occupied.delete(slot);
+            this.created.delete(slot);
+        }
+        if (verdict === 'unconfirmed' && result !== undefined) {
+            this.log.trace(`tmux terminal: kill of ${name} not confirmed (rc ${result.code ?? 'unknown'})`);
+        }
     }
 
     /** Make this window the owner of `name`, if the process `clientPid` of one of its tabs is still
@@ -406,25 +423,6 @@ export class WorkspaceSessions {
                 this.log.trace(`tmux legacy adoption: rename of ${from} not confirmed (rc ${result.code ?? 'unknown'})`);
                 return 'unconfirmed';
         }
-    }
-
-    /**
-     * Withdraw the close markers this window's previous connection left (a reload or a
-     * reconnect drops the connection exactly like a close does — `buildCloseWatchCommand`).
-     * This window is back, so another machine must not read its terminals as abandoned. Not
-     * awaited: nothing depends on it, and a marker that survives a failed attempt is still
-     * checked against input since (`isClientStale`) and retried next reconcile.
-     */
-    withdrawCloseMarkers(sessions: readonly RemoteSession[]): void {
-        const names = sessions.filter(session => session.closedByMe).map(session => session.name);
-        if (names.length === 0) {
-            return;
-        }
-        void this.ask(buildClearClosedCommand(names, this.tmuxPath), 'close marker withdrawal').then(result => {
-            if (result !== undefined) {
-                this.log.trace(`tmux terminals: this window is back on ${names.length} session(s)`);
-            }
-        });
     }
 
     /** Run one command; `undefined` when it got no answer, which is traced and remembered. */

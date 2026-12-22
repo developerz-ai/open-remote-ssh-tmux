@@ -1,4 +1,4 @@
-import { buildKillSessions, parseKillSessions, type KillVerdict } from './tmuxSession';
+import { buildKillSessions, parseKillSessions, type KillTarget, type KillVerdict } from './tmuxSession';
 
 // Ending the session of a tab the user closed, without ending one whose tab only moved.
 //
@@ -27,10 +27,10 @@ const TRIES_PER_SECOND = 4;
 /** Tag of an answer line: `__end <index> <the last try's own answer>`. */
 const END_TAG = '__end';
 
-export interface EndTarget {
-    readonly name: string;
-    /** End it only while this client owns it. `undefined` for a session that carries no tag. */
-    readonly owner: string | undefined;
+export interface EndTarget extends KillTarget {
+    readonly created: number;
+    /** End it only while this client owns it. */
+    readonly owner: string;
 }
 
 /**
@@ -39,8 +39,8 @@ export interface EndTarget {
  * another machine may have created a new session under the same name.
  */
 export function buildEndSessionsCommand(targets: readonly EndTarget[], tmuxPath?: string): string {
-    const jobs = targets.map(({ name, owner }, index) => {
-        const kill = buildKillSessions([name], { spareAttached: true, onlyOwner: owner, tmuxPath });
+    const jobs = targets.map(({ name, created, owner }, index) => {
+        const kill = buildKillSessions([{ name, created }], { spareAttached: true, onlyOwner: owner, tmuxPath });
         return [
             // One try. Fails only for a session that was spared: exit status 0, and an answer.
             `( try() { a=$(${kill}); case "$a" in *' 0 0 '?*) return 1;; esac; };`,

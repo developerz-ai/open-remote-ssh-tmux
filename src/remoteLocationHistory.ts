@@ -87,7 +87,9 @@ export class RemoteLocationHistory {
         // Fork: re-inserted last, so key order says which host was opened longest ago.
         delete history[host];
         history[host] = [path, ...existing.filter(location => location !== path)].slice(0, MAX_LOCATIONS_PER_HOST);
-        for (const oldest of Object.keys(history).slice(0, -MAX_HOSTS)) {
+        // `host` is left out of the count: a name like `123` is listed first however new it is.
+        const others = Object.keys(history).filter(key => key !== host);
+        for (const oldest of others.slice(0, 1 - MAX_HOSTS)) {
             delete history[oldest];
         }
 

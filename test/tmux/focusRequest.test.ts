@@ -22,6 +22,28 @@ describe('FocusRequests: a terminal picked in one window, shown in another', () 
         expect(await requests.take([API])).toBeUndefined();
     });
 
+    it('does not replace the one for another folder', async () => {
+        const { requests } = windows();
+        const web = sessionName(WEB.hostKey, WEB.workspaceKey, 0);
+        await requests.save(session);
+        await requests.save(web);
+
+        expect(await requests.take([API])).toBe(session);
+        expect(await requests.take([WEB])).toBe(web);
+    });
+
+    it('is the last one of several for the same folder, and the others go with it', async () => {
+        const { requests, clock, state } = windows();
+        const later = sessionName(API.hostKey, API.workspaceKey, 5);
+        await requests.save(later);
+        await requests.save(session);
+        clock.now += 1;
+        await requests.save(later);
+
+        expect(await requests.take([API])).toBe(later);
+        expect(state.keys()).not.toContain(FOCUS_REQUEST_STATE_KEY);
+    });
+
     it('is left alone by a window on another folder', async () => {
         const { requests } = windows();
         await requests.save(session);
@@ -48,7 +70,7 @@ describe('FocusRequests: a terminal picked in one window, shown in another', () 
         expect(FOCUS_REQUEST_MAX_AGE_MS).toBe(60_000);
     });
 
-    it.each([null, 'text', { session: 3, at: 1_000_000 }, { session }, { session, at: 2_000_000 }])('drops a stored value it cannot use: %j', async (stored) => {
+    it.each([null, 'text', [session], { [session]: 'soon' }, { [session]: 2_000_000 }])('drops a stored value it cannot use: %j', async (stored) => {
         const { requests, state } = windows();
         await state.update(FOCUS_REQUEST_STATE_KEY, stored);
 

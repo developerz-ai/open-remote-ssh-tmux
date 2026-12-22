@@ -8,6 +8,8 @@ import { createRemoteExec, onTmuxServer, parseExitCode, wrapWithExitCode, type R
 // around the raw call, and an exit-code marker printed by the remote shell after the command.
 
 const MARKER_LINE = (code: number): string => `\n__rc=${code}\n`;
+/** The same as the shell with pid 42 writes it, which is what follows a `__out 42`. */
+const MARKER_OF_42 = (code: number): string => `\n__rc=${code} 42\n`;
 
 afterEach(() => {
     vi.useRealTimers();
@@ -16,8 +18,9 @@ afterEach(() => {
 describe('wrapWithExitCode', () => {
     it.skipIf(process.platform === 'win32')('marks where the output starts and what the command exited with', () => {
         const { stdout, stderr } = spawnSync('sh', ['-c', wrapWithExitCode(`printf 'a;b'; echo why >&2; (exit 3)`)], { encoding: 'utf8' });
-        expect(stdout).toBe('\n__out\na;b\n__rc=3\n');
-        expect(stderr).toBe('\n__out\nwhy\n');
+        expect(stdout).toMatch(/^\n__out (\d+)\na;b\n__rc=3 \1\n$/);
+        expect(stderr).toMatch(/^\n__out \d+\nwhy\n$/);
+        expect(parseExitCode(stdout)).toEqual({ stdout: 'a;b', code: 3 });
     });
 });
 
@@ -52,25 +55,25 @@ describe('parseExitCode', () => {
     // `echo -ne '\\e[5 q'` in config.fish or ~/.bashrc prints without a newline, so it glued
     // itself to the first line of output and that line was lost to every parser.
     it('drops everything the login shell printed before the command ran', () => {
-        expect(parseExitCode(`motd\n\x1b[5 q\n__out\n__has 0 0 \n${MARKER_LINE(0)}`)).toEqual({ stdout: '__has 0 0 \n', code: 0 });
+        expect(parseExitCode(`motd\n\x1b[5 q\n__out 42\n__has 0 0 \n${MARKER_OF_42(0)}`)).toEqual({ stdout: '__has 0 0 \n', code: 0 });
     });
 
     // `__has 1 0 __spared` cut after the 0 reads "gone". A line is evidence only when all of it
     // arrived, and without the final marker the last one may not have.
     it('drops the unfinished last line of an answer that was cut short', () => {
-        expect(parseExitCode('motd\n__out\n__has 0 0 \n__has 1 0 ')).toEqual({ stdout: '__has 0 0 \n', code: undefined });
-        expect(parseExitCode('\n__out\ncut sho')).toEqual({ stdout: '', code: undefined });
+        expect(parseExitCode('motd\n__out 42\n__has 0 0 \n__has 1 0 ')).toEqual({ stdout: '__has 0 0 \n', code: undefined });
+        expect(parseExitCode('\n__out 42\ncut sho')).toEqual({ stdout: '', code: undefined });
         expect(parseExitCode('row 1\nrow')).toEqual({ stdout: 'row 1\n', code: undefined });
     });
 
     // `trap 'echo bye' EXIT` in ~/.bashrc runs after our command. Requiring the marker to be
     // the last line read every answer as "unknown", i.e. no persistent terminals at all.
     it('drops what the login shell prints on its way out', () => {
-        expect(parseExitCode(`\n__out\nrow\n${MARKER_LINE(1)}bye\n`)).toEqual({ stdout: 'row\n', code: 1 });
+        expect(parseExitCode(`\n__out 42\nrow\n${MARKER_OF_42(1)}bye\n`)).toEqual({ stdout: 'row\n', code: 1 });
     });
 
     it('takes the last marker when the output contains a line that looks like one', () => {
-        expect(parseExitCode(`\n__out\nx\n__rc=0\ny${MARKER_LINE(4)}`)).toEqual({ stdout: 'x\n__rc=0\ny', code: 4 });
+        expect(parseExitCode(`\n__out 42\nx\n__rc=0\ny${MARKER_OF_42(4)}`)).toEqual({ stdout: 'x\n__rc=0\ny', code: 4 });
     });
 });
 
@@ -89,6 +92,18 @@ describe('onTmuxServer', () => {
             encoding: 'utf8', env: { ...process.env, TMUX: '/tmp/x,1,0' },
         });
         expect(stdout).toBe(`${tmpdir}|`);
+    });
+});
+
+// A folder can be called anything, line breaks included, so output can hold a line that looks like
+// the status. Whole or cut short, only the shell that opened the answer can close it.
+describe('parseExitCode: a status line the command itself printed', () => {
+    it.each(['__rc=0', '__rc=0 41', '__out 42\n__rc=0'])('is no end of an answer that was cut short: %j', line => {
+        expect(parseExitCode(`\n__out 42\nfirst\n\n${line}\nsecond\n`).code).toBeUndefined();
+    });
+
+    it('nor is one in an answer whose beginning is missing', () => {
+        expect(parseExitCode('row\n\n__rc=0 42\n').code).toBeUndefined();
     });
 });
 
@@ -115,7 +130,7 @@ describe('createRemoteExec', () => {
     // `tmux ls` in ~/.bashrc writes "no server running" to stderr, which is what tells a session
     // that is gone from one we could not ask about.
     it('keeps what the login shell wrote to stderr out of the answer', async () => {
-        const stderr = 'no server running on /tmp/tmux-1/default\n\n__out\nerror connecting to /x (Permission denied)\n';
+        const stderr = 'no server running on /tmp/tmux-1/default\n\n__out 42\nerror connecting to /x (Permission denied)\n';
         const exec = createRemoteExec(async () => ({ stdout: MARKER_LINE(1), stderr }), 1000);
         expect((await exec('tmux ls')).stderr).toBe('error connecting to /x (Permission denied)\n');
     });

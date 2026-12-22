@@ -10,6 +10,9 @@ import type { TmuxSettings } from './tmuxSettings';
 export interface TmuxTerminalLayer extends vscode.Disposable {
     /** The (canonical) session identity the layer serves. */
     readonly identity: TmuxSessionContext;
+    /** The tmux it starts terminals with is still the one of the current connection, as far as
+     * the latest check can tell. If not, a reconnect rebuilds the layer. */
+    stillFits(): boolean;
     refresh(): void;
     /** Take changed settings without rebuilding (see `decideSettingsChange`'s `refresh`). */
     reconfigure(settings: TmuxSettings): void;
@@ -36,7 +39,7 @@ export interface WireAttempt {
 /**
  * Owns the one tmux terminal layer of this window across resolves, settings changes and
  * folder changes: wire it once, refresh it on every reconnect, rebuild or drop it when a
- * setting or the folder says so. `wire` is injected so the lifecycle is unit-testable
+ * setting or the folder says so, or a reconnect finds another tmux. `wire` is injected so the lifecycle is unit-testable
  * without the VS Code terminal surface; it resolves `undefined` while a gate is unmet, in
  * which case wiring is retried on the next resolve.
  *
@@ -80,11 +83,11 @@ export class TmuxLayerController {
         return this.layer !== undefined || this.wiring !== undefined;
     }
 
-    /** A resolve succeeded: wire the first time, refresh after that (reconnect). */
+    /** A resolve succeeded: wire the first time; after that (reconnect) refresh the layer, or
+     * rebuild it where the host has another tmux now. */
     resolved(): Promise<TmuxTerminalLayer | undefined> {
         if (this.layer) {
-            this.layer.refresh();
-            return Promise.resolve(this.layer);
+            return this.reconnect(this.layer);
         }
         this.reconnected = this.wiring !== undefined;
         return this.wireNow();
@@ -126,6 +129,14 @@ export class TmuxLayerController {
         return layer?.identity;
     }
 
+    private reconnect(layer: TmuxTerminalLayer): Promise<TmuxTerminalLayer | undefined> {
+        if (!layer.stillFits()) {
+            return this.rewire();
+        }
+        layer.refresh();
+        return Promise.resolve(layer);
+    }
+
     private wireNow(): Promise<TmuxTerminalLayer | undefined> {
         if (this.wiring) {
             return this.wiring;
@@ -144,7 +155,7 @@ export class TmuxLayerController {
             },
         };
         this.supersede = () => rollbacks.splice(0).forEach(rollback => rollback());
-        const settle = (layer: TmuxTerminalLayer | undefined): TmuxTerminalLayer | undefined => {
+        const settle = (layer: TmuxTerminalLayer | undefined): TmuxTerminalLayer | undefined | Promise<TmuxTerminalLayer | undefined> => {
             if (!stillCurrent()) {
                 layer?.dispose(); // superseded while wiring: nobody owns it
                 return undefined;
@@ -160,10 +171,7 @@ export class TmuxLayerController {
             if (layer && pending) {
                 layer.reconfigure(pending);
             }
-            if (layer && reconnected) {
-                layer.refresh();
-            }
-            return layer;
+            return layer && reconnected ? this.reconnect(layer) : layer;
         };
         const wiring = Promise.resolve()
             .then(() => this.wire(attempt))

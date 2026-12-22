@@ -16,6 +16,9 @@ import { fakeLayer } from './tmux/layerHarness';
 
 const AUTHORITY = 'ssh-remote+me@box';
 
+/** What the window is connected to; the config has another address for it by now. */
+const TARGET = { hostName: '10.0.0.7', user: 'me', port: 22 };
+
 function harness(over: { layer?: ReturnType<typeof fakeLayer>; capability?: TmuxCapability } = {}) {
     const exec = vi.fn(async () => ({ stdout: '\n__rc=0\n', stderr: '' }));
     const logger = { info: vi.fn(), trace: vi.fn(), show: vi.fn() };
@@ -25,6 +28,7 @@ function harness(over: { layer?: ReturnType<typeof fakeLayer>; capability?: Tmux
         context: { workspaceState: memento() },
         resolver: {
             getAuthority: () => AUTHORITY,
+            getTarget: () => TARGET,
             getSSHConnection: () => ({ exec }) as never,
             getTmuxCapability: () => ('capability' in over ? over.capability : { available: true, version: '3.4', path: '/opt/tmux' }),
         },
@@ -63,7 +67,7 @@ describe('runningTerminalsDeps: with no folder open', () => {
         expect(deps.host).toBe('box');
         expect(deps.currentFolder).toBeUndefined();
         expect(await deps.list()).toEqual({ terminals: [] });
-        expect(read).toHaveBeenCalledWith(expect.anything(), '/opt/tmux', { hostKeys: ['me@10.0.0.5:22', 'box'], knownFolders: ['/srv/api'] });
+        expect(read).toHaveBeenCalledWith(expect.anything(), '/opt/tmux', { hostKeys: ['me@10.0.0.7:22', 'box'], knownFolders: ['/srv/api'] });
     });
 
     it('has no tabs of its own and nothing to go to', async () => {

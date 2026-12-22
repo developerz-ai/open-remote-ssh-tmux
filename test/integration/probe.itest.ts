@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { escapeShellArg } from '../../src/common/shellQuote';
+import { listRunningTerminals } from '../../src/tmux/runningTerminals';
 import { probeTmux } from '../../src/tmux/tmuxBootstrap';
 import { createRemoteExec, wrapWithExitCode } from '../../src/tmux/remoteExec';
 import {
@@ -9,6 +10,7 @@ import {
     buildListSessions,
     parseListSessions,
     sessionName,
+    readListSessionsResult,
 } from '../../src/tmux/tmuxSession';
 import { describeRig, RIG_TMUX, RigSession, SHELL_USERS, WORKERS } from './rig';
 import { MachineState, RigWindow } from './window';
@@ -127,6 +129,9 @@ describeRig('probeTmux restores a deleted server socket (real tmux)', target => 
         const [first, second] = [0, 1].map(slot => sessionName('rig-host', '/home/w8', slot));
         expect((await rig.tmux('new-session', '-d', '-s', first)).code).toBe(0);
         await loseTheSocket();
+        // First, so that nothing else has brought the socket back.
+        expect((await listRunningTerminals(rig.exec, RIG_TMUX))?.terminals.map(({ session }) => session)).toEqual([first]);
+        await loseTheSocket();
         const listed = async () => parseListSessions((await rig.exec(buildListSessions(RIG_TMUX))).stdout).map(({ name }) => name);
         expect(await listed()).toEqual([first]);
 
@@ -137,6 +142,27 @@ describeRig('probeTmux restores a deleted server socket (real tmux)', target => 
         expect(await listed()).toEqual([]);
         expect(await serverPids()).toBe(servers);
         expect(await rig.sessionNames()).toEqual([]);
+    });
+
+    // It gets the signal, but not to act on it: suspended, or on a host that is swapping. Going on
+    // without it started a second server, and later the first took the socket from that one.
+    it('a server too busy to bring its socket back is waited for, not replaced', async () => {
+        const [first, second] = [0, 1].map(slot => sessionName('rig-host', '/home/w8', slot));
+        expect((await rig.tmux('new-session', '-d', '-s', first)).code).toBe(0);
+        const server = await serverPids();
+        await rig.ok(`kill -STOP ${server}`);
+        await rig.ok('rm -rf "/tmp/tmux-$(id -u)"');
+        try {
+            const claim = await rig.exec(buildClaimSessionCommand(second, '/home/w8', { tmuxPath: RIG_TMUX, tmuxVersion: target.version, owner: '0123abcd-89ef4567' }));
+            expect(claim.code).toBeUndefined();
+            expect(readListSessionsResult(await rig.exec(buildListSessions(RIG_TMUX)))).toBeUndefined();
+            expect(await listRunningTerminals(rig.exec, RIG_TMUX)).toBeUndefined();
+            expect(await serverPids()).toBe(server);
+        } finally {
+            await rig.ok(`kill -CONT ${server}`);
+        }
+        await rig.waitUntil('the terminals', async () => (await rig.sessionNames()).join() === first);
+        expect(readListSessionsResult(await rig.exec(buildListSessions(RIG_TMUX)))?.map(({ name }) => name)).toEqual([first]);
     });
 
     it('nothing to recover when no server runs', async () => {
@@ -238,7 +264,7 @@ describeRig('probeTmux restores a deleted server socket (real tmux)', target => 
     // set in the login profile only, those are two servers.
     describe('TMUX_TMPDIR set in the login profile only', () => {
         const session = sessionName('rig-host', '/home/w8', 0);
-        const probed = { tmuxPath: RIG_TMUX, tmuxVersion: target.version };
+        const probed = { tmuxPath: RIG_TMUX, tmuxVersion: target.version, owner: '0123abcd-89ef4567' };
         const otherServer = async (...args: string[]): Promise<string> =>
             (await rig.run(`TMUX_TMPDIR="$HOME/login-tmp" ${[RIG_TMUX, ...args].map(escapeShellArg).join(' ')}`)).stdout.trim();
 

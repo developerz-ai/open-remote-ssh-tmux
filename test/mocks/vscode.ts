@@ -417,6 +417,9 @@ export class SnippetString {
     public constructor(public readonly value: string) {}
 }
 
+/** Fired when the window gets or loses the focus. */
+export const windowStateEvent = new MockEvent<{ focused: boolean }>();
+
 /** Every terminal `window.createTerminal` was asked for, newest last. */
 export const createdTerminals: unknown[] = [];
 
@@ -428,6 +431,7 @@ export const window = {
     activeTextEditor: undefined as unknown,
     onDidOpenTerminal: terminalEvents.opened.event,
     onDidCloseTerminal: terminalEvents.closed.event,
+    onDidChangeWindowState: windowStateEvent.event,
     createTerminal(options: unknown): unknown {
         createdTerminals.push(options);
         return { creationOptions: options };

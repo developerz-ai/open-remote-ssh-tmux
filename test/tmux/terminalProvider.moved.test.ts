@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { CLOSED_TABS_STATE_KEY } from '../../src/tmux/slotMapping';
+import { CLOSED_TABS_ENTRY, SLOT_MAPPING_STATE_KEY } from '../../src/tmux/slotMapping';
 import {
-    FakeRemote, fakeState, flush, ME, name, optionsOf, OTHER, targetSession, terminalOn, USER_CLOSE, useVirtualTime, wait, windowOn,
+    FakeRemote, fakeState, flush, ME, name, optionsOf, OTHER, targetSession, terminalOn, USER_CLOSE, useVirtualTime, wait,
+    windowOn,
 } from './providerHarness';
 
 // "Terminal: Detach Session" and dragging a tab to another window reach the extension as a user's
@@ -107,15 +108,15 @@ describe('a tab detached, or dragged to another window', () => {
 
     it('reads a saved record it does not understand as nothing', async () => {
         const remote = new FakeRemote();
-        remote.add(name(0), { owner: ME });
-        const state = fakeState({ [CLOSED_TABS_STATE_KEY]: { '0': { state: 'gone' }, x: { state: 'closed' }, '-1': { state: 'moved' }, '1': null } });
+        remote.add(name(0), { owner: ME, lastAttached: remote.now });
+        const state = fakeState({ [SLOT_MAPPING_STATE_KEY]: { [CLOSED_TABS_ENTRY]: { '0': { state: 'gone' }, x: { state: 'closed' }, '-1': { state: 'moved' }, '1': null } } });
         const { provider, opened } = windowOn(remote, [], { state });
 
         await provider.initialize({ awaitRevive: false });
         await wait(SETTLED_MS);
 
         expect(opened.map(targetSession)).toEqual([name(0)]);
-        expect(state.keys()).not.toContain(CLOSED_TABS_STATE_KEY);
+        expect(state.get(SLOT_MAPPING_STATE_KEY)).not.toHaveProperty(CLOSED_TABS_ENTRY);
     });
 
     it('comes back as a tab of this window once nobody shows it any more, so it cannot be lost', async () => {
@@ -128,6 +129,19 @@ describe('a tab detached, or dragged to another window', () => {
 
         expect(opened.map(targetSession)).toEqual([name(0)]);
         expect(provider.mappedSlots()).toEqual([0]);
+    });
+
+    it('is not taken back when the remote was silent while that was looked into', async () => {
+        const { remote, provider, opened } = await windowWithMovedTab();
+        await wait(3000);
+        remote.intercept = () => { throw new Error('(SSH) Channel open failure'); };
+        await wait(SETTLED_MS);
+        remote.intercept = () => undefined;
+        await provider.initialize({ awaitRevive: false });
+        await wait(SETTLED_MS);
+
+        expect(opened).toEqual([]);
+        expect(remote.killed).toEqual([]);
     });
 
     it('comes to this window when the user picks it', async () => {
@@ -165,6 +179,24 @@ describe('the window the tab was dragged to', () => {
         expect(provider.mappedSlots()).toEqual([]);
     });
 
+    it('ends it also when the tab is closed before the remote has said whose the session is', async () => {
+        const remote = new FakeRemote();
+        remote.add(name(0), { owner: FIRST_WINDOW, clients: [remote.now] });
+        remote.pids.set(42, name(0));
+        const { show, close } = windowOn(remote, [], elsewhere);
+        remote.intercept = command => command.includes('list-sessions') ? wait(500) : undefined;
+        const guest = show(handedOver(42));
+        await wait(100);
+        expect(remote.commands.at(-1)).toContain('list-sessions');
+
+        close(guest, USER_CLOSE);
+        await wait(250);
+        remote.detach(name(0));
+        await wait(2000);
+
+        expect([...remote.sessions.keys()]).toEqual([]);
+    });
+
     it('leaves it alone when the tab moves on', async () => {
         const { remote, guest, moveAway } = await windowWithGuest();
 
@@ -182,6 +214,22 @@ describe('the window the tab was dragged to', () => {
         await wait(SETTLED_MS);
 
         expect([...remote.sessions.keys()]).toEqual([name(0)]);
+    });
+});
+
+// Its folder was removed from the window, whose tabs stay.
+describe('a tab of the folder this window had before', () => {
+    const now = { ctx: { hostKey: 'example.com', workspaceKey: '/home/user/other', cwd: '/home/user/other' } };
+
+    it.each([['this window\'s', ME, true], ['another machine\'s by now', OTHER, false]])('ends its session with the tab when that is %s', async (_what, owner, ended) => {
+        const remote = new FakeRemote();
+        remote.add(name(0), { owner, lastAttached: remote.now });
+        const { show, close } = windowOn(remote, [], now);
+
+        close(show(terminalOn(name(0))), USER_CLOSE);
+        await wait(SETTLED_MS);
+
+        expect(remote.killed).toEqual(ended ? [name(0)] : []);
     });
 });
 
@@ -273,24 +321,30 @@ describe('a tab that really closed', () => {
         expect(reloaded.opened.map(targetSession)).toEqual([name(0)]);
     });
 
-    it('has its session ended when its process leaves just after the remote has given up', async () => {
+    // VS Code gives the process of a closed tab 5 s. One that was there for longer and then left was
+    // that of a tab which had moved.
+    it.each([[5000, true], [8500, false]])('has its session ended if its process leaves within that time: after %i ms', async (ms, ended) => {
         const remote = new FakeRemote();
-        const { close, newTerminal, opened } = windowOn(remote);
-        close(await newTerminal(), USER_CLOSE, 8500);
+        const { provider, close, newTerminal, opened } = windowOn(remote);
+        close(await newTerminal(), USER_CLOSE, ms);
         await wait(SETTLED_MS);
+        await provider.initialize({ awaitRevive: false });
 
-        expect([...remote.sessions.keys()]).toEqual([]);
-        expect(opened).toEqual([]);
+        expect(remote.killed).toEqual(ended ? [name(0)] : []);
+        expect(opened.map(targetSession)).toEqual(ended ? [] : [name(0)]);
     });
 
-    it('has a session from before owner tags ended too', async () => {
+    // Every attach writes the tag, so this takes a terminal still open from years ago.
+    it('comes back when its session has no owner tag: it is not known to be this window\'s', async () => {
         const remote = new FakeRemote();
         remote.add(name(0), { clients: [remote.now] });
-        const { show, close } = windowOn(remote, [0]);
+        const { show, close, provider, opened } = windowOn(remote, [0]);
         close(show(terminalOn(name(0))), USER_CLOSE);
         await wait(SETTLED_MS);
+        await provider.initialize({ awaitRevive: false });
 
-        expect(remote.killed).toEqual([name(0)]);
+        expect(remote.killed).toEqual([]);
+        expect(opened.map(targetSession)).toEqual([name(0)]);
     });
 
     it('comes back when its process never ends: the session cannot be told from one that moved', async () => {
@@ -308,11 +362,12 @@ describe('a tab that really closed', () => {
 
     it('costs two round trips for five closed at once', async () => {
         const remote = new FakeRemote();
-        const { show, close } = windowOn(remote);
+        const { provider, show, close } = windowOn(remote);
         const terminals = [0, 1, 2, 3, 4].map(slot => {
             remote.add(name(slot), { owner: ME, clients: [remote.now] });
             return show(terminalOn(name(slot)));
         });
+        await provider.initialize({ awaitRevive: false });
         remote.commands.length = 0;
 
         terminals.forEach(terminal => close(terminal, USER_CLOSE));

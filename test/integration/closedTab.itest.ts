@@ -1,6 +1,7 @@
 import type * as vscode from 'vscode';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
-import { describeRig, RigSession, sleep, WORKERS } from './rig';
+import { buildClaimSessionCommand, sessionName } from '../../src/tmux/tmuxSession';
+import { describeRig, RIG_TMUX, RigSession, sleep, WORKERS } from './rig';
 import { MachineState, type OpenedTerminal, RigWindow } from './window';
 
 // What becomes of a session when its tab closes or changes hands, with the clock and the tmux of a
@@ -148,6 +149,51 @@ describeRig('a tab that closes or changes hands (real tmux)', target => {
         await sleep(250);
         await observer.closeHeldClient(theirs.holderPid);
         await observer.waitUntil('session gone', noSessions, 3000);
+    });
+
+    // The claim of the terminal's session waits on the host while tmux hangs, and is carried out when
+    // tmux goes on. No list shows it at first: the claim's `run-shell` lets later commands go ahead.
+    it.each([
+        ['', false],
+        [', also with its connection gone', true],
+    ])('leaves nothing of a new terminal that tmux was too slow for%s', async (_what, cut) => {
+        const first = await open();
+        await observer.ok(`tmux set-hook -g session-created 'set-option -g @created yes'`);
+        const server = (await observer.ok(`tmux display-message -p '#{pid}'`)).trim();
+        await observer.ok(`kill -STOP ${server}`);
+        try {
+            const profile = await window.provider.provideTerminalProfile() as unknown as { options: vscode.TerminalOptions };
+            expect(profile.options).toEqual({}); // a plain shell
+            if (cut) {
+                await rig.close();
+            }
+        } finally {
+            await observer.ok(`kill -CONT ${server}`);
+        }
+        await observer.waitUntil('the claim to run', async () => (await observer.tmux('show-options', '-gv', '@created')).stdout.trim() === 'yes');
+        await sleep(1000);
+
+        expect(await observer.sessionNames()).toEqual([first.session]);
+        expect(await observer.heldClientAttached(first.holderPid, first.session)).toBe(true);
+    });
+
+    it('ends what is left of such a terminal at the next connect, and opens no tab for it', async () => {
+        const first = await open();
+        const left = sessionName(CTX.hostKey, CTX.workspaceKey, 1);
+        const used = sessionName(CTX.hostKey, CTX.workspaceKey, 2);
+        for (const name of [left, used]) {
+            await observer.ok(buildClaimSessionCommand(name, '/tmp', { owner: window.clientId, tmuxPath: RIG_TMUX, tmuxVersion: target.version }));
+        }
+        const visit = await observer.spawnHeldClient(RIG_TMUX, ['attach-session', '-t', `=${used}`]);
+        await observer.waitUntil('a visit', () => observer.heldClientAttached(visit, used));
+        await observer.closeHeldClient(visit);
+
+        const reloaded = new RigWindow(rig, state, CTX);
+        await reloaded.connect();
+
+        await observer.waitUntil('the unused one gone', async () => !(await observer.sessionNames()).includes(left), 5000);
+        expect((await observer.sessionNames()).sort()).toEqual([first.session, used]);
+        expect(reloaded.opened.map(({ session }) => session).sort()).toEqual([first.session, used]);
     });
 
     it('keeps running sessions over a reload whose first second is refused', async () => {

@@ -27,7 +27,7 @@ const OWNED_SESSION_RE = new RegExp(`^${ownedSessionPattern()}$`);
 
 /** The same shape as text, for a remote `grep -E` (`tmuxBootstrap.ts`). */
 export function ownedSessionPattern(): string {
-    return `${SESSION_PREFIX}[0-9a-f]{${HASH_LENGTH}}-(0|[1-9][0-9]*)`;
+    return `${SESSION_PREFIX}[0-9a-f]{${HASH_LENGTH}}-(0|[1-9][0-9]{0,14})`; // a number up to 2^53, as `sessionSlot` requires
 }
 
 /** {@link OWNED_SESSION_RE} up to the slot, as a glob: what tmux 2.6 can match in a format. */

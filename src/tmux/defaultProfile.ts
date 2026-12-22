@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { DeadlineError, withDeadline } from '../common/deadline';
+import { withDeadline } from '../common/deadline';
 import { errorText } from '../common/errorText';
 import type Log from '../common/logger';
 import { readTmuxSettings } from './tmuxSettings';
@@ -87,11 +87,11 @@ export function decideDefaultProfile(inspected: DefaultProfileScopes | undefined
     return workspaceValue === TMUX_PROFILE_TITLE ? 'clear' : 'none';
 }
 
-/** How long wiring waits for the default-profile write to land, and before that for the look at
- * the remote's own settings ({@link DefaultProfileWriter}). Both go to the remote, so a hung
- * one must not hold the layer unwired: past this the layer wires anyway. 15 s, not 5: on a
- * real-latency link the first write to a folder's settings took ~6 s (plan 101 field replay),
- * and a shorter cap wired before tmux was the default terminal. */
+/** How long wiring waits for the default profile to be settled ({@link DefaultProfileWriter}): a
+ * look at the remote's own settings, and the write. Both go to the remote, so a hung one must not
+ * hold the layer unwired: past this the layer wires anyway. 15 s, not 5: on a real-latency link the
+ * first write to a folder's settings took ~6 s (plan 101 field replay), and a shorter cap wired
+ * before tmux was the default terminal. */
 export const DEFAULT_PROFILE_WRITE_DEADLINE_MS = 15000;
 
 /**
@@ -102,14 +102,14 @@ export const DEFAULT_PROFILE_WRITE_DEADLINE_MS = 15000;
  * removes a stale prior write of ours so the default never points at an unregistered profile.
  * Never touches User/Global or the remote's own ~/.tmux.conf.
  *
- * Reconciles run strictly one after another. A write takes seconds to land, and one decided
- * while another is under way still reads the old value: off and on again in quick succession
- * found our profile "already set", and then the removal landed. A look at a slow remote's settings
- * outlives its deadline without holding up the ones behind it: the write follows when it is in.
+ * Reconciles run strictly one after another, however long one takes; only its caller stops
+ * waiting. A write takes seconds to land, and one decided while another is under way still reads
+ * the old value: off and on again in quick succession found our profile "already set", and then
+ * the removal landed. Of several waiting only the latest does anything.
  */
 export class DefaultProfileWriter {
     private last: Promise<void> = Promise.resolve();
-    /** Counts the reconciles asked for: a late answer to one that is not the latest is dropped. */
+    /** Counts the reconciles asked for: one that is not the latest any more writes nothing. */
     private asked = 0;
     /** The latest `reconcile(true)` failed: the default may still be unset. */
     private missed = false;
@@ -118,26 +118,25 @@ export class DefaultProfileWriter {
     }
 
     /**
-     * Settles once the write has landed, or there is nothing to do. Never rejects: a failure
-     * here must not break the (already-succeeded) connection, so it only logs. `stillWanted` is
-     * asked right before writing — the layer may have been switched off or on meanwhile.
+     * Settles once the write has landed, there is nothing to do, or it has taken
+     * {@link DEFAULT_PROFILE_WRITE_DEADLINE_MS}. Never rejects: a failure here must not break the
+     * (already-succeeded) connection, so it only logs. `stillWanted` is asked right before
+     * writing: the layer may have been switched off or on meanwhile.
      */
     reconcile(wiring: boolean, stillWanted: () => boolean = () => true): Promise<void> {
         const turn = ++this.asked;
-        return this.enqueue(wiring, () => this.apply(wiring, stillWanted, () => turn === this.asked));
-    }
-
-    private enqueue(wiring: boolean, step: () => Promise<void>): Promise<void> {
+        const failed = (err: unknown): void =>
+            this.log.trace(`Could not ${wiring ? 'set' : 'clear'} default tmux terminal profile: ${errorText(err)}`);
         this.last = this.last
             .then(() => {
                 this.missed = false;
-                return step();
+                return this.apply(wiring, () => turn === this.asked && stillWanted());
             })
             .catch((err: unknown) => {
                 this.missed = wiring;
-                this.log.trace(`Could not ${wiring ? 'set' : 'clear'} default tmux terminal profile: ${errorText(err)}`);
+                failed(err);
             });
-        return this.last;
+        return withDeadline(this.last, DEFAULT_PROFILE_WRITE_DEADLINE_MS, 'the default terminal profile write').catch(failed);
     }
 
     /** After a reconnect: set the default if the link dropped before that could be done. */
@@ -148,7 +147,7 @@ export class DefaultProfileWriter {
         }
     }
 
-    private async apply(wiring: boolean, stillWanted: () => boolean, latest: () => boolean): Promise<void> {
+    private async apply(wiring: boolean, stillWanted: () => boolean): Promise<void> {
         const key = defaultProfileSettingKey(this.remotePlatform());
         const action = this.decide(key, wiring);
         if (action === 'set') {
@@ -159,40 +158,19 @@ export class DefaultProfileWriter {
                 this.log.trace('Skipping default terminal profile write (remote.SSH.tmux.setDefaultProfile is false)');
                 return;
             }
-            const look = workspaceFileSets(`terminal.integrated.${key}`);
-            let alreadySet: boolean;
-            try {
-                alreadySet = await withDeadline(look, DEFAULT_PROFILE_WRITE_DEADLINE_MS, 'reading the workspace settings');
-            } catch (err) {
-                if (err instanceof DeadlineError) {
-                    look.then(async set => {
-                        if (!set && latest()) {
-                            await this.enqueue(true, () => this.write(key, 'set', () => latest() && stillWanted()));
-                        }
-                    }).catch((late: unknown) => this.log.trace(`Could not read the workspace settings: ${errorText(late)}`));
-                }
-                throw err;
-            }
-            if (alreadySet) {
+            if (await workspaceFileSets(`terminal.integrated.${key}`)) {
                 return;
             }
         }
-        await this.write(key, action, stillWanted);
+        if (action === 'none' || this.decide(key, wiring) !== action || !stillWanted()) {
+            return;
+        }
+        await vscode.workspace.getConfiguration('terminal.integrated')
+            .update(key, action === 'set' ? TMUX_PROFILE_TITLE : undefined, vscode.ConfigurationTarget.Workspace);
     }
 
     private decide(key: string, wiring: boolean): DefaultProfileAction {
         return decideDefaultProfile(vscode.workspace.getConfiguration('terminal.integrated').inspect<string>(key), wiring);
-    }
-
-    /** Carry out `action`, if it is still what is called for. */
-    private async write(key: string, action: DefaultProfileAction, stillWanted: () => boolean): Promise<void> {
-        if (action === 'none' || this.decide(key, action === 'set') !== action || !stillWanted()) {
-            return;
-        }
-        await withDeadline(
-            Promise.resolve(vscode.workspace.getConfiguration('terminal.integrated')
-                .update(key, action === 'set' ? TMUX_PROFILE_TITLE : undefined, vscode.ConfigurationTarget.Workspace)),
-            DEFAULT_PROFILE_WRITE_DEADLINE_MS, 'the default terminal profile write');
     }
 }
 
@@ -223,19 +201,36 @@ async function workspaceFileSets(key: string): Promise<boolean> {
         }
         throw err;
     }
-    return settingsTextSets(new TextDecoder().decode(content), key);
+    // In a workspace file the settings are one of several entries.
+    return settingsTextSets(new TextDecoder().decode(content), key, file === vscode.workspace.workspaceFile ? 'settings' : undefined);
 }
 
 /** A string, or a comment, in JSON with comments. */
 const JSONC_STRING_OR_COMMENT = /"(?:\\.|[^"\\])*"|\/\/[^\n]*|\/\*[\s\S]*?\*\//g;
 
-/** Whether settings text (JSON with comments, possibly malformed) sets `key`. Only a string
- * followed by `:` counts, so the key inside a comment or another setting's value does not. */
-export function settingsTextSets(text: string, key: string): boolean {
+/** A string or a bracket in JSON. */
+const JSON_STRING_OR_BRACKET = /"(?:\\.|[^"\\])*"|[{}[\]]/g;
+
+/** Whether settings text (JSON with comments, possibly malformed) sets `key`, at the top or in the
+ * object that is the top's `under`. Only a string followed by `:` counts, so the key inside a
+ * comment, or inside another setting (a pattern of `files.associations`), does not. */
+export function settingsTextSets(text: string, key: string, under?: string): boolean {
     const uncommented = text.replace(JSONC_STRING_OR_COMMENT, token => token.startsWith('"') ? token : ' ');
-    for (const match of uncommented.matchAll(JSONC_STRING_OR_COMMENT)) {
-        if (match[0] === JSON.stringify(key) && /^\s*:/.test(uncommented.slice(match.index + match[0].length))) {
-            return true;
+    const wanted = under === undefined ? [] : [JSON.stringify(under)];
+    /** What each object or array around this place is the value of, from the outermost. */
+    const around: string[] = [];
+    let name = '';
+    for (const { 0: token, index } of uncommented.matchAll(JSON_STRING_OR_BRACKET)) {
+        if (token === '{' || token === '[') {
+            around.push(name);
+            name = '';
+        } else if (token === '}' || token === ']') {
+            around.pop();
+        } else if (/^\s*:/.test(uncommented.slice(index + token.length))) {
+            name = token;
+            if (name === JSON.stringify(key) && around.slice(1).join() === wanted.join()) {
+                return true;
+            }
         }
     }
     return false;

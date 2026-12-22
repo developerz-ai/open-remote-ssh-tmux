@@ -111,8 +111,10 @@ export class HostTreeDataProvider extends Disposable implements vscode.TreeDataP
     private watchConfig() {
         this.configWatcher?.dispose();
         const configPath = getSSHConfigPath();
+        // The name is a glob to the watcher; one character in brackets is how a glob spells itself.
+        const literalName = path.basename(configPath).replace(/[[\]{}*?]/g, '[$&]');
         const watcher = vscode.workspace.createFileSystemWatcher(
-            new vscode.RelativePattern(vscode.Uri.file(path.dirname(configPath)), path.basename(configPath)));
+            new vscode.RelativePattern(vscode.Uri.file(path.dirname(configPath)), literalName));
         watcher.onDidChange(() => this.refresh());
         watcher.onDidCreate(() => this.refresh());
         watcher.onDidDelete(() => this.refresh());

@@ -34,6 +34,10 @@ interface Client {
     /** The tab that shows it, if any does, and since when. */
     tab?: Tab;
     shownAt: number;
+    /** The window whose terminal it was started for. */
+    readonly startedBy: string;
+    /** Its tab moved to a window that is not part of this. */
+    elsewhere?: boolean;
 }
 
 interface Tab {
@@ -45,8 +49,10 @@ interface Tab {
 class World {
     readonly remote = new FakeRemote();
     readonly clients = new Set<Client>();
-    /** Sessions a user closed, or whose shell a user ended. */
+    /** Sessions a user closed. One that is attached again was not closed for good. */
     readonly closed = new WeakSet<FakeSession>();
+    /** Sessions whose window heard that its claim created them, or that a user got a terminal for. */
+    readonly asked = new WeakSet<FakeSession>();
     /** Sessions somebody has worked in. */
     readonly used = new WeakSet<FakeSession>();
     readonly broken = new Set<string>();
@@ -71,8 +77,21 @@ class World {
         this.broken.add(rule);
     }
 
-    client(): Client {
-        return { pid: this.nextPid++, typedAt: this.remote.now, shownAt: Date.now() };
+    client(startedBy: string): Client {
+        return { pid: this.nextPid++, typedAt: this.remote.now, shownAt: Date.now(), startedBy };
+    }
+
+    /** Tmux hangs for a while, and carries out what has been waiting for it when it goes on. */
+    hang(windows: readonly Window[]): void {
+        this.log('TMUX HANGS');
+        this.remote.stop();
+        this.remote.abandonsClaims = this.chance() < 0.5;
+        windows.forEach(window => window.troubled());
+        setTimeout(() => {
+            this.log('TMUX GOES ON');
+            this.remote.resume();
+            windows.forEach(window => window.troubled());
+        }, 1000 + this.chance() * 30_000);
     }
 
     /** What a terminal's launch arguments do on the remote. */
@@ -82,11 +101,15 @@ class World {
         const found = sessions.get(session) ?? this.remote.add(session, { created: this.remote.now });
         const others = [...this.clients].filter(other => other.session === session);
         if (args.includes('-D')) {
+            // Two windows that attach to a detached session within half a second share it: a known
+            // limit. The first to attach again ends that, and which of them does is chance.
+            const isShared = others.some(({ startedBy }) => startedBy === owner);
             for (const other of others) {
                 // With its link down, a window that was handed a terminal cannot say so. And one that
                 // hands its terminals over and is back at once may take them back: saying so takes
                 // the other about 1.5 s, and a restore goes by a list up to 2 s old.
-                if (!this.linksFail && other.tab !== undefined && Date.now() - other.shownAt > 4000 && other.tab.window.id !== owner && this.remote.now - other.typedAt < 120) {
+                if (!isShared && other.tab !== undefined && !other.tab.window.wasTroubledSince(other.shownAt) && Date.now() - other.shownAt > 4000
+                    && other.tab.window.id !== owner && this.remote.now - other.typedAt < 120) {
                     this.fail('took a terminal in use from the other machine');
                 }
                 this.end(other);
@@ -97,6 +120,7 @@ class World {
         found.owner = owner;
         found.lastAttached = this.remote.now;
         this.used.add(found);
+        this.closed.delete(found);
         this.clients.add(client);
         this.update(session);
     }
@@ -140,7 +164,9 @@ class Window {
     link: 'ok' | 'refuse' | 'hang' = 'ok';
     tabs: Tab[] = [];
     /** Tabs dragged to another window. VS Code goes on listing them, and reports no close. */
-    private draggedAway: Tab[] = [];
+    draggedAway: Tab[] = [];
+    /** When this window last could not reach tmux. */
+    private troubledAt = -1;
     /** What VS Code's API names as the active terminal. */
     private front: vscode.Terminal | undefined;
     private provider!: TmuxTerminalProvider;
@@ -167,7 +193,12 @@ class Window {
             log: { info: message => this.log(message), trace: message => this.log(` ${message}`) },
             listTerminals: () => life === this.life ? [...this.tabs, ...this.draggedAway].map(({ terminal }) => terminal) : [],
             activeTab: { current: () => this.front, focus: () => this.focusFront() },
-            openTerminal: options => { if (life === this.life) { this.open(options); } },
+            openTerminal: options => {
+                if (life === this.life) {
+                    this.mustBeWanted(options);
+                    this.open(options);
+                }
+            },
             exec: async command => {
                 const link = this.link;
                 await trip();
@@ -176,16 +207,16 @@ class Window {
                     throw new Error('(SSH) Channel open failure');
                 }
                 const answer = link === 'hang' && world.chance() < 0.5 ? undefined : await world.remote.exec(command);
-                const claimed = claimTarget(command);
-                if (claimed !== undefined && answer?.code === 0) {
-                    world.remote.sessions.get(claimed)!.owner = this.id;
-                }
                 if (link === 'hang') {
                     await wait(8000);
                     throw new DeadlineError('tmux command', 8000);
                 }
                 await trip();
                 await cutOff();
+                const claimed = world.remote.sessions.get(claimTarget(command) ?? '');
+                if (claimed && answer?.code === 0) {
+                    world.asked.add(claimed);
+                }
                 return answer!;
             },
         });
@@ -196,11 +227,28 @@ class Window {
         this.world.log(`${this.id.slice(0, 2)} ${event}`);
     }
 
+    troubled(): void {
+        this.troubledAt = Date.now();
+    }
+
+    wasTroubledSince(time: number): boolean {
+        return this.link !== 'ok' || this.troubledAt >= time;
+    }
+
+    /** No tab may come up for a session this window's claim created after it had given up on it. */
+    private mustBeWanted({ shellArgs }: vscode.TerminalOptions): void {
+        const { world } = this;
+        const session = world.remote.sessions.get(shellArgs![shellArgs!.indexOf('-s') + 1]);
+        if (session?.owner === this.id && session.lastAttached === undefined && session.clients.length === 0 && !world.asked.has(session)) {
+            world.fail('opened a tab for a terminal nobody asked for');
+        }
+    }
+
     /** VS Code opens a terminal: a new process for `options`, or `running`, one it kept. */
     private open(options: vscode.TerminalOptions, running?: Client): void {
         const { world } = this;
         const life = this.life;
-        const client = running ?? world.client();
+        const client = running ?? world.client(this.id);
         const args = options.shellArgs as string[] | undefined;
         let started!: (pid: number) => void;
         const terminal = {
@@ -219,10 +267,12 @@ class Window {
             }
         }, 5);
         setTimeout(() => {
-            if (!running && args && client.tab === tab) {
-                world.attach(client, args, this.id);
-            }
             started(client.pid);
+            void world.remote.running().then(() => {
+                if (!running && args && client.tab === tab) {
+                    world.attach(client, args, this.id);
+                }
+            });
         }, 100 + world.chance() * 400);
     }
 
@@ -248,7 +298,7 @@ class Window {
         }
     }
 
-    private async goTo(session: string): Promise<void> {
+    async goTo(session: string): Promise<void> {
         const life = this.life;
         const result = await this.provider.goTo(session);
         this.log(`went to ${session}: ${result}`);
@@ -283,10 +333,16 @@ class Window {
     }
 
     private async newTerminal(why: string): Promise<void> {
+        const { world } = this;
         const life = this.life;
         const options = optionsOf(await this.provider.provideTerminalProfile());
         if (life === this.life) {
-            this.log(`${why} -> ${options.shellArgs ? options.shellArgs[options.shellArgs.indexOf('-s') + 1] : 'plain shell'}`);
+            const name = options.shellArgs?.[options.shellArgs.indexOf('-s') + 1];
+            this.log(`${why} -> ${name ?? 'plain shell'}`);
+            const session = world.remote.sessions.get(name ?? '');
+            if (session) {
+                world.asked.add(session);
+            }
             this.open(options.shellArgs ? options as vscode.TerminalOptions : { shellPath: '/bin/bash' });
         }
     }
@@ -361,12 +417,13 @@ class Window {
             this.log(`CLOSE ${tab.client.session}`);
             this.userCloses(tab, true);
         } else if (roll < 0.57 && tab) {
-            this.log(`MOVE AWAY ${tab.client.session}`); // to a window that is not part of this
+            this.log(`MOVE AWAY ${tab.client.session}`);
+            tab.client.elsewhere = true;
             this.closed(tab, USER_CLOSE);
         } else if (roll < 0.60 && tab) {
             this.log(`EXIT ${tab.client.session}`);
             world.remote.sessions.delete(tab.client.session!);
-            world.end(tab.client);
+            [...world.clients].filter(({ session }) => session === tab.client.session).forEach(client => world.end(client));
         } else if (roll < 0.63 && tab) {
             this.log(`CLIENT DIES ${tab.client.session}`);
             world.end(tab.client);
@@ -383,6 +440,7 @@ class Window {
             const reconnects = world.chance() < 0.5;
             setTimeout(() => {
                 this.link = 'ok';
+                this.troubled();
                 this.log('LINK ok');
                 if (reconnects) {
                     this.reconnect();
@@ -420,7 +478,10 @@ async function play(seed: number, machines: readonly string[], linksFail: boolea
     for (let steps = 6 + Math.floor(chance() * 10); steps > 0; steps--) {
         const window = windows[Math.floor(chance() * windows.length)];
         const other = windows.find(candidate => candidate !== window);
-        if (other && !window.away && !other.away && chance() < 0.08) {
+        if (linksFail && chance() < 0.05) {
+            await world.remote.running();
+            world.hang(windows);
+        } else if (other && !window.away && !other.away && chance() < 0.08) {
             window.handOverTo(other);
         } else if (!window.away) {
             window.act();
@@ -433,10 +494,17 @@ async function play(seed: number, machines: readonly string[], linksFail: boolea
         await wait(30_000);
     }
     for (const [name, session] of world.remote.sessions) {
-        const clients = [...world.clients].filter(client => client.session === name);
+        const clientsNow = (): Client[] => [...world.clients].filter(client => client.session === name);
+        const isShown = (): boolean => clientsNow().some(({ tab, elsewhere }) => tab !== undefined || elsewhere);
+        if (!isShown() && clientsNow().length > 0) {
+            // The tab was dragged away, and nobody has picked it yet.
+            await windows.find(({ draggedAway }) => draggedAway.some(({ client }) => client.session === name))?.goTo(name);
+            await wait(5000);
+        }
+        const clients = clientsNow();
         if (clients.length === 0 && world.closed.has(session)) {
             world.fail(`${name}: closed by the user, running unseen`);
-        } else if (clients.length === 0) {
+        } else if (!isShown()) {
             world.fail(`${name}: running, with no tab in any window`);
         } else if (windows.some(window => clients.filter(({ tab }) => tab?.window === window).length > 1)) {
             world.fail(`${name}: in two tabs of one window`);

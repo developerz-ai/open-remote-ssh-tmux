@@ -1,4 +1,5 @@
 import type * as vscode from 'vscode';
+import type { EndTarget } from './endSessions';
 import { isUserClose } from './terminalOptions';
 import { isOurSession } from './tmuxSession';
 import type { WindowTabs } from './windowTabs';
@@ -17,7 +18,8 @@ import type { TmuxLog, WorkspaceSessions } from './workspaceSessions';
  *    that carries another one by the time the tab closes was taken over by another machine.
  */
 export class ForeignTabs {
-    private readonly guests = new WeakMap<vscode.Terminal, { readonly session: string; readonly owner: string }>();
+    /** Asked for the moment the guest is recognised: it can be closed again before the answer. */
+    private readonly guests = new WeakMap<vscode.Terminal, Promise<EndTarget | undefined>>();
 
     constructor(private readonly deps: { readonly tabs: WindowTabs; readonly sessions: WorkspaceSessions; readonly log: TmuxLog }) {
     }
@@ -27,24 +29,30 @@ export class ForeignTabs {
         if (!isOurSession(session) || this.guests.has(terminal)) {
             return; // the user's own tmux is none of our business
         }
-        const listed = await this.deps.sessions.list();
-        const owner = listed?.find(candidate => candidate.name === session)?.owner;
-        if (owner !== undefined) {
-            this.guests.set(terminal, { session, owner });
+        const guest = this.lookUp(session);
+        this.guests.set(terminal, guest);
+        if (await guest === undefined) {
+            this.guests.delete(terminal);
         }
     }
 
     /** A terminal closed that shows none of this folder's sessions. */
-    closed(terminal: vscode.Terminal): void {
+    async closed(terminal: vscode.Terminal): Promise<void> {
         const { tabs, sessions, log } = this.deps;
         if (!isUserClose(terminal) || tabs.isDiscarded(terminal)) {
             return;
         }
-        const guest = this.guests.get(terminal);
-        const session = guest?.session ?? tabs.sessionIn(terminal);
-        if (session !== undefined && isOurSession(session) && tabs.slotOf(session) === undefined) {
-            log.trace(`tmux terminal: closed by the user — killing ${session} of another folder`);
-            void sessions.kill(session, guest?.owner ?? sessions.clientId);
+        const named = tabs.sessionIn(terminal);
+        const isLeftOver = named !== undefined && isOurSession(named) && tabs.slotOf(named) === undefined;
+        const target = await (this.guests.get(terminal) ?? (isLeftOver ? this.lookUp(named) : undefined));
+        if (target !== undefined && (!isLeftOver || target.owner === sessions.clientId)) {
+            log.trace(`tmux terminal: closed by the user — killing ${target.name} of another folder`);
+            await sessions.kill(target);
         }
+    }
+
+    private async lookUp(session: string): Promise<EndTarget | undefined> {
+        const found = (await this.deps.sessions.list())?.find(({ name }) => name === session);
+        return found?.owner === undefined ? undefined : { name: session, created: found.createdEpoch, owner: found.owner };
     }
 }

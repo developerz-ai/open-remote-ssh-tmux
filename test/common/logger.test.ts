@@ -100,6 +100,7 @@ describe('Log data formatting', () => {
     it('writes the message of a failed result, and inspects any other object', () => {
         expect(written({ success: false, message: 'refused', detail: 1 })).toEqual(['refused']);
         expect(written({ success: true, message: 'fine' })).toEqual([`{ success: true, message: 'fine' }`]);
+        expect(written(['a', 1])).toEqual([`[ 'a', 1 ]`]);
     });
 
     it('writes no second line without data', () => {

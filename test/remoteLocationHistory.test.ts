@@ -155,6 +155,19 @@ describe('RemoteLocationHistory', () => {
             expect(hosts).not.toContain('h1');
         });
 
+        // An object lists integer-like keys first whenever they were added, so a host named
+        // `123` looked like the oldest one and was forgotten as it was opened.
+        it('never forgets the host that was just opened, even one named like a number', async () => {
+            const seeded = Object.fromEntries(Array.from({ length: MAX_HOSTS }, (_, i) => [`h${i}`, ['/a']]));
+            const history = new RemoteLocationHistory(fakeContext(seeded).context);
+
+            await history.addLocation('123', '/srv');
+
+            expect(history.getHistory('123')).toEqual(['/srv']);
+            expect(history.getHosts()).toHaveLength(MAX_HOSTS);
+            expect(history.getHosts()).not.toContain('h0');
+        });
+
         it('re-reads globalState before writing so a concurrent window is not clobbered', async () => {
             const ctx = fakeContext({ hB: ['/x'] });
             const history = new RemoteLocationHistory(ctx.context);

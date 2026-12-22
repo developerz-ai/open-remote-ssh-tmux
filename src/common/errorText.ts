@@ -3,7 +3,7 @@
  * `toString`. */
 export function errorText(err: unknown): string {
     try {
-        return err instanceof Error ? err.message : String(err);
+        return String(err instanceof Error ? err.message : err);
     } catch {
         return 'unknown error';
     }

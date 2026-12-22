@@ -165,7 +165,8 @@ export class SessionReaper {
             .map(session => [session.name, reapVerdict(session, now, reapOptions)]));
         const named = (...wanted: ReapVerdict[]): string[] =>
             [...verdicts].filter(([, verdict]) => wanted.includes(verdict)).map(([name]) => name);
-        const gone = await this.kill(named('reap-corpse', 'reap-orphan'), { spareAttached: true });
+        const reaped = new Set(named('reap-corpse', 'reap-orphan'));
+        const gone = await this.kill(sessions.filter(({ name }) => reaped.has(name)), { spareAttached: true });
         const killed = gone.length;
         const orphansTotal = named('orphan', 'reap-orphan').length;
         const orphansKilled = gone.filter(name => verdicts.get(name) === 'reap-orphan').length;
@@ -197,7 +198,7 @@ export class SessionReaper {
             return undefined; // list probe failed — already traced; never throw from a command
         }
 
-        const killed = (await this.kill(doomed.map(session => session.name))).length;
+        const killed = (await this.kill(doomed)).length;
         if (killed > 0) {
             this.log.info(`tmux: killed ${killed} persistent session(s) for this workspace`);
         }
@@ -235,16 +236,18 @@ export class SessionReaper {
         }
     }
 
-    /** Kill `names` in one command and return those confirmed gone: tmux killed them, or they
-     * were gone already. A delivered command is NOT proof: tmux can refuse it (protocol skew,
+    /** Kill `sessions` in one command and return the names of those confirmed gone: tmux killed
+     * them, or they were gone already. A new session that has the name by now is not touched. A delivered command is NOT proof: tmux can refuse it (protocol skew,
      * socket permissions) and an answer can fail to come back. Anything else, a rejection
      * (dead channel / missed deadline) included, is traced and swallowed. */
-    private async kill(names: readonly string[], opts: { readonly spareAttached?: boolean } = {}): Promise<string[]> {
-        if (names.length === 0) {
+    private async kill(sessions: readonly TmuxSession[], opts: { readonly spareAttached?: boolean } = {}): Promise<string[]> {
+        if (sessions.length === 0) {
             return [];
         }
+        const names = sessions.map(({ name }) => name);
         try {
-            const { stdout } = await this.exec(buildKillSessions(names, { ...opts, tmuxPath: this.tmuxPath }));
+            const targets = sessions.map(({ name, createdEpoch }) => ({ name, created: createdEpoch }));
+            const { stdout } = await this.exec(buildKillSessions(targets, { ...opts, tmuxPath: this.tmuxPath }));
             const verdicts = parseKillSessions(stdout, names.length);
             names.forEach((name, index) => {
                 if (verdicts[index] !== 'gone') {

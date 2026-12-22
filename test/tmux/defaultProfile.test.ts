@@ -205,6 +205,8 @@ describe('DefaultProfileWriter: applies the decision to Workspace scope only', (
         it.each([
             ['no settings file', undefined],
             ['other settings only', '{ "editor.tabSize": 2, "terminal.integrated.defaultProfile.osx": "zsh" }'],
+            ['the key only inside another setting', '{ "files.associations": { "terminal.integrated.defaultProfile.linux": "json" }, "x": [{ "terminal.integrated.defaultProfile.linux": 1 }] }'],
+            ['the key beside the settings of a folder', '{ "settings": { "terminal.integrated.defaultProfile.linux": "zsh" } }'],
             ['the key only in a comment', '{\n  // "terminal.integrated.defaultProfile.linux": "zsh"\n}'],
         ])('writes when the file does not set it: %s', async (_label, text) => {
             if (text !== undefined) {
@@ -282,14 +284,49 @@ describe('DefaultProfileWriter: applies the decision to Workspace scope only', (
         });
         const profile = writer();
         const off = profile.reconcile(false);
-        const on = profile.reconcile(true);
         await vi.waitFor(() => expect(updateCalls).toHaveLength(1));
+        const on = profile.reconcile(true);
 
         updateControl.result = undefined;
         land();
         await Promise.all([off, on]);
 
         expect(updateCalls.map(({ value }) => value)).toEqual([undefined, TMUX_PROFILE_TITLE]);
+    });
+
+    it('off and on before anything was written: writes nothing', async () => {
+        inspectOverrides.set(DEFAULT_PROFILE_ID, { workspaceValue: TMUX_PROFILE_TITLE });
+        const profile = writer();
+
+        await Promise.all([profile.reconcile(false), profile.reconcile(true)]);
+
+        expect(updateCalls).toEqual([]);
+    });
+
+    it('also when the previous write took longer than anybody waits for it', async () => {
+        vi.useFakeTimers();
+        try {
+            inspectOverrides.set(DEFAULT_PROFILE_ID, { workspaceValue: TMUX_PROFILE_TITLE });
+            updateControl.result = () => new Promise<void>(resolve => {
+                setTimeout(() => {
+                    inspectOverrides.delete(DEFAULT_PROFILE_ID);
+                    resolve();
+                }, 20_000);
+            });
+            const profile = writer();
+            const off = vi.fn();
+            void profile.reconcile(false).then(off);
+            await vi.advanceTimersByTimeAsync(DEFAULT_PROFILE_WRITE_DEADLINE_MS);
+            expect(off).toHaveBeenCalledTimes(1);
+
+            updateControl.result = undefined;
+            void profile.reconcile(true);
+            await vi.advanceTimersByTimeAsync(20_000);
+
+            expect(updateCalls.map(({ value }) => value)).toEqual([undefined, TMUX_PROFILE_TITLE]);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     // Without it every New Terminal of a first connect stayed a plain shell until a reconnect.
@@ -341,7 +378,7 @@ describe('DefaultProfileWriter: applies the decision to Workspace scope only', (
             await vi.advanceTimersByTimeAsync(DEFAULT_PROFILE_WRITE_DEADLINE_MS);
             remoteFsControl.before = undefined;
 
-            await writer.retryMissed();
+            void writer.retryMissed();
             await vi.advanceTimersByTimeAsync(120_000);
 
             expect(updateCalls).toHaveLength(1);
@@ -350,14 +387,15 @@ describe('DefaultProfileWriter: applies the decision to Workspace scope only', (
         it('a late answer does not call off the retry of a newer attempt that failed', async () => {
             vi.useFakeTimers();
             const answers = [
-                () => new Promise<void>(resolve => { setTimeout(resolve, 20_000); }),
+                () => new Promise<void>(resolve => { setTimeout(resolve, 20_000); }), // the folder,
+                () => Promise.resolve(), // its settings; then the newer attempt
                 () => Promise.reject(new Error('gone')),
             ];
             remoteFsControl.before = () => answers.shift()?.() ?? Promise.resolve();
             const writer = new DefaultProfileWriter(noopLog, () => 'linux');
             void writer.reconcile(true);
             await vi.advanceTimersByTimeAsync(DEFAULT_PROFILE_WRITE_DEADLINE_MS);
-            await writer.reconcile(true);
+            void writer.reconcile(true);
             await vi.advanceTimersByTimeAsync(10_000); // the first answer is in: outdated
             expect(updateCalls).toEqual([]);
 

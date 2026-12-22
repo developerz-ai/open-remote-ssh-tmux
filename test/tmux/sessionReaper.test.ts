@@ -105,7 +105,7 @@ function makeReaper(over: { exec?: ReturnType<typeof fakeExec>; now?: number; mi
 }
 
 /** The names a kill command was sent for. */
-const namesIn = (command: string): string[] => /for n in (.*?); do/.exec(command)![1].split(' ');
+const namesIn = (command: string): string[] => /for s in (.*?); do/.exec(command)![1].split(' ').map(target => target.split('/')[0]);
 
 /** Every session an exec was asked to kill, in order. */
 const killRequests = (exec: ReturnType<typeof fakeExec>): string[] =>
@@ -120,7 +120,7 @@ describe('reap — selection (list -> parse -> shouldReap -> kill)', () => {
 
         expect(exec.mock.calls.map(call => call[0])).toEqual([
             buildListSessions('/opt/tmux'),
-            buildKillSessions([ours(0)], { spareAttached: true, tmuxPath: '/opt/tmux' }),
+            buildKillSessions([{ name: ours(0), created: OLD }], { spareAttached: true, tmuxPath: '/opt/tmux' }),
         ]);
     });
 

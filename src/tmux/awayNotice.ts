@@ -7,8 +7,9 @@ import { sessionSlot } from './tmuxSession';
 // whose terminals kept running without it. Pure verdict and wording; the notification itself is
 // injected. When in doubt it says nothing: a wrong "finished" is worse than silence.
 //
-// The snapshot must be taken BEFORE this window re-attaches: attaching repaints the program
-// (which moves its last output) and withdraws the close marker everything here depends on.
+// The snapshot must be taken BEFORE this window re-attaches, which repaints the program (and so
+// moves its last output), and before its new close watch, which withdraws the close marker
+// everything here depends on.
 
 /** What the verdict is made from. All epochs are the remote's clock, in seconds. */
 export interface AwayNoticeInput {

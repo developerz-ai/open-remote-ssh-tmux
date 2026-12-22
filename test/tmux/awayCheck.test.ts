@@ -57,6 +57,23 @@ describe('AwayCheck', () => {
         expect(run.mock.calls[0][0]).toContain('/opt/tmux');
     });
 
+    // The close watch waits for this before it withdraws the marks the look reads.
+    it.each<[string, RawExec, number]>([
+        ['has answered', async () => ({ stdout: '\n__rc=0\n', stderr: '' }), 0],
+        ['cannot be asked', () => Promise.reject(new Error('gone')), 0],
+        ['says nothing', () => new Promise(() => { /* hangs */ }), AWAY_LOOK_DEADLINE_MS],
+    ])('says when the host %s', async (_what, exec, ms) => {
+        vi.useFakeTimers();
+        const { check } = harness(exec);
+        const settled = vi.fn();
+        void check.look()!.answered.then(settled);
+
+        await vi.advanceTimersByTimeAsync(Math.max(ms - 1, 0));
+        expect(settled).toHaveBeenCalledTimes(ms === 0 ? 1 : 0);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(settled).toHaveBeenCalledTimes(1);
+    });
+
     it('sends nothing when the notice is switched off', () => {
         const { check, run } = harness(undefined, false);
 
@@ -91,6 +108,19 @@ describe('AwayCheck', () => {
         check.look();
 
         expect(deps.takeLoss).toHaveBeenCalledTimes(1);
+    });
+
+    it('goes by when the answer came, not by when it was read', async () => {
+        const notify = vi.spyOn(awayNotice, 'notifyWhileAway').mockResolvedValue();
+        const { check, away, clock } = harness();
+        away(10);
+        const look = check.look()!;
+        await new Promise(resolve => setTimeout(resolve, 0)); // the answer is in
+        clock.now += 2000;
+
+        await look.report(IDENTITIES);
+
+        expect(notify.mock.calls[0][0].lost).toEqual({ at: SNAPSHOT.now - 600, terminals: 2 });
     });
 
     it('tells when the link was lost by the clock of the host', async () => {

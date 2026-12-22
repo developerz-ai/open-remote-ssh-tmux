@@ -16,6 +16,39 @@ describe('TmuxLayerController: wire once, refresh on reconnect, rewire/unwire at
         expect(layer.refresh).toHaveBeenCalledTimes(2);
     });
 
+    // tmux was removed or replaced on the host, or the SSH config names another host by now.
+    it('rebuilds a layer that no longer fits what the reconnect found', async () => {
+        const layers = [fakeLayer(), undefined, fakeLayer()];
+        const [first, , last] = layers;
+        const controller = new TmuxLayerController(async () => layers.shift());
+        await controller.resolved();
+        first!.stillFits.mockReturnValue(false);
+
+        expect(await controller.resolved()).toBeUndefined(); // and nothing can be built on it
+        expect(first!.dispose).toHaveBeenCalledTimes(1);
+        expect(first!.refresh).not.toHaveBeenCalled();
+
+        expect(await controller.resolved()).toBe(last);
+    });
+
+    it('a layer that landed after a reconnect is measured against that one', async () => {
+        const stale = fakeLayer();
+        stale.stillFits.mockReturnValue(false);
+        const lands: Array<(value: TmuxTerminalLayer) => void> = [];
+        const controller = new TmuxLayerController(() => new Promise<TmuxTerminalLayer>(resolve => { lands.push(resolve); }));
+        const first = controller.resolved();
+        await Promise.resolve();
+        void controller.resolved(); // the reconnect found something else
+        lands[0](stale);
+        await vi.waitFor(() => expect(lands).toHaveLength(2));
+        const fresh = fakeLayer();
+        lands[1](fresh);
+
+        expect(await first).toBe(fresh);
+        expect(stale.dispose).toHaveBeenCalledTimes(1);
+        expect(stale.refresh).not.toHaveBeenCalled();
+    });
+
     it('retries wiring on a later resolve when the gates were not yet satisfied', async () => {
         const layer = fakeLayer();
         let call = 0;

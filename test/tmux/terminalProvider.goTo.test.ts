@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { CLOSED_TABS_STATE_KEY } from '../../src/tmux/slotMapping';
+import { CLOSED_TABS_ENTRY } from '../../src/tmux/slotMapping';
 import { SLOT_MAPPING_STATE_KEY } from '../../src/tmux/terminalProvider';
 import { sessionName } from '../../src/tmux/tmuxSession';
 import {
-    CWD, deferred, FakeRemote, fakeState, flush, HOST, ME, name, optionsOf, OTHER, targetSession, terminalOn, USER_CLOSE, useVirtualTime, wait, windowOn, WS,
+    CWD, deferred, FakeRemote, fakeState, flush, HOST, isKill, ME, name, optionsOf, OTHER, targetSession, terminalOn, USER_CLOSE,
+    useVirtualTime, wait, windowOn, WS,
 } from './providerHarness';
 
 // "Go to this terminal": the one entry point through which the user, not a reconcile, picks a
@@ -151,6 +152,22 @@ describe('goTo a session live on another machine', () => {
         expect(offerTakeOver).toHaveBeenCalledTimes(1);
         expect(opened.map(targetSession)).toEqual([name(0)]);
         expect(opened[0].shellArgs).toContain('-D');
+    });
+
+    it('asks anew when another session has the name by the time of the yes', async () => {
+        const remote = new FakeRemote();
+        live(remote);
+        const offerTakeOver = vi.fn(async () => {
+            remote.sessions.delete(name(0));
+            remote.add(name(0), { owner: OTHER, created: remote.now, clients: [remote.now] });
+            return offerTakeOver.mock.calls.length === 1;
+        });
+        const { provider, opened } = windowOn(remote, [], { offerTakeOver });
+
+        expect(await provider.goTo(name(0))).toBe('declined');
+
+        expect(offerTakeOver).toHaveBeenCalledTimes(2);
+        expect(opened).toEqual([]);
     });
 
     it('leaves it alone on a no', async () => {
@@ -339,7 +356,7 @@ describe('goTo while something else is going on', () => {
         const { provider, newTerminal, close, opened } = windowOn(remote);
         const terminal = await newTerminal();
         const landed = deferred<void>();
-        remote.intercept = command => command.includes('kill-session') ? landed.promise : undefined;
+        remote.intercept = command => isKill(command) ? landed.promise : undefined;
         close(terminal, USER_CLOSE);
 
         const during = await provider.goTo(name(0));
@@ -354,18 +371,26 @@ describe('goTo while something else is going on', () => {
 
     it('racing a user close that lands while the remote is read: does not bring it back', async () => {
         const remote = new FakeRemote();
-        const { provider, newTerminal, show, close, opened } = windowOn(remote);
-        await newTerminal(); // slot 0
-        remote.add(name(1), { owner: ME, clients: [remote.now] });
         const answer = deferred<void>();
         let lists = 0;
-        remote.intercept = command => command.includes('list-sessions') && lists++ === 0 ? answer.promise : undefined;
+        const { provider, newTerminal, show, close, opened } = windowOn(remote, [], {
+            rawExec: async command => {
+                const result = await remote.exec(command);
+                if (command.includes('list-sessions') && lists++ === 0) {
+                    await answer.promise; // it still shows the session, whatever happens now
+                }
+                return result;
+            },
+        });
+        await newTerminal(); // slot 0
+        remote.add(name(1), { owner: ME, clients: [remote.now] });
 
         const going = provider.goTo(name(1));
         await flush();
         const revived = show(terminalOn(name(1))); // comes back by itself, and is closed at once
         close(revived, USER_CLOSE);
-        await wait(100); // the kill has landed
+        await wait(1000);
+        expect(remote.killed).toEqual([name(1)]);
         answer.resolve();
 
         expect(await going).toBe('gone');
@@ -469,7 +494,7 @@ describe('goTo a session whose tab the user once closed', () => {
         // the note is not reviewed yet either, as the first list got no answer.
         const remote = new FakeRemote();
         const session = remote.add(name(0), { owner: ME, lastAttached: remote.now - 60 });
-        const state = fakeState({ [CLOSED_TABS_STATE_KEY]: { 0: { state: 'closed', created: session.created } } });
+        const state = fakeState({ [SLOT_MAPPING_STATE_KEY]: { [CLOSED_TABS_ENTRY]: { 0: { state: 'closed', created: session.created } } } });
         const { provider, show } = windowOn(remote, [], { state });
         remote.intercept = () => { throw new Error('(SSH) Channel open failure'); };
         await provider.initialize({ awaitRevive: false });
@@ -486,7 +511,7 @@ describe('goTo a session whose tab the user once closed', () => {
 
         expect(remote.killed).toEqual([]);
         expect(provider.mappedSlots()).toEqual([0]);
-        expect(state.keys()).not.toContain(CLOSED_TABS_STATE_KEY);
+        expect(state.get(SLOT_MAPPING_STATE_KEY)).not.toHaveProperty(CLOSED_TABS_ENTRY);
     });
 });
 

@@ -124,7 +124,8 @@ function truncate(message: string): string {
 }
 
 function describeError(error: Error): LogEntry['error'] {
-    const { name, code } = error as Error & { code?: unknown };
+    const { name: rawName, code } = error as { name: unknown; code?: unknown };
+    const name = typeof rawName === 'string' ? rawName : 'Error';
     return typeof code === 'string' ? { name, code } : { name };
 }
 

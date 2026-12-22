@@ -79,7 +79,7 @@ export class SessionJump {
                 return ready;
             }
             await matcher.scan(true); // it may be on screen in a tab revived without its arguments
-            return await this.attach(slot, listed, false);
+            return await this.attach(slot, listed);
         } catch (err) {
             log.trace(`tmux terminals: could not go to ${session}: ${errorText(err)}`);
             return 'unreachable';
@@ -121,9 +121,10 @@ export class SessionJump {
         return undefined;
     }
 
-    /** Read the remote and attach `slot` if the rules allow. `consented`: the user just agreed to
-     * take it from the machine it is live on. The remote is read again after that answer. */
-    private async attach(slot: number, missing: vscode.Terminal | undefined, consented: boolean): Promise<GoToResult> {
+    /** Read the remote and attach `slot` if the rules allow. `consentedTo`: the user just agreed to
+     * take the session created then from the machine it is live on. The remote is read again after
+     * that answer, and a new session on the slot is asked about anew. */
+    private async attach(slot: number, missing: vscode.Terminal | undefined, consentedTo?: number): Promise<GoToResult> {
         const { tabs, mapping, closed, surveyor, offers, open, isDisposed } = this.deps;
         const survey = await surveyor.read(true);
         if (isDisposed()) {
@@ -149,11 +150,11 @@ export class SessionJump {
             return 'busy-elsewhere';
         }
         const { action } = surveyor.decide(session, survey);
-        if (action === 'offer' && !consented) {
+        if (action === 'offer' && consentedTo !== session.created) {
             if (!await offers.ask([slot])) {
                 return 'declined';
             }
-            return this.attach(slot, missing, true);
+            return this.attach(slot, missing, session.created);
         }
         if (action === 'skip') {
             return 'busy-elsewhere';

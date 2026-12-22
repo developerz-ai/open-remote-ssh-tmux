@@ -216,7 +216,6 @@ export class SessionReconciler {
         if (this.disposed) {
             return;
         }
-        sessions.withdrawCloseMarkers(remote);
         remote.filter(session => session.attached && session.owner !== 'me')
             .forEach(session => this.deps.ownTab(session.slot, session.name));
         if (listed !== undefined) {
@@ -395,8 +394,10 @@ export class SessionReconciler {
             await delay(CLAIM_SETTLE_SECONDS * 1000);
             const remote = this.disposed ? undefined : await sessions.read();
             if (remote === undefined || this.disposed) {
+                this.unanswered = true; // another pass looks again
                 return;
             }
+            closed.killOwed(new Map(remote.map(session => [session.slot, session])));
             const waiting = remote.filter(({ slot }) => this.beingOpened.has(slot) && !tabs.isOpen(slot) && !closed.isHeld(slot));
             this.beingOpened.clear();
             for (const { slot, attached, beingOpened } of waiting) {

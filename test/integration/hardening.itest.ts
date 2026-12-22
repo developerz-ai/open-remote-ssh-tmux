@@ -39,7 +39,7 @@ describeRig('argv chain hardening (real tmux)', target => {
     });
 
     /** What production passes: the probed path and version (`TmuxCapability`). */
-    const probed: AttachOrCreateOptions = { tmuxPath: RIG_TMUX, tmuxVersion: target.version };
+    const probed = { tmuxPath: RIG_TMUX, tmuxVersion: target.version, owner: '0123abcd-89ef4567' };
 
     async function launch(name: string, cwd: string, opts: AttachOrCreateOptions = {}): Promise<void> {
         await rig.spawnHeldClient(RIG_TMUX, buildAttachOrCreateArgv(name, cwd, undefined, { ...probed, ...opts }));

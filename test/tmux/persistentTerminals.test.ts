@@ -38,6 +38,7 @@ function harness(over: { capability?: TmuxCapability; exec?: Exec } = {}) {
     const resolver = {
         getSSHConnection: () => remote.connection,
         getTmuxCapability: () => remote.capability,
+        getTarget: () => undefined,
         getRemotePlatform: () => 'linux',
         getAuthority: () => 'ssh-remote+me@box',
     } as unknown as RemoteSSHResolver;
@@ -346,7 +347,8 @@ describe('PersistentTerminals: what changed while the user was away', () => {
             expect(without.map(commands => commands.length)).toEqual([3, 2]);
             withNotice.forEach((commands, connect) => {
                 expect(looked(commands)).toBe(true);
-                expect(commands.slice(1)).toEqual(without[connect]);
+                // The same ones; only the close watch comes later, once the look has its answer.
+                expect(commands.slice(1).sort()).toEqual([...without[connect]].sort());
             });
         });
 

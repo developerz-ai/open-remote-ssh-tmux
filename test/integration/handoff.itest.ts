@@ -8,8 +8,11 @@ import {
     parseListClientPids,
     parseListClients,
     parseListSessions,
+    sessionName,
 } from '../../src/tmux/tmuxSession';
 import { escapeShellArg } from '../../src/common/shellQuote';
+import { AwayCheck } from '../../src/tmux/awayCheck';
+import { parseRunningTerminals } from '../../src/tmux/runningTerminals';
 import { describeRig, PtyClient, RIG_TMUX, RigSession, SHELL_USERS, sleep, WORKERS } from './rig';
 import { MachineState, RigWindow } from './window';
 
@@ -180,7 +183,7 @@ describeRig('hand-off between machines (real tmux)', target => {
     });
 
     // A reload drops the connection exactly like a close; the reloaded window is the same
-    // client and withdraws the marker, so nobody reads its live terminals as abandoned.
+    // client and its new watch withdraws the marker, so nobody reads its live terminals as abandoned.
     it('the same window coming back withdraws its marker', async () => {
         const machineA = new MachineState();
         const windowA = new RigWindow(rigA, machineA, CTX);
@@ -192,9 +195,15 @@ describeRig('hand-off between machines (real tmux)', target => {
         await rigA.close();
         await rigB.waitUntil('marked', async () => (await closedMarker(terminalA.session)) !== '');
 
-        const reloaded = new RigWindow(rigB, machineA, CTX);
-        await reloaded.connect();
-        await rigB.waitUntil('marker withdrawn', async () => (await closedMarker(terminalA.session)) === 'none');
+        const again = await RigSession.open(target, WORKERS.handoff);
+        try {
+            const reloaded = new RigWindow(again, machineA, CTX);
+            void again.rawExec(buildCloseWatchCommand(reloaded.clientId, RIG_TMUX)).catch(() => undefined);
+            await reloaded.connect();
+            await rigB.waitUntil('marker withdrawn', async () => (await closedMarker(terminalA.session)) === 'none');
+        } finally {
+            await again.close();
+        }
     });
 
     // What the staleness rule measures (recorded in slotState.ts): `client_activity` moves on
@@ -273,6 +282,89 @@ describeRig('hand-off between machines (real tmux)', target => {
             }
             // And the close that does come is recorded.
             await rigB.waitUntil('the close marker', async () => (await closedMarker(terminal.session)).startsWith(client));
+        });
+
+        describe('that fires while the new one starts', () => {
+            const client = '0123abcd-89ef4567';
+            const names = [0, 1, 2].map(slot => sessionName(CTX.hostKey, CTX.workspaceKey, slot));
+            const marks = (): Promise<string[]> => Promise.all(names.map(closedMarker));
+            let [old, current]: RigSession[] = [];
+
+            beforeEach(async () => {
+                for (const name of names) {
+                    expect((await rigB.tmux('new-session', '-d', '-s', name, ';', 'set-option', '-t', `=${name}:`, '@orst_owner', client)).code).toBe(0);
+                }
+                [old, current] = [await RigSession.open(target, WORKERS.handoff), await RigSession.open(target, WORKERS.handoff)];
+                void old.rawExec(watchNow(client)).catch(() => undefined);
+                await rigB.waitUntil('the old watch', async () => await watchers(client) === 1);
+            });
+
+            afterEach(async () => {
+                await old.close();
+                await current.close();
+            });
+
+            // Stretched: this tmux pauses after every change, and the old connection ends when the
+            // first of three marks is withdrawn. A watch that was not ended before sets it again.
+            it('leaves no mark on a terminal that was done already', async () => {
+                await rigB.ok(`printf '#!/bin/sh\n${RIG_TMUX} "$@"; [ "$1" != set-option ] || sleep 0.5\n' > ~/slow-tmux && chmod +x ~/slow-tmux`);
+                for (const name of names) {
+                    expect((await rigB.tmux('set-option', '-t', `=${name}:`, '@orst_closed', 'not yet')).code).toBe(0);
+                }
+                void current.rawExec(buildCloseWatchCommand(client, `${CTX.cwd}/slow-tmux`)).catch(() => undefined);
+                await rigB.waitUntil('the first withdrawal', async () => (await marks()).includes('none'));
+                expect(await marks(), 'still at it').toContain('not yet');
+
+                await old.close();
+                await sleep(SETTLE_MS + 500);
+
+                expect(await marks()).toEqual(['none', 'none', 'none']);
+            });
+
+            it.each([0, 15, 30, 60, 100])('leaves none at full speed either, when it does so after %i ms', async delay => {
+                void current.rawExec(watchNow(client)).catch(() => undefined);
+                await sleep(delay);
+                await old.close();
+                await sleep(SETTLE_MS);
+                expect(await marks()).toEqual(['none', 'none', 'none']);
+
+                // The new one is in place: it marks every terminal when the window does close.
+                await current.close();
+                await rigB.waitUntil('all marked', async () => (await marks()).every(mark => mark.startsWith(client)));
+            });
+        });
+
+        // In the order the window does it (`wireLayer.ts`): look, and once answered, the watch.
+        it('withdraws the marks only after the look at what changed has read them', async () => {
+            const client = '0123abcd-89ef4567';
+            const name = sessionName(CTX.hostKey, CTX.workspaceKey, 0);
+            expect((await rigB.tmux('new-session', '-d', '-s', name, ';', 'set-option', '-t', `=${name}:`, '@orst_owner', client)).code).toBe(0);
+            void rigA.rawExec(watchNow(client)).catch(() => undefined);
+            await rigB.waitUntil('the watch', async () => await watchers(client) === 1);
+            await rigA.close();
+            await rigB.waitUntil('the mark', async () => (await closedMarker(name)).startsWith(client));
+
+            const back = await RigSession.open(target, WORKERS.handoff);
+            try {
+                let seen = '';
+                const look = new AwayCheck({
+                    remote: {
+                        getSSHConnection: () => ({ exec: async command => {
+                            const answer = await back.rawExec(command);
+                            seen = answer.stdout;
+                            return answer;
+                        } }),
+                        getTmuxCapability: () => ({ available: true, path: RIG_TMUX }),
+                    },
+                    takeLoss: () => undefined, enabled: () => true, show: async () => undefined, reveal: () => undefined, log: { trace: () => undefined },
+                }).look();
+                void look!.answered.then(() => back.rawExec(watchNow(client))).catch(() => undefined);
+
+                await rigB.waitUntil('the mark is withdrawn', async () => await closedMarker(name) === 'none');
+                expect(parseRunningTerminals(seen).terminals).toMatchObject([{ session: name, closedBy: { client }, programAtClose: 'bash' }]);
+            } finally {
+                await back.close();
+            }
         });
 
         it('leaves the watch of another window of the same machine alone', async () => {

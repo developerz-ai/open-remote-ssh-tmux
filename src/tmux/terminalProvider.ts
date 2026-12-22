@@ -202,7 +202,7 @@ export class TmuxTerminalProvider implements vscode.TerminalProfileProvider {
         });
         const mapping = new SlotMapping(deps.state, slot => sessions.nameOf(slot));
         const closed = new ClosedSessions({
-            sessions, mapping, log,
+            sessions, mapping, isOpen, log,
             save: () => void this.saveMapping('closed tab'),
             isDisposed,
         });
@@ -405,7 +405,7 @@ export class TmuxTerminalProvider implements vscode.TerminalProfileProvider {
         }
         const slot = this.tabs.closed(terminal);
         if (slot === undefined) {
-            this.foreign.closed(terminal);
+            void this.foreign.closed(terminal);
         } else if (isUserClose(terminal)) {
             this.log.trace(`tmux terminal: slot ${slot} closed by the user — killing ${this.sessions.nameOf(slot)}`);
             this.mapping.delete(slot);

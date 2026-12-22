@@ -1,7 +1,9 @@
 import * as vscode from 'vscode';
 import { errorText } from './common/errorText';
 import { isShellName, windowClosedAt, type RunningTerminal, type RunningTerminalsSnapshot } from './tmux/runningTerminals';
+import { tabTitle } from './tmux/terminalOptions';
 import type { GoToResult } from './tmux/terminalProvider';
+import { canonicalWorkspaceKey } from './tmux/tmuxSession';
 
 // "Go to Running Terminal...": the persistent terminals running on this host, in whichever
 // folder, and what picking one does. Everything it needs from the connection, the terminal
@@ -16,7 +18,7 @@ export interface RunningTerminalsDeps {
     readonly available: boolean;
     /** This window's client id (`clientIdentity.ts`). */
     readonly clientId: string;
-    /** The folder open in this window, if any. */
+    /** The folder open in this window, if any (`canonicalWorkspaceKey`). */
     readonly currentFolder: string | undefined;
     /** Ask the host. `undefined` (or a rejection): it could not be asked. */
     list(): Promise<RunningTerminalsSnapshot | undefined>;
@@ -26,7 +28,7 @@ export interface RunningTerminalsDeps {
     goTo(session: string): Promise<GoToResult>;
     /** `false` only when the folder is known to be gone; rejects when that cannot be told. */
     folderExists(folder: string): Promise<boolean>;
-    /** Leave word for the window that opens the folder to bring this terminal to the front. */
+    /** Leave word for the window that has or opens the folder to bring this terminal to the front. */
     saveFocus(session: string): Promise<void>;
     /** Whether replacing this window would lose nothing: no folder and no terminal open. */
     canReuseWindow(): boolean;
@@ -106,7 +108,13 @@ export function terminalState(terminal: RunningTerminal, view: RunningTerminalsV
 
 function isThisFolder(terminal: RunningTerminal, view: RunningTerminalsView): boolean {
     return view.openHere.has(terminal.session)
-        || (terminal.folder !== undefined && terminal.folder === view.currentFolder);
+        || (terminal.folder !== undefined && canonicalWorkspaceKey(terminal.folder) === view.currentFolder);
+}
+
+/** The terminal as its tab names it, and its folder: two shells may have nothing else to tell them
+ * apart. */
+function whichOne({ folder, slot }: RunningTerminal): string {
+    return folder === undefined ? `terminal ${slot + 1}` : displayText([tabTitle(folder, slot), folder].filter(Boolean).join(' · '));
 }
 
 function terminalItem(terminal: RunningTerminal, now: number | undefined, view: RunningTerminalsView): RunningTerminalItem {
@@ -120,7 +128,7 @@ function terminalItem(terminal: RunningTerminal, now: number | undefined, view: 
     }
     return {
         label: programLabel(terminal.program),
-        description: folder === undefined ? undefined : displayText(folder),
+        description: whichOne(terminal),
         // Without the remote's clock an age would be a guess, so only the state is shown.
         detail: now === undefined
             ? state
@@ -187,7 +195,8 @@ function unhandled(value: never): never {
     throw new Error(`unhandled result: ${String(value)}`);
 }
 
-/** Open the terminal's own folder; the window that gets it brings the terminal to the front. */
+/** Open the terminal's own folder, which brings a window that has it open to the front; whichever
+ * window it is then shows the terminal. */
 async function openItsFolder({ session, folder, openIn }: Extract<RunningTerminalAction, { kind: 'open-folder' }>, deps: RunningTerminalsDeps): Promise<void> {
     if (openIn !== undefined && deps.isWorkspaceFileWindow(openIn)) {
         // Opening the folder would not find that window but open a second one.
@@ -203,13 +212,11 @@ async function openItsFolder({ session, folder, openIn }: Extract<RunningTermina
     if (!exists) {
         return inform(`The folder of this terminal no longer exists: ${displayText(folder)}`);
     }
-    if (openIn === undefined) { // else that window comes to the front as it is, and takes no word
-        try {
-            await deps.saveFocus(session);
-        } catch (err) {
-            // The folder still opens with its terminals; this one is just not brought to the front.
-            deps.log(`running terminals: could not remember which terminal to show: ${errorText(err)}`);
-        }
+    try {
+        await deps.saveFocus(session);
+    } catch (err) {
+        // The folder still opens with its terminals; this one is just not brought to the front.
+        deps.log(`running terminals: could not remember which terminal to show: ${errorText(err)}`);
     }
     deps.openFolder(folder, deps.canReuseWindow());
 }

@@ -7,6 +7,7 @@ import type { TmuxSettings } from '../../src/tmux/tmuxSettings';
 export function fakeLayer(identity: TmuxSessionContext = { hostKey: 'dev@h:22', workspaceKey: '/w', cwd: '/w' }) {
     return {
         identity,
+        stillFits: vi.fn(() => true),
         refresh: vi.fn(),
         reconfigure: vi.fn(),
         dispose: vi.fn(),

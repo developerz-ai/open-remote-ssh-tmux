@@ -89,8 +89,8 @@ const OTHER_IGNORED_MARKER = 'orst-other-ignored';
  * for its session names, never written to; `list-sessions` does not start a server either. What
  * counts is a session of our exact naming that a client has attached to: a claim nobody used
  * says nothing about where the terminals are. It is followed only when it is the one server
- * with such sessions and ours has none. Two of them, sessions on both, or no proper answer
- * within a second: stay, and say so. (The reading happens INSIDE the `timeout`: a tmux client
+ * with such sessions and ours has none. Two of them, sessions on both, no proper answer within
+ * a second, or so many servers that asking them takes two: stay, and say so. (The reading happens INSIDE the `timeout`: a tmux client
  * hands its stdout to the server, so with a server that hangs, a `$(tmux …)` out here would
  * wait for ever even with the client killed; reproduced on 3.8.) A socket that is not at that path HERE belongs to a container on
  * the host's network (or was deleted), and one that is `-ef` ours is ours under another name.
@@ -100,8 +100,8 @@ const FOLLOW_OTHER_SERVER = `[ -z "$t" ] || S="$s" U="/tmux-$(id -u)/default" aw
     + `if (p != s && length(p) > length(u) && substr(p, length(p) - length(u) + 1) == u) print p }' /proc/net/unix 2>/dev/null | sort -u | { `
     + `used() { timeout -s KILL 1 sh -c 'l=$("$@" list-sessions -F "#{session_name} #{session_last_attached}") || exit 2; `
     + `printf "%s\\n" "$l" | grep -Eq "^${ownedSessionPattern()} [0-9]+$"' sh "$t" "$@" </dev/null >/dev/null 2>&1; }; `
-    + 'f=; n=0; x=; while IFS= read -r p; do [ -S "$p" ] && [ -O "$p" ] || continue; [ "$p" -ef "$s" ] && continue; '
-    + 'used -S "$p"; case $? in 0) f=$p; n=$((n+1));; 1) ;; *) x=1; break;; esac; done; '
+    + 'f=; n=0; x=; e=$(($(date +%s)+2)); while IFS= read -r p; do [ -S "$p" ] && [ -O "$p" ] || continue; [ "$p" -ef "$s" ] && continue; '
+    + '[ "$(date +%s)" -lt $e ] || { x=1; break; }; used -S "$p"; case $? in 0) f=$p; n=$((n+1));; 1) ;; *) x=1; break;; esac; done; '
     + 'if [ "$n" = 1 ] && [ -z "$x" ]; then used; case $? in 1|2) ;; *) x=1;; esac; fi; '
     + `if [ "$n" = 1 ] && [ -z "$x" ]; then printf "${FOLLOW_MARKER}%s\\n" "\${f%/tmux-*/default}"; `
     + `elif [ "$n" != 0 ] || [ -n "$x" ]; then echo ${OTHER_IGNORED_MARKER}; fi; }`;

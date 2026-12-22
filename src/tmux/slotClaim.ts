@@ -8,6 +8,9 @@ import type { TmuxLog, WorkspaceSessions } from './workspaceSessions';
  * bound, not a tuning knob: two machines racing settle on the second try. */
 const MAX_CLAIM_ATTEMPTS = 8;
 
+/** How often one new terminal claims without learning what came of it, before it is a plain shell. */
+const MAX_LOST_CLAIMS = 2;
+
 export interface SlotClaimDeps {
     readonly sessions: WorkspaceSessions;
     readonly tabs: WindowTabs;
@@ -44,7 +47,8 @@ export class SlotClaim {
             return undefined;
         }
         const refused = new Set<number>();
-        while (refused.size < MAX_CLAIM_ATTEMPTS) {
+        let lost = 0;
+        for (let attempt = 0; attempt < MAX_CLAIM_ATTEMPTS; attempt++) {
             const slot = this.lowestFree(refused);
             tabs.occupy(slot);
             const outcome = await sessions.claim(slot, historyLimit);
@@ -54,9 +58,10 @@ export class SlotClaim {
             }
             const remote = sessions.hung || isDisposed() ? undefined : await sessions.read();
             const found = remote?.find(session => session.slot === slot);
-            if (outcome === 'unknown' && remote !== undefined && (found === undefined || isUnusedClaim(found)) && !isDisposed()) {
+            // Created after all, by this claim or by an earlier one nobody waits for any more.
+            if (isUnusedClaim(found) && !isDisposed()) {
                 closed.settled(slot);
-                return slot; // free, or created after all: the terminal's own `-A` does the rest
+                return slot;
             }
             tabs.vacate(slot);
             if (isDisposed()) {
@@ -65,14 +70,20 @@ export class SlotClaim {
                 }
                 return undefined;
             }
-            if (remote === undefined) {
-                if (outcome === 'unknown') {
-                    closed.killUnusedClaim(slot); // if it was created after all
-                }
+            // Not to be had by just using the slot, however free the list shows it: another machine
+            // can claim it the next moment, and the terminal would join it there.
+            const isLost = outcome === 'unknown' && found === undefined;
+            if (isLost && (remote === undefined || ++lost === MAX_LOST_CLAIMS)) {
+                closed.killUnusedClaim(slot); // if it was created after all
                 return undefined;
             }
-            log.trace(`tmux terminal: slot ${slot} claimed by another machine first — trying the next`);
-            refused.add(slot);
+            if (remote === undefined) {
+                return undefined;
+            }
+            if (!isLost) {
+                log.trace(`tmux terminal: slot ${slot} claimed by another machine first — trying the next`);
+                refused.add(slot);
+            }
         }
         log.trace(`tmux terminal: ${refused.size} slots claimed elsewhere first — giving up for this terminal`);
         return undefined;

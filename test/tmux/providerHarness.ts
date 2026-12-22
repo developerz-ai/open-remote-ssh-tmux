@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, vi } from 'vitest';
+import { withDeadline } from '../../src/common/deadline';
 import { SLOT_MAPPING_STATE_KEY, TmuxTerminalProvider } from '../../src/tmux/terminalProvider';
 import { sessionName } from '../../src/tmux/tmuxSession';
 
@@ -56,13 +57,16 @@ export const ME = '1a2b3c4d-0011aabb';
 /** Another machine's client id. */
 export const OTHER = '9f8e7d6c-ffeeddcc';
 
+/** `#{session_created}` of the sessions of {@link fakeExec}. */
+export const CREATED = 1700000000;
+
 /** A `list-sessions` stdout line: `<name> <attached> <windows> <created> <paneDead> o:<owner>`.
  * No owner → an untagged session (owner unknown). */
-export const row = (sessionId: string, attached: boolean, windows = 1, created = 1700000000, paneDead = false, owner = ''): string =>
+export const row = (sessionId: string, attached: boolean, windows = 1, created = CREATED, paneDead = false, owner = ''): string =>
     `${sessionId} ${attached ? 1 : 0} ${windows} ${created} ${paneDead ? 1 : 0} o:${owner}`;
 
 /** A row for a session whose owner tag names `owner`. */
-export const owned = (sessionId: string, attached: boolean, owner: string): string => row(sessionId, attached, 1, 1700000000, false, owner);
+export const owned = (sessionId: string, attached: boolean, owner: string): string => row(sessionId, attached, 1, CREATED, false, owner);
 
 /** The session names a batched `has-session` command asks about, in order. Matched on the
  * EXACT `-t =<name>` target the real tmux uses, not a loose substring: a bare `includes(name)`
@@ -106,7 +110,7 @@ export function fakeExec(opts: { list?: string[]; existing?: string[]; clients?:
                 ? { code: 0 }
                 : { code: 1, message: `can't find session: ${target}` });
         }
-        if (command.includes('kill-session')) {
+        if (isKill(command)) {
             return { stdout: allEnded(command), stderr: '', code: 0 };
         }
         // tmux refuses to create a name it lists.
@@ -114,28 +118,46 @@ export function fakeExec(opts: { list?: string[]; existing?: string[]; clients?:
         if (claimed !== undefined && listed.has(claimed)) {
             return { stdout: '', stderr: `duplicate session: ${claimed}`, code: 1 };
         }
-        return { stdout: '', stderr: '', code: 0 };
+        return { stdout: claimed === undefined ? '' : `${CREATED}\n`, stderr: '', code: 0 };
     });
 }
 
 /** The session a slot claim (`new-session -d`) creates; `undefined` for any other command. */
 export const claimTarget = (command: string): string | undefined => /'new-session' '-d' '-s' '([^']*)'/.exec(command)?.[1];
 
+/** A claim can take itself back, so it names `kill-session` as well. */
+export const isKill = (command: string): boolean => command.includes('kill-session') && claimTarget(command) === undefined;
+
 /** The session an unconditional `kill-session` names: it ends whoever is attached. */
 const plainKill = (command: string): string | undefined => /kill-session -t ='([^']*)'/.exec(command)?.[1];
 
-/** The sessions the end command names, each with the owner it must still have. */
-export const endTargets = (command: string): Array<{ session: string; owner?: string }> =>
-    command.split('for n in ').slice(1).map(part => ({
-        session: part.slice(0, part.indexOf(';')),
+/** A session a kill names, and what must still hold for it. */
+interface EndTarget {
+    readonly session: string;
+    readonly created: number | undefined;
+    readonly owner?: string;
+    readonly onlyNeverAttached: boolean;
+}
+
+export const endTargets = (command: string): EndTarget[] =>
+    [...command.matchAll(/for s in ([^/;]+)\/(\w+);(.*?)printf/g)].map(([, session, created, part]) => ({
+        session,
+        created: created === 'any' ? undefined : Number(created),
         owner: /@orst_owner\},([^}]+)\}/.exec(part)?.[1],
+        onlyNeverAttached: part.includes('session_last_attached'),
     }));
 
-/** One answer line of the end command: gone (killed, or not there any more) or spared. */
-const endLine = (index: number, gone: boolean): string => `__end ${index} __has 0 0 ${gone ? '' : '__spared'}`;
+/** The command goes on trying (`endSessions.ts`), as for a tab the user closed. An unused claim gets
+ * one try. */
+const keepsTrying = (command: string): boolean => command.includes('__end');
 
-/** The answer to an end command when nobody is attached to any of its sessions. */
-export const allEnded = (command: string): string => endTargets(command).map((_, index) => endLine(index, true)).join('\n');
+/** The answer to a kill of `gone.length` sessions: gone (killed, or not there any more) or spared. */
+const endAnswer = (command: string, gone: readonly boolean[]): string => gone
+    .map((ended, index) => `${keepsTrying(command) ? `__end ${index} __has 0` : `__has ${index}`} 0 ${ended ? '' : '__spared'}`)
+    .join('\n');
+
+/** The answer to a kill when nothing speaks for any of its sessions. */
+export const allEnded = (command: string): string => endAnswer(command, endTargets(command).map(() => true));
 
 /** What a fake exec may answer. `code` is optional so the many inline fakes below that only
  * care about stdout keep reading naturally; it defaults to 0 (see `makeProvider`). */
@@ -164,7 +186,7 @@ export function makeProvider(over: {
     offerTakeOver?: () => Promise<boolean>;
     staleClientSeconds?: number;
     /** Replaces the recording opener. */
-    openTerminal?: () => void;
+    openTerminal?: import('../../src/tmux/terminalProvider').OpenTerminal;
     ctx?: import('../../src/tmux/terminalProvider').TmuxSessionContext;
 } = {}) {
     const opened = over.opened ?? [];
@@ -300,6 +322,21 @@ export class FakeRemote {
         this.pids.forEach((attached, pid) => attached === session && this.pids.delete(pid));
     }
 
+    /** The client that attached to `session` last, as the function that ends its process. It ends
+     * nothing once the session's clients were replaced (`-D`). */
+    clientOf(session: string): () => void {
+        const found = this.sessions.get(session);
+        const clients = found?.clients;
+        const activity = clients?.at(-1);
+        return () => {
+            const index = clients?.indexOf(activity!) ?? -1;
+            if (found?.clients === clients && index >= 0) {
+                clients!.splice(index, 1);
+                found!.lastAttached = this.now;
+            }
+        };
+    }
+
     /** What `buildSetOwnerCommand` does, with time for others between its steps. */
     private async setOwner(session: string, owner: string, pid: number): Promise<void> {
         const read = (): string => {
@@ -315,10 +352,11 @@ export class FakeRemote {
         }
     }
 
-    /** One try of the end command. False: spared. */
-    private tryEnd(session: string, owner: string | undefined): boolean {
+    /** One try of a kill. False: spared. */
+    private tryEnd({ session, created, owner, onlyNeverAttached }: EndTarget): boolean {
         const found = this.sessions.get(session);
-        if (found && (found.clients.length > 0 || (owner !== undefined && found.owner !== owner))) {
+        if (found && (found.clients.length > 0 || (created !== undefined && found.created !== created) || (owner !== undefined && found.owner !== owner)
+            || (onlyNeverAttached && found.lastAttached !== undefined))) {
             return false;
         }
         this.kill(session);
@@ -326,10 +364,10 @@ export class FakeRemote {
     }
 
     /** What `buildEndSessionsCommand` does on the remote: try for 2 s, answer, and go on for 6 s. */
-    private async end(session: string, owner: string | undefined): Promise<boolean> {
+    private async end(target: EndTarget): Promise<boolean> {
         const keepTrying = async (tries: number): Promise<boolean> => {
             for (let i = 0; i < tries; i++) {
-                if (this.tryEnd(session, owner)) {
+                if (this.tryEnd(target)) {
                     return true;
                 }
                 await wait(250);
@@ -343,9 +381,67 @@ export class FakeRemote {
         return gone;
     }
 
+    private stopped: Promise<void> | undefined;
+    private goOn: () => void = () => undefined;
+
+    /** The tmux server is stopped (SIGSTOP). A command sent now gets no answer within its deadline,
+     * and waits on the host all the same: it runs at {@link resume}, whoever sent it is long gone.
+     * What claims do then is {@link claim}'s. */
+    stop(): void {
+        const { promise, resolve } = deferred<void>();
+        this.stopped = promise;
+        this.goOn = resolve;
+    }
+
+    /** ...and goes on, with what has been waiting, first come first served. */
+    resume(): void {
+        this.stopped = undefined;
+        this.goOn();
+    }
+
+    /** Settles when the tmux server runs. */
+    async running(): Promise<void> {
+        await this.stopped;
+    }
+
     readonly exec = async (command: string): Promise<{ stdout: string; stderr: string; code: number }> => {
         this.commands.push(command);
         await this.intercept(command);
+        if (this.stopped === undefined) {
+            return this.run(command);
+        }
+        const ran = this.stopped.then(() => claimTarget(command) === undefined ? this.run(command) : this.lateClaim(command));
+        return withDeadline(ran, 8000, 'tmux command');
+    };
+
+    /** The shell of a claim that waited is gone too: sshd or the login manager ended it with its
+     * connection. Then nothing takes the claim back. */
+    abandonsClaims = false;
+
+    /** A claim that waited for {@link resume}. Whatever was sent after it is answered first (its
+     * `run-shell`), and it takes itself back (`buildClaimSessionCommand`). */
+    private async lateClaim(command: string): Promise<{ stdout: string; stderr: string; code: number }> {
+        await wait(50);
+        const answer = this.claim(command);
+        if (answer.code === 0 && !this.abandonsClaims) {
+            await wait(5);
+            endTargets(command).forEach(target => this.tryEnd(target));
+            return { stdout: '', stderr: '', code: 1 };
+        }
+        return answer;
+    }
+
+    private claim(command: string): { stdout: string; stderr: string; code: number } {
+        const session = claimTarget(command)!;
+        if (this.sessions.has(session)) {
+            return { stdout: '', stderr: `duplicate session: ${session}`, code: 1 };
+        }
+        const owner = /'@orst_owner' '([^']*)'/.exec(command)?.[1];
+        const { created } = this.add(session, { owner, created: this.now });
+        return { stdout: `${this.claimAnswer ?? created}\n`, stderr: '', code: 0 };
+    }
+
+    private async run(command: string): Promise<{ stdout: string; stderr: string; code: number }> {
         const ok = (stdout = ''): { stdout: string; stderr: string; code: number } => ({ stdout, stderr: '', code: 0 });
         const tag = /grep -qx (\d+) .*set-option -t =(\S+): @orst_owner ([^"]+)"/.exec(command);
         if (tag) {
@@ -358,6 +454,9 @@ export class FakeRemote {
             const found = this.sessions.get(from);
             if (!found) {
                 return { stdout: '', stderr: `can't find session: ${from}`, code: 1 };
+            }
+            if (this.sessions.has(to)) {
+                return { stdout: '', stderr: `duplicate session: ${to}`, code: 1 };
             }
             this.sessions.delete(from);
             this.sessions.set(to, found);
@@ -384,20 +483,13 @@ export class FakeRemote {
             this.kill(killed);
             return ok();
         }
-        if (command.includes('kill-session')) {
-            const gone = await Promise.all(endTargets(command).map(({ session, owner }) => this.end(session, owner)));
-            return ok(gone.map((ended, index) => endLine(index, ended)).join('\n'));
+        if (isKill(command)) {
+            const gone = await Promise.all(endTargets(command)
+                .map(target => keepsTrying(command) ? this.end(target) : this.tryEnd(target)));
+            return ok(endAnswer(command, gone));
         }
-        const claimed = claimTarget(command);
-        if (claimed !== undefined) {
-            if (this.sessions.has(claimed)) {
-                return { stdout: '', stderr: `duplicate session: ${claimed}`, code: 1 };
-            }
-            const { created } = this.add(claimed, { owner: ME, created: this.now });
-            return ok(`${this.claimAnswer ?? created}\n`);
-        }
-        return ok();
-    };
+        return claimTarget(command) === undefined ? ok() : this.claim(command);
+    }
 }
 
 /** A window terminal launched with this provider's argv for `session`. `exitStatus` is set by
@@ -500,10 +592,16 @@ export function windowOn(remote: FakeRemote, mapped: number[] = [], over: Parame
     const made = makeProvider({
         rawExec: remote.exec, opened, listTerminals: () => terminals, activeTab: tabs, ...REAL_WAITS, ...over, state,
     });
-    /** VS Code opens a terminal on `session` in this window. */
+    /** Ends each terminal's own client, and no other that is on the same session. */
+    const processes = new Map<import('vscode').Terminal, () => void>();
+    /** VS Code opens a terminal on `session` in this window. Its client is the last one there. */
     const show = (terminal: import('vscode').Terminal): import('vscode').Terminal => {
         terminals.push(terminal);
         tabs.opened(terminal);
+        const { shellArgs } = terminal.creationOptions as LaunchOptions;
+        if (shellArgs) {
+            processes.set(terminal, remote.clientOf(targetSession({ shellArgs })));
+        }
         made.provider.handleTerminalOpened(terminal);
         return terminal;
     };
@@ -515,9 +613,9 @@ export function windowOn(remote: FakeRemote, mapped: number[] = [], over: Parame
     /** ...and it closes. After a user's close VS Code kills its process, `CLIENT_LEAVES_MS` later
      * unless it is still printing. */
     const close = (terminal: import('vscode').Terminal, reason: number, clientLeavesMs = CLIENT_LEAVES_MS): void => {
-        const args = (terminal.creationOptions as LaunchOptions).shellArgs;
-        if (reason === USER_CLOSE && args) {
-            setTimeout(() => remote.detach(args[args.indexOf('-s') + 1]), clientLeavesMs);
+        const endProcess = processes.get(terminal);
+        if (reason === USER_CLOSE && endProcess) {
+            setTimeout(endProcess, clientLeavesMs);
         }
         leave(terminal, reason);
     };
@@ -529,7 +627,7 @@ export function windowOn(remote: FakeRemote, mapped: number[] = [], over: Parame
         const session = targetSession(optionsOf(await made.provider.provideTerminalProfile()));
         const found = remote.sessions.get(session);
         if (found) {
-            found.clients = [remote.now];
+            found.clients.push(remote.now);
             found.owner = ME;
         }
         return show(terminalOn(session));

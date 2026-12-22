@@ -167,10 +167,9 @@ export function buildWebviewHtml(nonce: string): string {
     vscode.postMessage({ type: type, base64: base64 });
   }
 
-  // An image often comes with an SVG twin nothing on the other end reads; PNG is the safe one.
+  // An image can come with an SVG twin, or a BMP, that nothing on the other end reads.
   function imageType(types) {
-    const images = Array.from(types).filter(type => type.startsWith('image/') && type !== 'image/svg+xml');
-    return images.includes('image/png') ? 'image/png' : images[0];
+    return ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].find(type => types.includes(type));
   }
 
   function sendBlob(blob) {

@@ -10,16 +10,17 @@ const A = 'code-0123456789ab-0';
 const B = 'code-0123456789ab-1';
 
 describe('buildEndSessionsCommand', () => {
-    it('has tmux check, at each try, that nobody is attached and that the owner is still the same', () => {
-        const command = buildEndSessionsCommand([{ name: A, owner: ME }], '/opt/my tmux');
+    it('has tmux check, at each try, that nobody is attached that the owner is the same, and the session', () => {
+        const command = buildEndSessionsCommand([{ name: A, created: 1700000000, owner: ME }], '/opt/my tmux');
 
         expect(command).toContain('\'/opt/my tmux\' if-shell');
         expect(command).toContain('session_attached');
         expect(command).toContain(`#{@orst_owner},${ME}`);
+        expect(command).toContain(`${A}/1700000000`);
     });
 
     it('refuses a session that is not ours', () => {
-        expect(() => buildEndSessionsCommand([{ name: 'main', owner: ME }])).toThrow();
+        expect(() => buildEndSessionsCommand([{ name: 'main', created: 1700000000, owner: ME }])).toThrow();
     });
 });
 
@@ -62,7 +63,7 @@ describe.skipIf(process.platform === 'win32')('the command, run by sh', () => {
             writeFileSync(join(dir, session), `${tries}\n`);
         }
         const names = Object.keys(attachedFor);
-        const command = buildEndSessionsCommand(names.map(name => ({ name, owner: ME })), tmux);
+        const command = buildEndSessionsCommand(names.map(name => ({ name, created: 1700000000, owner: ME })), tmux);
         const result = await run('sh', ['-c', command], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } });
         expect(result.stderr).toBe('');
         return {

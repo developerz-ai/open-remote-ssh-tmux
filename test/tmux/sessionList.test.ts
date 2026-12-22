@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { RESTORE_SOCKET } from '../../src/tmux/socketRecovery';
+import { REACH_SERVER } from '../../src/tmux/socketRecovery';
 import {
     buildListClientPidsCommand,
     buildListClientsCommand,
@@ -24,7 +24,7 @@ describe('buildListSessions', () => {
         // lingers under `remain-on-exit`. It is asked for every pane, not just the active one.
         // `#{session_windows}` alone can never be 0 for a live session, so it is not it.
         expect(buildListSessions()).toBe(
-            `${RESTORE_SOCKET}; printf '__now %s\\n' "$(date +%s)"; awk '/^btime /{print "__boot " $2}' /proc/stat 2>/dev/null; `
+            `${REACH_SERVER}; printf '__now %s\\n' "$(date +%s)"; awk '/^btime /{print "__boot " $2}' /proc/stat 2>/dev/null; `
             + `'tmux' list-windows -a -F '__win #{window_activity} #{session_name}' `
             + `';' list-panes -a -F '__pane #{pane_dead} #{session_name}' ';' list-sessions -F `
             + `'#{session_name} #{session_attached} #{session_windows} #{session_created} #{pane_dead} `

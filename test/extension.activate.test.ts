@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as vscode from 'vscode';
 import { activate, deactivate } from '../src/extension';
 import { RemoteSSHResolver } from '../src/authResolver';
-import { clearRegistered, configOverrides, env, executedCommands, outputChannels, registered, shownMessages, updateCalls, window as mockWindow, workspace as mockWorkspace, workspaceEvents } from './mocks/vscode';
+import { clearRegistered, commands as mockCommands, configOverrides, env, executedCommands, outputChannels, registered, shownMessages, updateCalls, window as mockWindow, workspace as mockWorkspace, workspaceEvents } from './mocks/vscode';
 
 // `activate()` runs before VS Code asks the resolver for a connection, and VS Code waits for
 // the promise it returns (`onResolveRemoteAuthority` activation). So two things here break
@@ -16,6 +16,8 @@ const COMMANDS = [
     'openremotessh.showLog',
     'openremotessh.tmux.killWorkspaceSessions',
     'openremotessh.pasteImage',
+    'openremotessh.goToRunningTerminal',
+    'openremotessh.copyDiagnostics',
 ];
 
 function fakeContext(update: () => Promise<void> = async () => undefined) {
@@ -115,6 +117,28 @@ describe('activate: one step failing costs only that step', () => {
         expect(registered.treeViews.has('sshHosts')).toBe(true);
         expect([...registered.commands.keys()]).toEqual(expect.arrayContaining(COMMANDS));
         expect(outputChannels[0].lines.join('\n')).toContain('already registered');
+    });
+});
+
+describe('activate: a command another extension has taken', () => {
+    // Upstream's extension, installed beside this one, has the same command ids.
+    it('costs that command only, and the rest is released on deactivate', async () => {
+        const register = mockCommands.registerCommand.bind(mockCommands);
+        vi.spyOn(mockCommands, 'registerCommand').mockImplementation((id, handler) => {
+            if (id === 'openremotessh.showLog') {
+                throw new Error(`command '${id}' already exists`);
+            }
+            return register(id, handler);
+        });
+        const { context, subscriptions } = fakeContext();
+
+        await activate(context);
+
+        expect([...registered.commands.keys()]).toEqual(expect.arrayContaining(COMMANDS.filter(id => id !== 'openremotessh.showLog')));
+        expect(registered.commands.has('openremotessh.showLog')).toBe(false);
+        expect(outputChannels[0].lines.join('\n')).toContain('openremotessh.showLog');
+        expect(deactivateLikeVSCode(subscriptions)).toEqual([]);
+        expect(registered.commands.size).toBe(0);
     });
 });
 

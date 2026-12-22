@@ -107,16 +107,20 @@ describeRig('remote exec deadlines and failure classification (real tmux)', targ
             } as unknown as RigSession, machine, CTX);
         }
 
-        const closedBy = async (session: string): Promise<string> =>
-            (await rig.tmux('display-message', '-p', '-t', `=${session}:`, '#{@orst_closed}')).stdout.trim();
+        const closedBy = async (session: string): Promise<string> => {
+            const { stdout, code } = await rig.tmux('display-message', '-p', '-t', `=${session}:`, '#{@orst_closed}');
+            expect(code, `${session} is there`).toBe(0);
+            return stdout.trim();
+        };
 
-        it.each([1, 2, 3, 10])('MaxSessions %i: connects, restores, opens and pastes; the close watch only where there is room', async max => {
+        it.each([1, 2, 3, 10])('MaxSessions %i: connects, restores, opens, makes the image folder; the close watch only where there is room', async max => {
             const names = [0, 1].map(slot => sessionName(CTX.hostKey, CTX.workspaceKey, slot));
             for (const name of names) {
                 expect((await rig.tmux('new-session', '-d', '-s', name)).code).toBe(0);
             }
             const limited = await rig.openLimited(WORKERS.deadlines, max);
             let watch: string | undefined;
+            let client = 'no window yet';
             const failures: string[] = [];
             try {
                 // The connect: platform, server install, probe, one right after the other.
@@ -132,24 +136,25 @@ describeRig('remote exec deadlines and failure classification (real tmux)', targ
                     run: async (connection, command, options) => { watch = (await connection.rawExec(command, undefined, options)).stdout; },
                     log: { trace: message => failures.push(message) },
                 })(buildCloseWatchCommand(window.clientId, RIG_TMUX));
-                const paste = limited.rawExec(buildRemoteHomeCommand())
+                const imageFolder = limited.rawExec(buildRemoteHomeCommand())
                     .then(({ stdout }) => limited.rawExec(buildRemoteMkdirCommand(`${stdout}/.cache/orst-test`)));
                 await window.connect();
                 expect(window.opened.map(({ session }) => session).sort()).toEqual(names);
                 expect((await window.newTerminal()).session).toBe(sessionName(CTX.hostKey, CTX.workspaceKey, 2));
-                expect((await paste).stdout).toContain(MKDIR_OK_MARKER);
+                expect((await imageFolder).stdout).toContain(MKDIR_OK_MARKER);
 
                 expect(failures).toEqual([]);
                 expect(watch?.trim()).toBe(max === 1 ? WATCH_STOPPED_MARKER : undefined);
-                expect(await closedBy(names[0]), 'marked as closed while its window is open').toBe('');
+                expect(await closedBy(names[0]), 'marked as closed while its window is open').not.toContain(window.clientId);
+                client = window.clientId;
             } finally {
                 await limited.close();
             }
             if (max === 1) {
                 await sleep(1000);
-                expect(await closedBy(names[0])).toBe('');
+                expect(await closedBy(names[0])).not.toContain(client);
             } else {
-                await rig.waitUntil('the close marker', async () => await closedBy(names[0]) !== '');
+                await rig.waitUntil('the close marker', async () => (await closedBy(names[0])).startsWith(client));
             }
         });
 

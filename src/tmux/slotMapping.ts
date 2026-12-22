@@ -9,8 +9,12 @@ import type * as vscode from 'vscode';
  * Versioned so the shape can evolve without colliding with old data. */
 export const SLOT_MAPPING_STATE_KEY = 'tmux.slotSessions.v1';
 
-/** workspaceState key holding the {@link ClosedTab} of each slot that has one. */
-export const CLOSED_TABS_STATE_KEY = 'tmux.closedTabs.v1';
+/** Entry of that record with the {@link ClosedTab} of each slot that has one. In the same record,
+ * because a window can go away between two writes: a slot that was unmapped and has no note yet
+ * reads as an orphan, and the next window would bring the closed tab back. An older version skips
+ * an entry that is no slot, and drops it with its next write. That is right as well: it knows no
+ * such notes, so it has brought those tabs back. */
+export const CLOSED_TABS_ENTRY = 'closed';
 
 /**
  * What is left to see to about a tab this window no longer has (`closedSessions.ts`):
@@ -41,11 +45,9 @@ export class SlotMapping {
 
     /** `nameOf` is the session name a slot has under this workspace's identity. */
     constructor(private readonly state: vscode.Memento, private readonly nameOf: (slot: number) => string) {
-        this.entries = readMapping(state);
-        this.closedTabs = readClosedTabs(state);
-        // A slot is never in both. One that is was mapped by an older version, which does not know
-        // these notes: it has brought the tab back, and what is noted about it no longer holds.
-        this.slots().forEach(slot => this.closedTabs.delete(slot));
+        const record = state.get<Record<string, unknown>>(SLOT_MAPPING_STATE_KEY) ?? {};
+        this.entries = readSlots(record, (value): value is string => typeof value === 'string');
+        this.closedTabs = readSlots(record[CLOSED_TABS_ENTRY] ?? {}, isClosedTab);
     }
 
     has(slot: number): boolean {
@@ -111,8 +113,8 @@ export class SlotMapping {
                 this.set(slot);
             }
         }
-        for (const [slot] of previous) {
-            if (!this.entries.has(slot)) {
+        for (const [slot, name] of previous) {
+            if (!moved.has(name) && !this.entries.has(slot)) {
                 this.set(slot);
             }
         }
@@ -144,36 +146,25 @@ export class SlotMapping {
         if (this.retired) {
             return;
         }
-        const record: Record<string, string> = {};
-        for (const [slot, name] of this.entries) {
-            record[String(slot)] = name;
-        }
-        const closedTabs = this.closedTabs.size > 0 ? Object.fromEntries(this.closedTabs) : undefined;
-        await this.state.update(SLOT_MAPPING_STATE_KEY, record);
-        if (closedTabs !== undefined || this.state.get(CLOSED_TABS_STATE_KEY) !== undefined) {
-            await this.state.update(CLOSED_TABS_STATE_KEY, closedTabs);
-        }
+        await this.state.update(SLOT_MAPPING_STATE_KEY, {
+            ...Object.fromEntries(this.entries),
+            ...this.closedTabs.size > 0 ? { [CLOSED_TABS_ENTRY]: Object.fromEntries(this.closedTabs) } : {},
+        });
         if (this.state.get(LEGACY_TOMBSTONE_STATE_KEY) !== undefined) {
             await this.state.update(LEGACY_TOMBSTONE_STATE_KEY, undefined);
         }
     }
 }
 
-/** Load the persisted `slot → sessionName` mapping, ignoring malformed entries. */
-function readMapping(state: vscode.Memento): Map<number, string> {
-    return readSlots(state, SLOT_MAPPING_STATE_KEY, (value): value is string => typeof value === 'string');
+function isClosedTab(value: unknown): value is ClosedTab {
+    const { state, created } = (value ?? {}) as Record<string, unknown>;
+    return (state === 'closed' || state === 'moved') && (created === undefined || typeof created === 'number');
 }
 
-function readClosedTabs(state: vscode.Memento): Map<number, ClosedTab> {
-    return readSlots(state, CLOSED_TABS_STATE_KEY, (value): value is ClosedTab => {
-        const { state: tabState, created } = (value ?? {}) as Record<string, unknown>;
-        return (tabState === 'closed' || tabState === 'moved') && (created === undefined || typeof created === 'number');
-    });
-}
-
-function readSlots<T>(state: vscode.Memento, stateKey: string, isValid: (value: unknown) => value is T): Map<number, T> {
+/** The entries of a saved record that are a slot with a valid value. */
+function readSlots<T>(record: object, isValid: (value: unknown) => value is T): Map<number, T> {
     const slots = new Map<number, T>();
-    for (const [key, value] of Object.entries(state.get<Record<string, unknown>>(stateKey) ?? {})) {
+    for (const [key, value] of Object.entries(record)) {
         const slot = Number(key);
         if (Number.isInteger(slot) && slot >= 0 && isValid(value)) {
             slots.set(slot, value);

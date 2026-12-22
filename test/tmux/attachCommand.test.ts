@@ -1,9 +1,9 @@
 import { spawnSync } from 'child_process';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { RESTORE_SOCKET } from '../../src/tmux/socketRecovery';
+import { REACH_SERVER } from '../../src/tmux/socketRecovery';
 import {
     buildAttachOrCreateArgv,
     buildClaimSessionCommand,
@@ -203,7 +203,7 @@ describe('buildAttachOrCreateArgv', () => {
     // so it precedes the first command — on every version.
     it.each(['2.6', '3.0a', '3.4', '3.8', undefined])('tmux %s: opens with the client flag -u', tmuxVersion => {
         expect(buildAttachOrCreateArgv(NAME, '/p', undefined, { tmuxVersion })[0]).toBe('-u');
-        expect(buildClaimSessionCommand(NAME, '/p', { tmuxVersion })).toContain(`; 'tmux' '-u' `);
+        expect(buildClaimSessionCommand(NAME, '/p', { tmuxVersion })).toContain(`$('tmux' '-u' `);
     });
 
     // xterm.js does 24-bit colour, OSC 8 hyperlinks and synchronized output, none of which
@@ -584,7 +584,50 @@ describe('buildClaimSessionCommand (05 l: a new slot is claimed on the remote be
         expect(argv.slice(create, create + 6)).toEqual(['new-session', '-d', '-s', NAME, '-c', '/srv/p']);
         expect(argv).not.toContain('-A');
         expect(buildClaimSessionCommand(NAME, '/srv/p', { tmuxVersion: '3.8', owner: OWNER }))
-            .toBe(`${RESTORE_SOCKET}; 'tmux' ${argv.map(escapeShellArg).join(' ')}`);
+            .toContain(`$('tmux' ${argv.map(escapeShellArg).join(' ')}) && `);
+    });
+
+    // tmux hung, and the claim is carried out when nobody waits for it any more. What it takes back
+    // is checked by tmux (`buildKillSessions`), so that a session in use can never be meant.
+    describe.skipIf(process.platform === 'win32')('run by sh, on a tmux that takes its time', () => {
+        const dir = mkdtempSync(join(tmpdir(), 'orst-claim-'));
+        afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+        /** `seconds`: how far the clock goes while the session is created. */
+        function claim(seconds: number, createFails = false) {
+            const script = (file: string, lines: string): void => {
+                writeFileSync(join(dir, file), `#!/bin/sh\n${lines}\n`);
+                chmodSync(join(dir, file), 0o755);
+            };
+            writeFileSync(join(dir, 'now'), '1000');
+            writeFileSync(join(dir, 'killed'), '');
+            script('date', `cat '${dir}/now'`);
+            script('tmux', `case " $* " in
+                *' new-session '*) echo ${1000 + seconds} > '${dir}/now'; ${createFails ? 'echo "duplicate session: x" >&2; exit 1' : 'echo 1700000000'};;
+                *kill-session*) echo "$*" >> '${dir}/killed';;
+            esac`);
+            const command = buildClaimSessionCommand(NAME, '/srv/p', { tmuxVersion: '3.8', owner: OWNER, tmuxPath: join(dir, 'tmux') }).slice(`${REACH_SERVER}; `.length);
+            const { stdout, stderr, status } = spawnSync('sh', ['-c', command], { encoding: 'utf8', env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } });
+            return { stdout, stderr, status, killed: readFileSync(join(dir, 'killed'), 'utf8') };
+        }
+
+        it('answers with what it created when that was in time', () => {
+            expect(claim(5)).toEqual({ stdout: '1700000000\n', stderr: '', status: 0, killed: '' });
+        });
+
+        it('takes it back and fails when it was not', () => {
+            const { stdout, stderr, status, killed } = claim(6);
+
+            expect({ stdout, stderr, status }).toEqual({ stdout: '', stderr: '', status: 1 });
+            expect(killed).toContain(NAME);
+            expect(killed).toContain('#{session_attached}');
+            expect(killed).toContain(`#{@orst_owner},${OWNER}`);
+            expect(killed).toContain('#{session_last_attached}');
+        });
+
+        it('touches nothing when the name was taken, however late', () => {
+            expect(claim(60, true)).toEqual({ stdout: '', stderr: 'duplicate session: x\n', status: 1, killed: '' });
+        });
     });
 
     it('reports when the session was created, which only the claim does', () => {
@@ -607,7 +650,7 @@ describe('buildClaimSessionCommand (05 l: a new slot is claimed on the remote be
     it('below 3.7 puts the borrowed global history-limit back when the create fails (a duplicate)', () => {
         const command = buildClaimSessionCommand(NAME, '/srv/p', { tmuxVersion: '3.4', owner: OWNER, tmuxPath: '/opt/tmux' });
         expect(command).toContain(`'new-session' '-d' '-s' '${NAME}'`);
-        expect(command).toMatch(/ \|\| \{ rc=\$\?; '\/opt\/tmux' set-option -gF history-limit '#\{@orst_saved_hl\}'; \(exit \$rc\); \}$/);
+        expect(command).toMatch(/ \|\| \{ rc=\$\?; '\/opt\/tmux' set-option -gF history-limit '#\{@orst_saved_hl\}'; \(exit \$rc\); \}\) && /);
     });
 
     it('has no restore fallback where nothing global is borrowed', () => {
@@ -633,9 +676,9 @@ describe('isDuplicateSession', () => {
 // the script does is proven on real servers (test/integration/probe.itest.ts).
 describe('restoring a lost server socket', () => {
     it('comes first in every command that can start a server or that says what is running', () => {
-        expect(buildListSessions().startsWith(`${RESTORE_SOCKET}; `)).toBe(true);
+        expect(buildListSessions().startsWith(`${REACH_SERVER}; `)).toBe(true);
         for (const tmuxVersion of ['2.6', '3.8']) {
-            expect(buildClaimSessionCommand(`code-${HASH_PROJ}-0`, '/p', { tmuxVersion }).startsWith(`${RESTORE_SOCKET}; `)).toBe(true);
+            expect(buildClaimSessionCommand(`code-${HASH_PROJ}-0`, '/p', { tmuxVersion }).startsWith(`${REACH_SERVER}; `)).toBe(true);
         }
     });
 });

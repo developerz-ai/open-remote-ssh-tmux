@@ -45,7 +45,6 @@ export {
     type TmuxSession,
 } from './sessionList';
 export {
-    buildClearClosedCommand,
     buildCloseWatchCommand,
     buildHasSession,
     buildHasSessionsCommand,
@@ -56,6 +55,7 @@ export {
     parseKillSessions,
     type HasSessionAnswer,
     type KillOptions,
+    type KillTarget,
     type KillVerdict,
 } from './sessionCommands';
 export { classifyTmuxFailure, type TmuxTargetVerdict } from './tmuxAnswers';

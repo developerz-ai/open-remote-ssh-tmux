@@ -115,7 +115,7 @@ describeRig('session lifecycle (real tmux, 05)', target => {
         expect((await rig.tmux('set-option', '-g', 'history-limit', '1234')).code).toBe(0);
         expect((await rig.tmux('new-session', '-d', '-s', canonical(0))).code).toBe(0);
 
-        const claim = await rig.exec(buildClaimSessionCommand(canonical(0), '/home/w7', { tmuxPath: RIG_TMUX, tmuxVersion: target.version }));
+        const claim = await rig.exec(buildClaimSessionCommand(canonical(0), '/home/w7', { tmuxPath: RIG_TMUX, tmuxVersion: target.version, owner: '0123abcd-89ef4567' }));
 
         expect(claim.code).not.toBe(0);
         expect(isDuplicateSession(claim.stderr + claim.stdout)).toBe(true);

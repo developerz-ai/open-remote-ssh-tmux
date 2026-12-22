@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { REVIVE_DEADLINE_MS, REVIVE_GRACE_MS, REVIVE_QUIET_MS, SLOT_MAPPING_STATE_KEY } from '../../src/tmux/terminalProvider';
 import { buildEndSessionsCommand } from '../../src/tmux/endSessions';
 import { buildAttachOrCreateArgv } from '../../src/tmux/tmuxSession';
-import { CWD, type ExecResult, fakeExec, fakeState, flush, type LaunchOptions, makeProvider, ME, name, optionsOf, OTHER, owned, row, targetSession, useVirtualTime, wait } from './providerHarness';
+import {
+    closedBy, CREATED, CWD, type ExecResult, fakeExec, FakeRemote, fakeState, flush, isKill, type LaunchOptions, makeProvider, ME, name,
+    optionsOf, OTHER, owned, row, targetSession, terminalOn, USER_CLOSE, useVirtualTime, wait, windowOn,
+} from './providerHarness';
 
 // VS Code reviving its own persisted terminals while reconcile decides about the same sessions. The rest of the
 // provider's contract is in the sibling `terminalProvider.*.test.ts` files.
@@ -123,6 +126,22 @@ describe('coexisting with VS Code terminal persistence (the cost of restoring sp
     // The dangerous interaction: disposing a terminal fires onDidCloseTerminal, and VS Code
     // may well report that as a user close — which now KILLS the session. Discarding a
     // duplicate tab must never take the session down with it.
+    it('discards the second of two tabs VS Code has revived on one session, and keeps the session', async () => {
+        const remote = new FakeRemote();
+        remote.add(name(0), { owner: ME, clients: [remote.now, remote.now] });
+        const revivedTabs = [terminalOn(name(0)), terminalOn(name(0))];
+        const { provider, opened } = windowOn(remote, [0], { listTerminals: () => revivedTabs });
+
+        await provider.initialize({ awaitRevive: false });
+        provider.handleTerminalClosed(closedBy(revivedTabs[1], USER_CLOSE));
+        await wait(20_000);
+
+        expect(revivedTabs[0].dispose).not.toHaveBeenCalled();
+        expect(revivedTabs[1].dispose).toHaveBeenCalledTimes(1);
+        expect(remote.killed).toEqual([]);
+        expect(opened).toEqual([]);
+    });
+
     it('never kills the session when discarding a duplicate', async () => {
         const state = fakeState({ [SLOT_MAPPING_STATE_KEY]: { '0': name(0) } });
         const exec = fakeExec({ list: [row(name(0), false)], existing: [name(0)] });
@@ -139,7 +158,7 @@ describe('coexisting with VS Code terminal persistence (the cost of restoring sp
         provider.handleTerminalClosed(duplicate);
         await new Promise(res => setTimeout(res, 0));
 
-        expect(exec.mock.calls.map(c => c[0]).filter(c => c.includes('kill-session'))).toEqual([]);
+        expect(exec.mock.calls.map(c => c[0]).filter(c => isKill(c))).toEqual([]);
         expect(provider.mappedSlots()).toEqual([0]); // the surviving terminal keeps the slot
     });
 
@@ -317,15 +336,16 @@ describe('revive grace (letting VS Code go first, deterministically)', () => {
         });
         const opened: LaunchOptions[] = [];
         const { provider } = makeProvider({
-            state, exec, opened, reviveGraceMs: 5, reviveDeadlineMs: 5000, reviveQuietMs: 60,
+            state, exec, opened, reviveGraceMs: 5, reviveDeadlineMs: 10_000, reviveQuietMs: 1000,
         });
 
         const init = provider.initialize();
         const claimed: string[] = [];
-        // Three revives, each landing after a gap shorter than the quiet window but well
-        // past the point a single un-rearmed window would have expired.
+        // Three revives, each landing after a gap shorter than the quiet window, with looks at the
+        // queue in between (`reviveWait.ts`, four a second), and the last one well past the point a
+        // single un-rearmed window would have expired.
         for (let i = 0; i < 3; i++) {
-            await new Promise(resolve => setTimeout(resolve, 40));
+            await wait(800);
             claimed.push(targetSession(optionsOf(await provider.provideTerminalProfile())));
         }
         await init;
@@ -632,7 +652,7 @@ describe('a terminal VS Code revived without its launch arguments (EDH row 11)',
 
         provider.handleTerminalClosed(userClosed(revivedTerminal));
         await flush();
-        expect(exec.mock.calls.map(c => c[0]).filter(c => c.includes('kill-session'))).toEqual([buildEndSessionsCommand([{ name: name(0), owner: ME }])]);
+        expect(exec.mock.calls.map(c => c[0]).filter(c => isKill(c))).toEqual([buildEndSessionsCommand([{ name: name(0), created: CREATED, owner: ME }])]);
     });
 
     it('recognises a revived terminal already attached at plan time, so its slot is never queued with -D', async () => {
@@ -673,7 +693,7 @@ describe('a terminal VS Code revived without its launch arguments (EDH row 11)',
         provider.handleTerminalClosed(userClosed(late));
         await flush();
 
-        expect(exec.mock.calls.map(c => c[0]).filter(c => c.includes('kill-session'))).toEqual([]);
+        expect(exec.mock.calls.map(c => c[0]).filter(c => isKill(c))).toEqual([]);
     });
 
     it('never adopts a user session by pid', async () => {
@@ -689,7 +709,7 @@ describe('a terminal VS Code revived without its launch arguments (EDH row 11)',
         await flush();
 
         expect(terminal.dispose).not.toHaveBeenCalled();
-        expect(exec.mock.calls.map(c => c[0]).filter(c => c.includes('kill-session'))).toEqual([]);
+        expect(exec.mock.calls.map(c => c[0]).filter(c => isKill(c))).toEqual([]);
         expect(provider.mappedSlots()).toEqual([]);
     });
 

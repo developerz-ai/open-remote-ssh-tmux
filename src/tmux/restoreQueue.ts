@@ -56,8 +56,9 @@ export class RestoreQueue {
     private readonly reserved: Set<number>;
     /** When the plan behind the entries read the remote. */
     private plannedAt = 0;
-    /** A re-read shared by the requests of one burst; `doneAt` is unset while it is out. */
-    private reread: { readonly survey: Promise<Survey | undefined>; doneAt?: number } | undefined;
+    /** A re-read shared by the requests of one burst. It is as old as its question: what the answer
+     * says was true somewhere in between. */
+    private reread: { readonly survey: Promise<Survey | undefined>; readonly askedAt: number } | undefined;
 
     constructor(private readonly deps: RestoreQueueDeps) {
         this.reserved = new Set(deps.mapping.slots());
@@ -125,10 +126,11 @@ export class RestoreQueue {
             if (Date.now() - this.plannedAt < PLAN_FRESH_MS) {
                 return entry;
             }
-            const attach = this.stillWanted(entry, await this.current(foreignQueued));
+            const survey = await this.current(foreignQueued);
             if (tabs.isOnScreen(entry.slot)) {
                 continue; // its pty reconnected by itself while the remote was asked
             }
+            const attach = this.stillWanted(entry, survey);
             if (attach !== undefined) {
                 return attach;
             }
@@ -154,14 +156,10 @@ export class RestoreQueue {
 
     /** The remote as it is now, at most {@link PLAN_FRESH_MS} old. */
     private current(withClients: boolean): Promise<Survey | undefined> {
-        const shared = this.reread;
-        if (shared !== undefined && (shared.doneAt === undefined || Date.now() - shared.doneAt < PLAN_FRESH_MS)) {
-            return shared.survey;
+        if (this.reread === undefined || Date.now() - this.reread.askedAt >= PLAN_FRESH_MS) {
+            this.reread = { survey: this.deps.surveyor.read(withClients), askedAt: Date.now() };
         }
-        const reread: NonNullable<typeof this.reread> = { survey: this.deps.surveyor.read(withClients) };
-        this.reread = reread;
-        void reread.survey.then(() => { reread.doneAt = Date.now(); });
-        return reread.survey;
+        return this.reread.survey;
     }
 
     /**
@@ -177,13 +175,16 @@ export class RestoreQueue {
         const { mapping, surveyor, onHeldElsewhere, onUnanswered, log } = this.deps;
         const { slot } = entry;
         if (survey === undefined) {
-            if (!entry.foreign) {
+            if (!entry.takeOver) {
                 // Our own: the plan stands. The one attach with no answered command right before it,
                 // which would have restored a lost socket (`socketRecovery.ts`): accepted, as holding
                 // it back would delay the tabs of every bad link.
                 return entry;
             }
-            mapping.delete(slot); // no evidence that its client is still abandoned, so no `-D`
+            // Its client may be somebody else's by now, or no longer be abandoned: no `-D`.
+            if (entry.foreign) {
+                mapping.delete(slot);
+            }
             onUnanswered();
             log.trace(`tmux terminals: slot ${slot} not taken over — the remote did not answer`);
             return undefined;

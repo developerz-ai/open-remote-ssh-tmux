@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { DeadlineError } from '../../src/common/deadline';
 import { SLOT_MAPPING_STATE_KEY } from '../../src/tmux/terminalProvider';
 import {
-    deferred, FakeRemote, flush, ME, name, optionsOf, OTHER, PROCESS_EXIT, targetSession, terminalOn, USER_CLOSE,
+    deferred, FakeRemote, flush, isKill, ME, name, optionsOf, OTHER, PROCESS_EXIT, targetSession, terminalOn, USER_CLOSE,
     useVirtualTime, wait, windowOn,
 } from './providerHarness';
 
@@ -22,7 +22,7 @@ describe('a session whose tab the user closed stays closed', () => {
         const init = provider.initialize();
         await provider.initialized;
         const landed = deferred<void>();
-        remote.intercept = command => command.includes('kill-session') ? landed.promise : undefined;
+        remote.intercept = command => isKill(command) ? landed.promise : undefined;
 
         close(show(terminalOn(name(0))), USER_CLOSE);
         const next = optionsOf(await provider.provideTerminalProfile());
@@ -283,6 +283,21 @@ describe('a session another machine is using is left alone', () => {
 });
 
 describe('a remote that did not answer is asked again', () => {
+    it('about a session another window was only just opening, and never did', async () => {
+        const remote = new FakeRemote();
+        remote.add(name(0), { owner: OTHER, created: remote.now });
+        const { provider, opened } = windowOn(remote);
+        const pass = provider.initialize({ awaitRevive: false });
+        await wait(1000);
+        remote.intercept = () => { throw new Error('(SSH) Channel open failure: open failed'); };
+        await pass;
+        remote.intercept = () => undefined;
+        expect(opened).toEqual([]);
+
+        await wait(20_000);
+        expect(opened.map(targetSession)).toEqual([name(0)]);
+    });
+
     it('sends a kill again that one refused channel swallowed, without waiting for a reconnect', async () => {
         const remote = new FakeRemote();
         const { close, newTerminal, opened } = windowOn(remote);
@@ -483,7 +498,7 @@ describe('a late revive, answered from a plan that is seconds old', () => {
 
     it('still gives this window its own session back when the remote does not answer', async () => {
         const remote = new FakeRemote();
-        remote.add(name(0), { owner: ME, clients: [remote.now] });
+        remote.add(name(0), { owner: ME });
         const { provider } = windowOn(remote, [0]);
         const init = provider.initialize();
         await provider.initialized;
@@ -494,7 +509,75 @@ describe('a late revive, answered from a plan that is seconds old', () => {
         await init;
 
         expect(targetSession(revived)).toBe(name(0));
-        expect(revived.shellArgs).toContain('-D');
+    });
+
+    it('evicts the client on its own session only once the remote says that it still may', async () => {
+        const remote = new FakeRemote();
+        remote.add(name(0), { owner: ME, clients: [remote.now] });
+        const { provider, opened } = windowOn(remote, [0]);
+        void provider.initialize();
+        await provider.initialized;
+        await wait(5000);
+        remote.intercept = () => { throw new DeadlineError('tmux command', 8000); };
+
+        // For all this window knows, another machine has taken the session over by now.
+        expect(optionsOf(await provider.provideTerminalProfile())).toEqual({});
+        await wait(1000);
+        expect(opened).toEqual([]);
+
+        remote.intercept = () => undefined;
+        await wait(60_000);
+        expect(opened.map(targetSession)).toEqual([name(0)]);
+        expect(opened[0].shellArgs).toContain('-D');
+    });
+
+    it('does not take a slow answer for a fresh one', async () => {
+        const remote = new FakeRemote();
+        [0, 1].forEach(slot => remote.add(name(slot), { owner: ME }));
+        let slow = false;
+        const { provider } = windowOn(remote, [0, 1], {
+            rawExec: async command => {
+                const result = await remote.exec(command);
+                await wait(slow ? 3000 : 0);
+                return result;
+            },
+        });
+        void provider.initialize();
+        await provider.initialized;
+        await wait(5000);
+        slow = true;
+        const first = provider.provideTerminalProfile();
+        await wait(1000);
+        Object.assign(remote.sessions.get(name(1))!, { owner: OTHER, clients: [remote.now] }); // the list left before that
+
+        expect(targetSession(optionsOf(await first))).toBe(name(0));
+        expect(targetSession(optionsOf(await provider.provideTerminalProfile()))).toBe(name(2));
+    });
+
+    it('keeps the slot of a tab that came back during that read, whatever the read says', async () => {
+        const remote = new FakeRemote();
+        const session = remote.add(name(0), { owner: ME });
+        let comesBack = false;
+        const { provider, show } = windowOn(remote, [0], {
+            rawExec: async command => {
+                if (!comesBack || !command.includes('list-sessions')) {
+                    return remote.exec(command);
+                }
+                comesBack = false;
+                remote.sessions.delete(name(0));
+                const result = await remote.exec(command);
+                remote.sessions.set(name(0), session);
+                show(terminalOn(name(0)));
+                return result;
+            },
+        });
+        void provider.initialize();
+        await provider.initialized;
+        await wait(5000);
+        comesBack = true;
+        await provider.provideTerminalProfile();
+
+        expect(provider.mappedSlots()).toContain(0);
     });
 });
 

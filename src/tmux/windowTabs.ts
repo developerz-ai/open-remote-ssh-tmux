@@ -119,16 +119,18 @@ export class WindowTabs {
      * that is on screen already — two tmux clients on one session.
      *
      * Only terminals whose arguments name one of *this* workspace's sessions count, so a
-     * plain shell or another workspace's terminal never reserves a slot.
+     * plain shell or another workspace's terminal never reserves a slot. A second one on the same
+     * session is a duplicate like any other ({@link place}).
      */
     absorbWindow(): void {
         for (const terminal of this.deps.listTerminals()) {
             const slot = this.slotNamedBy(terminal);
-            if (slot === undefined || this.open.has(slot) || discarded.has(terminal)) {
+            if (slot === undefined || this.isSettled(terminal)) {
                 continue;
             }
-            this.record(terminal, slot);
-            this.deps.log.trace(`tmux terminal: slot ${slot} already revived by VS Code — leaving it alone`);
+            if (this.place(terminal, slot)) {
+                this.deps.log.trace(`tmux terminal: slot ${slot} already revived by VS Code — leaving it alone`);
+            }
         }
     }
 

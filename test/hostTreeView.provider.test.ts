@@ -211,6 +211,13 @@ describe('refresh', () => {
         expect(changed).toHaveBeenCalledTimes(3);
     });
 
+    // The watcher takes a glob. A raw `config[1]` watches `config1`, and never the file itself.
+    it('watches a file by its name, not by the pattern the name happens to be', () => {
+        configOverrides.set('remote.SSH.configFile', '/home/me/ssh{a}[work]');
+        setUp([]);
+        expect(ui.watchers[0].pattern.pattern).toBe('ssh[{]a[}][[]work[]]');
+    });
+
     it('watches the new file when the setting changes, and nothing after dispose', () => {
         const { provider, changed } = setUp([]);
         ui.configured.fire({ affectsConfiguration: () => false });

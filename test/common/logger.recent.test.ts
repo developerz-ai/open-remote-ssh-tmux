@@ -112,6 +112,13 @@ describe('Log.recent', () => {
             expect(inspect(log.recent(), { showHidden: true })).not.toContain('secret');
         });
 
+        it('keeps no name that is not a string: an object there could carry anything', () => {
+            const log = new Log('test');
+            log.error('failed', Object.assign(new Error('x'), { name: { path: 'secret' } }));
+
+            expect(log.recent()[0].error).toEqual({ name: 'Error' });
+        });
+
         it('leaves out a code that is not a string (ssh2 uses numbers)', () => {
             const log = new Log('test');
             log.error('failed', Object.assign(new Error('x'), { code: 2 }));

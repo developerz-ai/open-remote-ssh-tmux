@@ -120,14 +120,16 @@ function applySettingsAction(action: SettingsChangeAction, next: TmuxSettings, r
  * current folder's identity. Turned back on meanwhile → the new layer owns both; do neither.
  */
 async function cleanUpAfterTurnOff(dropped: TmuxSessionContext | undefined, reactions: TmuxLayerReactions): Promise<void> {
+    // The setting, not whether something is wired: turned back on, a host without tmux wires nothing.
+    const stillOff = (): boolean => reactions.readSettings().enabled === 'off';
     await reactions.controller.idle();
-    if (reactions.controller.wired) {
+    if (!stillOff()) {
         return;
     }
     reactions.clearDefaultProfile();
     const identity = dropped ?? await reactions.currentIdentity();
     if (identity) {
-        await reactions.offerCleanup(identity, () => !reactions.controller.wired);
+        await reactions.offerCleanup(identity, stillOff);
     }
 }
 

@@ -14,6 +14,12 @@ class Channel {
     on(_event: 'close', listener: () => void): void {
         this.closing.push(listener);
     }
+    /** Which of its two outputs somebody reads: ssh2 reports the close of a channel only then. */
+    readonly read = new Set<string>();
+    readonly stderr = { resume: (): void => void this.read.add('stderr') };
+    resume(): void {
+        this.read.add('stdout');
+    }
     end(data: string): void {
         this.ended.push(data);
         this.close();
@@ -185,6 +191,20 @@ describe('ChannelQueue: a command that was given up is never sent', () => {
         expect(seen.started).toEqual(['long']);
     });
 
+    // The first one's caller gives the second one up as soon as it hears that the connection is gone.
+    it('and answers once, also when a command is withdrawn while the queue closes', async () => {
+        const { queue, run } = server(1);
+        run('long', Infinity);
+        const over = new AbortController();
+        run('first').mockImplementation(() => over.abort());
+        const second = run('second', 50, { signal: over.signal });
+
+        queue.close(new Error('SSH connection is closed'));
+
+        expect(second).toHaveBeenCalledTimes(1);
+        await pass(60_000);
+    });
+
     it('by a caller that never says so, after the longest wait', async () => {
         const { seen, run, channels } = server(1);
         run('long', Infinity);
@@ -225,12 +245,31 @@ describe('ChannelQueue: a command that was given up is never sent', () => {
         answers[1](undefined, granted);
         expect(kill).toHaveBeenCalledTimes(1);
         expect(kill).toHaveBeenCalledWith(expect.any(Error), undefined);
+        expect([...granted.read].sort(), 'read by nobody, it never ends').toEqual(['stderr', 'stdout']);
 
         const next = vi.fn((answer: (err: Error, channel: Channel) => void) => answer(refusal(), undefined as never));
         queue.open(next, vi.fn());
         granted.close();
         expect(next).toHaveBeenCalledTimes(2);
         queue.close(new Error('closed'));
+    });
+
+    it('one that fails after it was withdrawn answers nobody twice, and the next one gets its turn', async () => {
+        const queue = new ChannelQueue<Channel>();
+        const answers: Array<(err: Error | undefined, channel: Channel) => void> = [];
+        const over = new AbortController();
+        const kill = vi.fn();
+        queue.open(answer => void answers.push(answer), kill, { signal: over.signal });
+        answers[0](refusal(), undefined as never);
+        const next = vi.fn();
+        queue.open(answer => answer(undefined, new Channel('next', () => undefined)), next);
+        await pass(25);
+        over.abort();
+
+        answers[1](new Error('connection reset'), undefined as never);
+
+        expect(kill).toHaveBeenCalledTimes(1);
+        expect(next).toHaveBeenCalledWith(undefined, expect.any(Channel));
     });
 });
 

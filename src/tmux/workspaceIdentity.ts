@@ -7,7 +7,7 @@ import SSHConfiguration, { type HostConfiguration } from '../ssh/sshConfig';
 import SSHDestination from '../ssh/sshDestination';
 import type { WorkspaceIdentity } from './sessionReaper';
 import type { TmuxSessionContext } from './terminalProvider';
-import { canonicalHostKey, canonicalWorkspaceKey } from './tmuxSession';
+import { canonicalHostKey, canonicalWorkspaceKey, type SshTarget } from './tmuxSession';
 
 // Which (host, workspace) this window's sessions are named by: from the open folder's authority
 // and the user's SSH config to the identity `tmuxSession.ts` hashes.
@@ -54,12 +54,19 @@ export function deriveTmuxSessionContext(folder: RemoteFolderUri | undefined): {
 /** The user's SSH config, as far as naming sessions needs it. */
 type NamingConfig = Pick<SSHConfiguration, 'getHostConfiguration' | 'getFormerNamingConfigurations'>;
 
+/** Who and where the window's connection goes, as it was read when dialling: the resolver.
+ * `undefined` before the first connect. */
+export interface ConnectedTo {
+    getTarget(): SshTarget | undefined;
+}
+
 /** Stands in for a config that cannot be read. */
 const NO_CONFIG: NamingConfig = { getHostConfiguration: () => ({}), getFormerNamingConfigurations: () => [{}] };
 
 /**
  * The provider's session context for `folder` (`deriveTmuxSessionContext`) opened through
- * `dest`: the canonical identity — the target the resolver dials (`resolveTarget`) and the
+ * `dest`: the canonical identity — the `target` the window is connected to, or before that the
+ * one the resolver would dial (`resolveTarget`; it may run the config's commands) — and the
  * folder's normalised path — the folder path as typed for the cwd, and the identities older
  * versions named the same sessions by, which are adopted.
  */
@@ -68,8 +75,8 @@ export function sessionIdentity(
     dest: SSHDestination,
     sshconfig: NamingConfig,
     localUser: () => string,
+    target: SshTarget = resolveTarget(dest, sshconfig, localUser),
 ): TmuxSessionContext {
-    const target = resolveTarget(dest, sshconfig, localUser);
     const hostKey = canonicalHostKey(target);
     const workspaceKey = canonicalWorkspaceKey(folder.workspaceKey);
     // From 1.3 on: the target as those versions read it. Before: the alias and the path, as typed.
@@ -103,15 +110,18 @@ function formerHostKey(dest: SSHDestination, former: HostConfiguration, hostName
 }
 
 /**
- * Live session identity for the current window, from the first workspace folder's URI and
- * the user's SSH config. `undefined` when there is no resolved remote SSH workspace folder (a
+ * Live session identity for the current window, from the first workspace folder's URI, the
+ * `target` it is connected to and the user's SSH config (the names of older versions). `undefined` when there is no resolved remote SSH workspace folder (a
  * local window, an empty remote window, or a non-`ssh-remote` folder). Shared by the
  * terminal-layer wiring and the kill command so both name this workspace's sessions
  * identically. An unreadable SSH config degrades to the destination as typed (the resolver
  * could not have connected through it either).
  */
-export async function currentTmuxIdentity(log: { trace(message: string): void }): Promise<TmuxSessionContext | undefined> {
-    return identityOf(vscode.workspace.workspaceFolders?.[0]?.uri, log);
+export async function currentTmuxIdentity(
+    log: { trace(message: string): void },
+    target?: SshTarget,
+): Promise<TmuxSessionContext | undefined> {
+    return identityOf(vscode.workspace.workspaceFolders?.[0]?.uri, log, target);
 }
 
 /**
@@ -119,12 +129,20 @@ export async function currentTmuxIdentity(log: { trace(message: string): void })
  * canonical one, then the older ones it would adopt. For a window with no folder open, whose
  * terminals are other folders'.
  */
-export async function currentHostKeys(authority: string, log: { trace(message: string): void }): Promise<string[]> {
-    const identity = await identityOf({ scheme: 'vscode-remote', authority, path: '/' }, log);
+export async function currentHostKeys(
+    authority: string,
+    log: { trace(message: string): void },
+    target?: SshTarget,
+): Promise<string[]> {
+    const identity = await identityOf({ scheme: 'vscode-remote', authority, path: '/' }, log, target);
     return identity ? workspaceIdentities(identity).map(({ hostKey }) => hostKey) : [];
 }
 
-async function identityOf(folder: RemoteFolderUri | undefined, log: { trace(message: string): void }): Promise<TmuxSessionContext | undefined> {
+async function identityOf(
+    folder: RemoteFolderUri | undefined,
+    log: { trace(message: string): void },
+    target: SshTarget | undefined,
+): Promise<TmuxSessionContext | undefined> {
     const legacy = deriveTmuxSessionContext(folder);
     if (!folder || !legacy) {
         return undefined;
@@ -134,7 +152,7 @@ async function identityOf(folder: RemoteFolderUri | undefined, log: { trace(mess
         log.trace(`Persistent terminals: could not read the SSH config for the session identity: ${errorText(err)}`);
         return NO_CONFIG;
     });
-    return sessionIdentity(legacy, dest, sshconfig, localUserName);
+    return sessionIdentity(legacy, dest, sshconfig, localUserName, target);
 }
 
 /** The local account name, the SSH user of last resort (as in the resolver). */

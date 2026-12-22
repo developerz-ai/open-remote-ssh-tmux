@@ -5,15 +5,20 @@ import { sessionSlot } from './tmuxSession';
 /** globalState key: the terminal the next window to open its folder is to bring to the front. */
 export const FOCUS_REQUEST_STATE_KEY = 'tmux.focusRequest.v1';
 
-/** Long enough for a window to open and connect. Short, because a window that already had the
- * folder open takes no request: it must not jump to that terminal when it is reloaded later. */
+/** Long enough for a window to open and connect. Short, because one that is not taken must not
+ * make a window jump to that terminal much later. */
 export const FOCUS_REQUEST_MAX_AGE_MS = 60 * 1000;
+
+/** How long after a window got the focus it looks for a request: VS Code hands what one window
+ * stored to the others about 100 ms later, and they may have the focus by then. */
+export const FOCUS_REQUEST_LAG_MS = 500;
 
 /**
  * "Go to Running Terminal..." on a terminal of another folder: the window it is picked in leaves
- * word, and the window that opens that folder picks it up. Kept in globalState, which every
- * window of this machine shares, so a request is only ever taken by a window whose folder the
- * terminal belongs to, and only once.
+ * word, and the window that opens that folder, or has it open and gets the focus, picks it up.
+ * Kept in globalState, which every window of this machine shares, so a request is only ever taken
+ * by a window whose folder the terminal belongs to, and only once. Stored as the time it was made
+ * by session, the latest last.
  */
 export class FocusRequests {
     constructor(
@@ -23,26 +28,31 @@ export class FocusRequests {
     }
 
     async save(session: string): Promise<void> {
-        await this.state.update(FOCUS_REQUEST_STATE_KEY, { session, at: this.now() });
+        const others = this.fresh().filter(([other]) => other !== session);
+        await this.state.update(FOCUS_REQUEST_STATE_KEY, Object.fromEntries([...others, [session, this.now()]]));
     }
 
-    /** The session asked for, if it is one of `identities`' and the request is fresh. A request
-     * taken, or too old for anyone, is dropped. */
+    /** The session of `identities` asked for last, if that was within the minute. What was asked of
+     * this folder before it is dropped with it, and so is anything too old. */
     async take(identities: readonly WorkspaceIdentity[]): Promise<string | undefined> {
         const stored = this.state.get<unknown>(FOCUS_REQUEST_STATE_KEY);
         if (stored === undefined) {
             return undefined;
         }
-        const { session, at } = (stored ?? {}) as { session?: unknown; at?: unknown };
-        const age = typeof at === 'number' ? this.now() - at : NaN;
-        if (typeof session !== 'string' || !(age >= 0 && age <= FOCUS_REQUEST_MAX_AGE_MS)) {
-            await this.state.update(FOCUS_REQUEST_STATE_KEY, undefined);
-            return undefined;
+        const fresh = this.fresh();
+        const isMine = ([session]: [string, number]): boolean =>
+            identities.some(({ hostKey, workspaceKey }) => sessionSlot(session, hostKey, workspaceKey) !== undefined);
+        const others = fresh.filter(request => !isMine(request));
+        if (others.length === 0 || others.length < Object.keys(stored ?? {}).length) {
+            await this.state.update(FOCUS_REQUEST_STATE_KEY, others.length > 0 ? Object.fromEntries(others) : undefined);
         }
-        if (!identities.some(({ hostKey, workspaceKey }) => sessionSlot(session, hostKey, workspaceKey) !== undefined)) {
-            return undefined; // another window's
-        }
-        await this.state.update(FOCUS_REQUEST_STATE_KEY, undefined);
-        return session;
+        return fresh.filter(isMine).at(-1)?.[0];
+    }
+
+    /** The stored requests still worth anything, whatever else may be there. */
+    private fresh(): [string, number][] {
+        const now = this.now();
+        return Object.entries(this.state.get<object>(FOCUS_REQUEST_STATE_KEY) ?? {})
+            .filter((entry): entry is [string, number] => typeof entry[1] === 'number' && entry[1] <= now && now - entry[1] <= FOCUS_REQUEST_MAX_AGE_MS);
     }
 }

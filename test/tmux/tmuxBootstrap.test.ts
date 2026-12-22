@@ -1,5 +1,7 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -23,7 +25,7 @@ beforeAll(async () => {
 });
 
 /** A remote whose probe printed `stdout`, between the marks that say it ran to its end. */
-const execWith = (stdout: string) => vi.fn(async () => ({ stdout: `\n__out\n${stdout}\n__rc=0\n`, stderr: '' }));
+const execWith = (stdout: string) => vi.fn(async () => ({ stdout: `\n__out 42\n${stdout}\n__rc=0 42\n`, stderr: '' }));
 
 describe('probeTmux — available', () => {
     it('parses a found tmux (command -v path + version line) as available with its path', async () => {
@@ -110,6 +112,35 @@ describe.skipIf(process.platform === 'win32')('probeTmux: the command itself', (
         expect(await probeTmux(execWith('/usr/bin/tmux\ntmux 3.4\n'))).not.toHaveProperty('tmpdir');
     });
 
+    // Tools that give every job a TMUX_TMPDIR of its own leave dozens of servers. Asked one after
+    // the other on a busy host they used up the probe's deadline: no persistent terminals at all.
+    // The clock is a fake one that moves a second whenever it is read.
+    it.skipIf(process.platform !== 'linux')('gives up on other servers after two seconds, and tmux is available all the same', async () => {
+        const path = fakeTmux('bin', '3.4');
+        writeFileSync(path, `#!/bin/sh\n[ "$1" = -V ] && echo 'tmux 3.4' || echo asked >> '${root}/asked'\n`);
+        for (const tool of ['sort', 'timeout', 'cat']) {
+            symlinkSync((process.env.PATH ?? '').split(delimiter).map(dir => join(dir, tool)).find(existsSync)!, join(root, 'bin', tool));
+        }
+        const script = (name: string, body: string): void => {
+            rmSync(join(root, 'bin', name), { force: true });
+            writeFileSync(join(root, 'bin', name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+        };
+        const sockets = Array.from({ length: 3 }, (_, i) => join(root, String(i), `tmux-${process.getuid!()}`, 'default'));
+        const servers = sockets.map(socket => {
+            mkdirSync(join(socket, '..'), { recursive: true });
+            return createServer().listen(socket);
+        });
+        await Promise.all(servers.map(server => server.listening || once(server, 'listening')));
+        script('awk', `printf '%s\\n' ${sockets.join(' ')}`); // what it finds in /proc/net/unix
+        script('date', `n=$(cat '${root}/clock' 2>/dev/null); echo $((n+1)) > '${root}/clock'; cat '${root}/clock'`);
+        try {
+            expect(await probe()).toEqual({ available: true, version: '3.4', path, tmpdir: root, otherServer: 'ignored' });
+            expect(readFileSync(join(root, 'asked'), 'utf8').trim().split('\n')).toHaveLength(1);
+        } finally {
+            servers.forEach(server => server.close());
+        }
+    }, 20_000); // many small processes: slow on a busy machine
+
     it('is not misled by what the login shell prints', async () => {
         const path = fakeTmux('bin', '3.4');
         const noise = `printf 'tmux is installed here, try it\\n/etc/motd\\nno newline'; `;
@@ -175,7 +206,7 @@ describe('probeTmux — not installed', () => {
     // "Not installed" is an answer; this is the lack of one. It matters: after `not-installed`
     // the layer stays off, after `unreachable` it is tried again on the next connect.
     it.each([
-        ['a connection that dropped half-way', '\n__out\n/usr/bin/tmux\ntmux 3.'],
+        ['a connection that dropped half-way', '\n__out 42\n/usr/bin/tmux\ntmux 3.'],
         ['a login shell that cannot run it', 'sh: Command not found.\n'],
         ['nothing at all', ''],
     ])('does not take %s for "not installed"', async (_what, stdout) => {

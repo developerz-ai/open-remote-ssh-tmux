@@ -115,6 +115,10 @@ describe('isOurSession', () => {
         expect(isOurSession(`code-${HASH_PROJ}-007`)).toBe(false);
         expect(isOurSession(`code-${HASH_PROJ}-00`)).toBe(false);
     });
+
+    it('rejects a slot no number can hold', () => {
+        expect(isOurSession(`code-${HASH_PROJ}-99999999999999999999`)).toBe(false);
+    });
 });
 
 describe('canonicalHostKey / canonicalWorkspaceKey (05: one identity per real target)', () => {

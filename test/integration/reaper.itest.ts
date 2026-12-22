@@ -97,15 +97,20 @@ describeRig('SessionReaper (real tmux)', target => {
         expect((await rig.sessionNames()).sort()).toEqual(['dev', 'main', 'dead-but-foreign', ATTACHED, LIVE_DETACHED].sort());
     });
 
-    it('a kill can be limited to what its caller still owns', async () => {
+    it('a kill can be limited to what its caller still owns, and to the very sessions it means', async () => {
         const [mine, theirs] = ['0123abcd-89ef4567', '99999999-88888888'];
         for (const [name, owner] of [[LIVE_DETACHED, mine], [ATTACHED, mine], [SIBLING, theirs]]) {
             expect((await rig.tmux('set-option', '-t', `=${name}:`, '@orst_owner', owner)).code).toBe(0);
         }
         const names = [LIVE_DETACHED, ATTACHED, SIBLING, CORPSE, sessionName(HOST, WS, 9)];
-        const kill = async (opts: Parameters<typeof buildKillSessions>[1]) =>
-            parseKillSessions((await rig.exec(buildKillSessions(names, opts))).stdout, names.length);
+        const listed = new Map(parseListSessions((await rig.exec(buildListSessions())).stdout).map(session => [session.name, session.createdEpoch]));
+        const kill = async (opts: Parameters<typeof buildKillSessions>[1], age = 0) => {
+            const targets = names.map(name => ({ name, created: (listed.get(name) ?? 1) - age }));
+            return parseKillSessions((await rig.exec(buildKillSessions(targets, opts))).stdout, names.length);
+        };
 
+        // A newer session by each of these names is not the one that was meant.
+        expect(await kill({}, 1)).toEqual(['spared', 'spared', 'spared', 'spared', 'gone']);
         expect(await kill({ onlyOwner: mine, spareAttached: true })).toEqual(['gone', 'spared', 'spared', 'spared', 'gone']);
         expect(await kill({ onlyOwner: mine })).toEqual(['gone', 'gone', 'spared', 'spared', 'gone']);
         expect((await rig.sessionNames()).sort()).toEqual(['dev', 'main', 'dead-but-foreign', SIBLING, CORPSE].sort());

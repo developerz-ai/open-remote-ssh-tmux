@@ -1,6 +1,6 @@
 import { escapeShellArg } from '../common/shellQuote';
 import { CLOSED_OPTION, OWNER_OPTION, parseClosedMarker, type CloseMarker } from './sessionOptions';
-import { RESTORE_SOCKET } from './socketRecovery';
+import { REACH_SERVER } from './socketRecovery';
 import { BOOT_TAG, classifyTmuxFailure, NOW_TAG, taggedEpoch, toNonNegativeInt } from './tmuxAnswers';
 import { TMUX_BIN } from './tmuxSyntax';
 
@@ -54,7 +54,7 @@ export interface TmuxSession {
  * `list-panes -a` reports each (`__pane <dead> <session>`). `#{session_windows}` can never
  * fall to 0 on a live session (tmux destroys it with its last window) and says nothing here.
  *
- * It starts by restoring a lost server socket ({@link RESTORE_SOCKET}); without that, a server
+ * It starts by restoring a lost server socket ({@link REACH_SERVER}); without that, a server
  * whose socket file was deleted reads as "no server", i.e. as no sessions at all.
  *
  * The rows are preceded by the remote's clock (`__now <epoch>`, as in
@@ -80,7 +80,7 @@ export interface TmuxSession {
  */
 export function buildListSessions(tmuxPath = TMUX_BIN): string {
     const next = escapeShellArg(';');
-    return `${RESTORE_SOCKET}; printf '${NOW_TAG} %s\\n' "$(date +%s)"; awk '/^btime /{print "${BOOT_TAG} " $2}' /proc/stat 2>/dev/null; `
+    return `${REACH_SERVER}; printf '${NOW_TAG} %s\\n' "$(date +%s)"; awk '/^btime /{print "${BOOT_TAG} " $2}' /proc/stat 2>/dev/null; `
         + `${escapeShellArg(tmuxPath)} list-windows -a -F ${escapeShellArg(`${WINDOW_TAG} #{window_activity} #{session_name}`)} `
         + `${next} list-panes -a -F ${escapeShellArg(`${PANE_TAG} #{pane_dead} #{session_name}`)} `
         + `${next} list-sessions -F `

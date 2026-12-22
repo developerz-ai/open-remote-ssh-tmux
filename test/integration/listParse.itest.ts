@@ -82,7 +82,7 @@ describeRig('list-sessions parsing (real tmux, every login shell)', target => {
             const cwd = `${await rig.ok('printf %s "$HOME"')}/claim/${folder}`;
             await rig.ok(`mkdir -p ${escapeShellArg(cwd)}`);
 
-            const claim = await rig.exec(buildClaimSessionCommand(OURS, cwd, { tmuxPath: RIG_TMUX, tmuxVersion: target.version }));
+            const claim = await rig.exec(buildClaimSessionCommand(OURS, cwd, { tmuxPath: RIG_TMUX, tmuxVersion: target.version, owner: '0123abcd-89ef4567' }));
 
             expect(claim).toMatchObject({ code: 0, stderr: '' });
             const created = await rig.tmux('display-message', '-p', '-t', `=${OURS}:`, '#{session_created}');

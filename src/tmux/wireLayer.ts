@@ -7,6 +7,7 @@ import { resolveClientId } from './clientIdentity';
 import type { DefaultProfileWriter } from './defaultProfile';
 import { decideTmuxWiring } from './enablement';
 import { FallbackTerminalProvider } from './fallbackTerminalProvider';
+import { FOCUS_REQUEST_LAG_MS } from './focusRequest';
 import type { TmuxTerminalLayer, WireAttempt } from './layerController';
 import { offerHandOff } from './notifications';
 import type { TerminalProfileRegistration } from './profileRegistration';
@@ -16,11 +17,11 @@ import type { TmuxUnavailableReason } from './tmuxBootstrap';
 import { buildCloseWatchCommand } from './tmuxSession';
 import { tmuxExec, type TmuxRemote } from './tmuxExec';
 import { readTmuxSettings } from './tmuxSettings';
-import { currentTmuxIdentity, workspaceIdentities } from './workspaceIdentity';
+import { currentTmuxIdentity, workspaceIdentities, type ConnectedTo } from './workspaceIdentity';
 
 /** What a wiring attempt works with. One set per window, shared by every attempt. */
 export interface WireDeps {
-    readonly remote: TmuxRemote;
+    readonly remote: TmuxRemote & ConnectedTo;
     readonly workspaceState: vscode.Memento;
     readonly profileRegistration: TerminalProfileRegistration;
     readonly defaultProfile: DefaultProfileWriter;
@@ -77,16 +78,15 @@ export async function wireTmuxTerminalLayer(deps: WireDeps, attempt: WireAttempt
         // Read the remote.SSH.tmux.* settings up front. `enabled` is read BEFORE the
         // capability probe so an explicit `'on'` ("require tmux") can surface a
         // user-visible error when the remote can't provide tmux, instead of silently
-        // skipping like `'auto'` does — see decideTmuxWiring. A live change (scrollback,
-        // hand-off) while this attempt is in flight is held by the controller and applied
-        // to the layer when it lands; turning the feature off makes this attempt stale.
-        const settings = readTmuxSettings();
+        // skipping like `'auto'` does — see decideTmuxWiring. Turning the feature off while
+        // this attempt is in flight makes it stale.
+        const { enabled } = readTmuxSettings();
 
         // Decide whether to wire from (enabled setting × tmux availability). `'off'` → skip;
         // unavailable under `'on'` → user error; unavailable under `'auto'` → silent skip;
         // available (and not `'off'`) → wire.
         const capability = remote.getTmuxCapability();
-        const decision = decideTmuxWiring(settings.enabled, capability);
+        const decision = decideTmuxWiring(enabled, capability);
         if (decision === 'retry') {
             // Transient: the probe could not reach the remote in time. Not wiring returns
             // undefined, so the controller re-wires on the next resolve (which probes
@@ -121,7 +121,7 @@ export async function wireTmuxTerminalLayer(deps: WireDeps, attempt: WireAttempt
 
         // Session identity (canonical host + workspace, plus the legacy one to adopt from) —
         // shared with the kill command so both name this workspace's sessions identically.
-        const identity = await currentTmuxIdentity(log);
+        const identity = await currentTmuxIdentity(log, remote.getTarget());
         if (!attempt.stillCurrent()) {
             // Switched off or rewired while the SSH config was read: register nothing — a
             // stale provider registered now would replace the newer layer's.
@@ -148,6 +148,10 @@ export async function wireTmuxTerminalLayer(deps: WireDeps, attempt: WireAttempt
         // nonce (never the raw machineId), tagged onto every session it attaches.
         const clientId = resolveClientId(vscode.env.machineId, deps.workspaceState);
 
+        // Read here, not with `enabled`: the restore below goes by them. A later change is held by
+        // the controller and applied to the layer when it lands.
+        const { historyLimit, handOff } = readTmuxSettings();
+
         const provider = new TmuxTerminalProvider({
             ctx: identity,
             exec,
@@ -173,9 +177,9 @@ export async function wireTmuxTerminalLayer(deps: WireDeps, attempt: WireAttempt
             tmuxVersion: capability.version,
             // Scrollback lines for new sessions (remote.SSH.tmux.historyLimit); the
             // provider caps its `new-session` history buffer to this.
-            historyLimit: settings.historyLimit,
+            historyLimit,
             clientId,
-            handOff: settings.handOff,
+            handOff,
             offerTakeOver: offerHandOff,
         });
         terminalProvider = provider;
@@ -215,13 +219,21 @@ export async function wireTmuxTerminalLayer(deps: WireDeps, attempt: WireAttempt
         // connection drop instead, so another machine can take the sessions at once rather
         // than wait out VS Code's 3 h pty grace. One per connection: a reconnect starts its own,
         // on the tmux it found. It belongs to the connection and outlives this layer.
-        const watchThisConnection = (): void => {
-            const tmux = remote.getTmuxCapability();
-            watchClose(buildCloseWatchCommand(clientId, tmux?.path, tmux?.tmpdir));
+        //
+        // It also withdraws the marks of the last close, so it waits until the look at what
+        // changed meanwhile has read them.
+        const watchThisConnection = (look: AwayLook | undefined): void => {
+            const start = (): void => {
+                const tmux = remote.getTmuxCapability();
+                watchClose(buildCloseWatchCommand(clientId, tmux?.path, tmux?.tmpdir));
+            };
+            if (look) {
+                void look.answered.then(start);
+            } else {
+                start();
+            }
         };
-        // Before the restore, which clears the marks saying that this window is closed: the new watch
-        // ends the one of the connection before, which could otherwise set them again.
-        watchThisConnection();
+        watchThisConnection(away);
 
         // Initialize the provider (adopt legacy-named sessions, restore + adopt sessions
         // from previous clients).
@@ -242,9 +254,22 @@ export async function wireTmuxTerminalLayer(deps: WireDeps, attempt: WireAttempt
 
         // The restore is under way, so a terminal still on its way back is known to be coming and
         // shown when it arrives. What becomes of the request is nobody's concern any more.
-        deps.takeFocusRequest(identities)
-            .then(async session => session === undefined ? undefined : provider.goTo(session))
-            .catch((err: unknown) => log.trace(`Could not bring the requested terminal to the front: ${errorText(err)}`));
+        const showRequested = (): void => {
+            deps.takeFocusRequest(identities)
+                .then(async session => session === undefined ? undefined : provider.goTo(session))
+                .catch((err: unknown) => log.trace(`Could not bring the requested terminal to the front: ${errorText(err)}`));
+        };
+        showRequested();
+        // The terminal may also be picked elsewhere while this window is open: then VS Code brings
+        // the window to the front, and the rest is up to us.
+        let focused: ReturnType<typeof setTimeout> | undefined;
+        wired.push({ dispose: () => clearTimeout(focused) });
+        wired.push(vscode.window.onDidChangeWindowState(state => {
+            if (state.focused) {
+                clearTimeout(focused);
+                focused = setTimeout(showRequested, FOCUS_REQUEST_LAG_MS);
+            }
+        }));
 
         // Make tmux the default so a plain "New Terminal" already lands on it — the whole
         // point of "invisible UX" (tmux-approach.md:33: "the default terminal on a resolved
@@ -279,13 +304,26 @@ export async function wireTmuxTerminalLayer(deps: WireDeps, attempt: WireAttempt
 
         return {
             identity,
+            stillFits: () => {
+                const now = remote.getTmuxCapability();
+                if (now?.available) {
+                    return now.path === capability.path && now.version === capability.version;
+                }
+                // The check says "none" as well when tmux is there and did not run, in the middle of
+                // a package upgrade say. This window's terminals run there, so it is not believed.
+                if (now && now.reason !== 'unreachable') {
+                    log.info(`Persistent terminals: the host no longer seems to support them (${now.reason}) — the open ones stay as they are`);
+                }
+                return true;
+            },
             // A reconnect, not a reload: same window, same tabs, so VS Code revives nothing
             // and never calls the profile provider. Restore therefore has no reason to hold
             // its queue open waiting to be claimed — see `initialize`. The provider and its
             // lazy `exec` survive the reconnect, so nothing is re-registered.
             refresh: () => {
-                void deps.lookWhileAway()?.report(identities);
-                watchThisConnection();
+                const look = deps.lookWhileAway();
+                void look?.report(identities);
+                watchThisConnection(look);
                 void defaultProfile.retryMissed();
                 provider.initialize({ awaitRevive: false })
                     .catch((err) => log.trace(`Tmux provider refresh failed: ${errorText(err)}`));

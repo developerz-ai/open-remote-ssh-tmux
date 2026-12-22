@@ -342,6 +342,18 @@ describe('currentTmuxIdentity: this window, from its folder and the SSH config',
         expect(await currentTmuxIdentity(log)).toMatchObject({ hostKey: 'me@10.0.0.5:22', workspaceKey: '/w' });
     });
 
+    // The config may have been edited since, and reading it again would run its Match exec commands.
+    it('goes by the host the window is connected to, not by what the config says now', async () => {
+        open('ssh-remote+me@box');
+        const getHostConfiguration = vi.fn(() => ({ HostName: '10.0.0.6' }));
+        vi.spyOn(SSHConfiguration, 'loadFromFS').mockResolvedValue(Object.assign(sshConfigSaying({}), { getHostConfiguration }));
+        const target = { hostName: '10.0.0.5', user: 'me', port: 22 };
+
+        expect(await currentTmuxIdentity(log, target)).toMatchObject({ hostKey: 'me@10.0.0.5:22', legacy: [{ hostKey: 'box' }, { hostKey: 'me@box:22' }] });
+        expect(await currentHostKeys('ssh-remote+me@box', log, target)).toEqual(['me@10.0.0.5:22', 'box', 'me@box:22']);
+        expect(getHostConfiguration).not.toHaveBeenCalled();
+    });
+
     it('falls back to the destination as typed when the config cannot be read', async () => {
         open('ssh-remote+me@box');
         vi.spyOn(SSHConfiguration, 'loadFromFS').mockRejectedValue(new Error('EACCES'));
