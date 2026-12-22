@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { buildProxyCommandSpawn, ProxyCommandRejectedError, redactedProxyCommandLine } from '../src/authResolver';
+import { buildProxyCommandSpawn, redactedProxyCommandLine } from '../src/authResolver';
+import { ProxyCommandRejectedError } from '../src/connectFailure';
 
 const tokens = (h: string) => ({ h, n: h, p: '22', r: 'me' });
 

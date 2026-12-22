@@ -176,3 +176,66 @@ describe('SSHDestination.parse: ports outside 1-65535 are not a destination', ()
         expect(SSHDestination.parse(input).port).toBe(port);
     });
 });
+
+// ssh_config(5): a ProxyJump hop is `[user@]host[:port]` or an ssh URI; ssh takes one on its
+// command line too. The scheme used to end up in the user or the host name.
+describe('SSHDestination.parse: ssh URIs', () => {
+    it.each([
+        ['ssh://gate', { hostname: 'gate' }],
+        ['ssh://bob@gate:2222', { hostname: 'gate', user: 'bob', port: 2222 }],
+        ['SSH://bob@[::1]:2222/', { hostname: '::1', user: 'bob', port: 2222 }],
+        ['ssh://corp%5Cbob%40x@gate', { hostname: 'gate', user: 'corp\\bob@x' }],
+        ['ssh://100%@gate', { hostname: 'gate', user: '100%' }],
+    ])('%s', (uri, expected) => {
+        const { hostname, user, port } = SSHDestination.parse(uri);
+        expect({ hostname, user, port }).toEqual({ user: undefined, port: undefined, ...expected });
+    });
+
+    it('is not a destination without a host', () => {
+        expect(SSHDestination.parse('ssh://').hostname).toBe('');
+    });
+});
+
+describe('SSHDestination: the authority round trip', () => {
+    // VS Code lower-cases the authority, which is all toEncodedString() has to survive.
+    const roundTrip = (dest: SSHDestination) => SSHDestination.parseEncoded(dest.toEncodedString().toLowerCase());
+
+    it.each([
+        new SSHDestination('Box.Example.COM', 'Alice', 2222),
+        new SSHDestination('box', 'alice@corp.example'),
+        new SSHDestination('box', 'CORP\\Alice'),
+        // `\xad` in the name itself was decoded as one character: another user logged in.
+        new SSHDestination('box', 'corp\\xaden'),
+        new SSHDestination('box', 'CORP\\x41\\\\x4Ab'),
+        new SSHDestination('fe80::1%eth0', 'Bob', 22),
+        new SSHDestination('31'),
+        new SSHDestination('my+host', 'a+b'),
+    ])('keeps %s', (dest) => {
+        expect(roundTrip(dest)).toEqual(dest);
+    });
+
+    it('leaves the encoding of a name without such a sequence as it was: saved windows carry it', () => {
+        expect(new SSHDestination('box', 'corp\\bob').toEncodedString()).toBe('corp\\bob@box');
+    });
+});
+
+// The other form, hex-encoded JSON, arrives from links and saved windows of other extensions.
+describe('SSHDestination.parseEncoded: values of the wrong kind', () => {
+    const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('hex');
+
+    it('refuses a port that is none, as parse() does', () => {
+        for (const port of [0, -1, 65536, 22.5]) {
+            expect(SSHDestination.parseEncoded(encode({ hostName: 'box', port })).hostname).toBe('');
+        }
+    });
+
+    it('does not take a user or a port of another type for one', () => {
+        for (const value of [{ hostName: 'box', user: { a: 1 } }, { hostName: 'box', port: '22' }]) {
+            expect(SSHDestination.parseEncoded(encode(value)).hostname).not.toBe('box');
+        }
+    });
+
+    it('takes null for absent', () => {
+        expect(SSHDestination.parseEncoded(encode({ hostName: 'box', user: null, port: null }))).toEqual(new SSHDestination('box'));
+    });
+});

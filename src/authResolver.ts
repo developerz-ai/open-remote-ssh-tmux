@@ -9,13 +9,16 @@ import type { ParsedKey } from 'ssh2';
 import Log from './common/logger';
 import SSHDestination from './ssh/sshDestination';
 import SSHConnection, { SSHTunnelConfig } from './ssh/sshConnection';
-import SSHConfiguration from './ssh/sshConfig';
+import SSHConfiguration, { sendEnvVariables } from './ssh/sshConfig';
+import { expandKnownHostsFiles, expandTokens, identityTokens, resolveAgentSocket, resolveHopPort, resolveHostName, resolvePreferredAuthentications, resolveProxyChain, resolveProxyJumpHop, resolveTarget } from './ssh/connectTarget';
 import { gatherIdentityFiles, isPassphraseRequired } from './ssh/identityFiles';
-import { verifyKnownHost, knownHostsFiles, knownHostsLookupName, readKnownHostKeyTypes, serverHostKeyPreference, type HostKeyVerdict } from './ssh/hostfile';
-import { untildify, exists as fileExists } from './common/files';
+import { exists as fileExists } from './common/files';
 import { findRandomPort } from './common/ports';
 import { disposeAll } from './common/disposable';
-import { installCodeServer, ServerInstallError, findServerInstallPath } from './serverSetup';
+import { installCodeServer, findServerInstallPath, redactSecrets } from './serverSetup';
+import { AttemptOvertakenError, connectFailureDetail, isFatalResolveError, ProxyCommandRejectedError, redactedError, type ResolveAttempt } from './connectFailure';
+import { ConnectPrompts, LoginCancelledError } from './connectPrompts';
+import { HostKeyVerifier } from './hostKeyVerifier';
 import { isWindows } from './common/platform';
 import * as os from 'os';
 import { isNullable } from '@zokugun/is-it-type';
@@ -23,6 +26,7 @@ import { ServerVersion } from './serverConfig';
 import { probeTmux, type TmuxCapability } from './tmux/tmuxBootstrap';
 import { applyEnvCollection } from './common/envCollection';
 import { withDeadline } from './common/deadline';
+import { errorText } from './common/errorText';
 import { retryTransient } from './common/connectRetry';
 
 const PASSWORD_RETRY_COUNT = 3;
@@ -49,63 +53,6 @@ export function parseAuthority(authority: string): { type: string; dest: string 
     return separator === -1
         ? { type: authority, dest: '' }
         : { type: authority.slice(0, separator), dest: authority.slice(separator + 1) };
-}
-
-/**
- * Whether a `ProxyJump`/`ProxyCommand` value means "do not proxy" — either unset
- * or the literal `none`.
- *
- * `none` is the documented OpenSSH way to *cancel* a proxy inherited from an
- * earlier or wildcard block (ssh_config(5)), and ssh-config's first-seen-wins
- * `compute()` faithfully hands it back to us. `'none'` is truthy, so a plain
- * `if (sshHostConfig['ProxyCommand'])` took the proxy branch anyway and spawned a
- * binary literally called `none` → ENOENT → "Could not establish connection";
- * `ProxyJump none` likewise tried to resolve a host named `none`. Folding the
- * unset case in here too keeps the call site a single check per branch.
- *
- * OpenSSH compares case-insensitively (`strcasecmp(*arg, "none")`), so we do too.
- * The array shape is the same defensive ssh-config-version compatibility path
- * {@link splitProxyCommand} carries.
- */
-export function isProxyDisabled(value: string | string[] | undefined): boolean {
-    // A whitespace-only value counts as unset: `splitProxyCommand` yields no
-    // tokens for it, so the old truthiness check spawned `undefined` (ENOENT).
-    const text = (Array.isArray(value) ? value.join(' ') : value ?? '').trim();
-    return !text || text.toLowerCase() === 'none';
-}
-
-/** Which proxy a host's configuration asks for — see {@link chooseProxy}. */
-export type ProxyChoice =
-    | { kind: 'none' }
-    | { kind: 'jump'; value: string }
-    | { kind: 'command'; value: string | string[] };
-
-/**
- * Fork: pick between `ProxyJump` and `ProxyCommand` the way OpenSSH does. ssh_config(5):
- * the two compete, and "whichever is specified first will prevent later instances of
- * the other from taking effect" — `none` included, so `ProxyJump none` in a host block
- * also cancels a `ProxyCommand` inherited from `Host *`. Upstream always tried
- * ProxyJump first, and a `none` there fell through to the ProxyCommand.
- *
- * "First" is read off the key order of ssh-config's `compute()` result, which lists
- * each option where it first saw it (pinned by test/authResolver.chooseProxy.test.ts).
- * A blank value specifies nothing and is skipped — see {@link isProxyDisabled}.
- */
-export function chooseProxy(hostConfig: Readonly<Record<string, string | string[] | undefined>>): ProxyChoice {
-    for (const [key, value] of Object.entries(hostConfig)) {
-        if ((key !== 'ProxyJump' && key !== 'ProxyCommand') || value === undefined) {
-            continue;
-        }
-        const text = (Array.isArray(value) ? value.join(' ') : value).trim();
-        if (!text) {
-            continue;
-        }
-        if (isProxyDisabled(value)) {
-            return { kind: 'none' };
-        }
-        return key === 'ProxyJump' ? { kind: 'jump', value: text } : { kind: 'command', value };
-    }
-    return { kind: 'none' };
 }
 
 class TunnelInfo implements vscode.Disposable {
@@ -221,120 +168,6 @@ export function splitProxyCommand(value: string | string[], windows: boolean = i
     return out;
 }
 
-/**
- * Expand OpenSSH-style `%x` config tokens (`HostName`, `ProxyCommand` args)
- * against a token→value map, honouring `%%` as a literal `%`.
- *
- * The code this replaces chained single-shot `String.replace(token, value)`
- * calls per token, which only ever substituted the *first* occurrence of a
- * repeated token (`%h %h` left the second `%h` untouched) and had no escape
- * for a literal `%` at all. This scans the template once, left to right, so
- * every occurrence is replaced and `%%` is never mistaken for a token.
- */
-export function expandTokens(template: string, tokens: Record<string, string>): string {
-    let out = '';
-    for (let i = 0; i < template.length; i++) {
-        const ch = template[i];
-        if (ch === '%' && i + 1 < template.length) {
-            const next = template[i + 1];
-            if (next === '%') {
-                out += '%';
-                i += 1;
-                continue;
-            }
-            if (Object.prototype.hasOwnProperty.call(tokens, next)) {
-                out += tokens[next];
-                i += 1;
-                continue;
-            }
-        }
-        out += ch;
-    }
-    return out;
-}
-
-/**
- * Resolve an SSH port: the port written in the destination (`host:2201`, a ProxyJump
- * `host:2201`) wins, else ssh_config `Port`, else `fallback` (22).
- *
- * Fork: upstream let ssh_config `Port` beat the destination's own port. OpenSSH does
- * the opposite — a port given on the command line (`-p`, `ssh://host:port`, a
- * ProxyJump spec) is never overridden by the config — so `box:2201` now means 2201.
- *
- * Shared by the destination, a hop's own connection port and the *next* hop's
- * forward-out destination port so all agree — the hop's own port previously fell back
- * to the final destination's port (`sshPort`) instead of 22, which is wrong
- * whenever the final host listens on a non-standard port.
- */
-export function resolveHopPort(configuredPort: string | undefined, jumpPort: number | undefined, fallback = 22): number {
-    return jumpPort || (configuredPort ? parseInt(configuredPort, 10) : fallback);
-}
-
-/**
- * Fork: the login user — the one written in the destination (`admin@box`, the
- * equivalent of `ssh admin@box` / `-l`), else ssh_config `User`, else the local user.
- * Upstream let the config win, so `admin@box` logged in as the config's user; OpenSSH
- * never lets the config override a user given on the command line.
- *
- * `localUser` is a function so it is only looked up as the last resort:
- * `os.userInfo()` throws for a UID with no passwd entry (containers), which must not
- * stop a connect that names its user.
- */
-export function resolveUser(destinationUser: string | undefined, configuredUser: string | undefined, localUser: () => string): string {
-    return destinationUser || configuredUser || localUser();
-}
-
-/**
- * The name to dial for `alias`: ssh_config `HostName` with `%h` (and `%%`) expanded,
- * else the alias itself. Fork: one rule for the destination and every ProxyJump hop —
- * upstream expanded `%h` for the destination only, so a hop was dialled as a literal
- * `%h.internal`.
- */
-export function resolveHostName(configuredHostName: string | undefined, alias: string): string {
-    return configuredHostName ? expandTokens(configuredHostName, { h: alias }) : alias;
-}
-
-/**
- * Fork: who and where a ProxyJump hop is. A hop is its own `ssh` invocation, so each
- * part comes from its ProxyJump entry (`user@host:port`), else from *that hop's* config,
- * else the default — the local user, port 22. The destination's login is deliberately
- * not a parameter: upstream fell back to it, and `admin@box` behind `ProxyJump bastion`
- * tried to log in to bastion as admin.
- */
-export function resolveProxyJumpHop(
-    hop: { hostname: string; user?: string; port?: number },
-    hopConfig: { HostName?: string; User?: string; Port?: string },
-    localUser: () => string
-): { hostName: string; user: string; port: number } {
-    return {
-        hostName: resolveHostName(hopConfig.HostName, hop.hostname),
-        user: resolveUser(hop.user, hopConfig.User, localUser),
-        port: resolveHopPort(hopConfig.Port, hop.port),
-    };
-}
-
-/**
- * Decide what to hand ssh2's keyboard-interactive `finish()` callback once
- * prompt collection ends. ssh2 expects a responses array exactly as long as
- * the prompts it sent; if the user dismissed (`showInputBox` → `undefined`)
- * partway through, sending a *shorter* array desyncs the protocol instead of
- * just failing auth cleanly. Padding the remainder keeps the array the right
- * length regardless of where the user cancelled, and `retriesExhausted`
- * tells the caller to set (not decrement) the retry counter exactly once —
- * avoiding the prior double-adjustment (zeroed on cancel, then decremented
- * again unconditionally) that pushed it negative.
- */
-export function buildKeyboardInteractiveFinish(promptCount: number, responses: string[], cancelled: boolean): { finishWith: string[]; retriesExhausted: boolean } {
-    if (!cancelled) {
-        return { finishWith: responses, retriesExhausted: false };
-    }
-    const padded = responses.slice(0, promptCount);
-    while (padded.length < promptCount) {
-        padded.push('');
-    }
-    return { finishWith: padded, retriesExhausted: true };
-}
-
 /** Longest unterminated stderr run we buffer before flushing it anyway — see
  * {@link drainProxyCommandStderr}. Generous enough for any real diagnostic line,
  * small enough that a proxy spewing newline-free binary can't grow our heap. */
@@ -440,35 +273,6 @@ export async function openProxyJumpStream<T>(
 ): Promise<T> {
     await hop.connect();
     return withDeadline(hop.forwardOut('127.0.0.1', 0, destIP, destPort), timeoutMs, `ProxyJump channel to ${destIP}:${destPort}`);
-}
-
-/** A ProxyCommand refused before spawning; not retryable (the config will not change). */
-export class ProxyCommandRejectedError extends Error {
-    constructor(message: string) {
-        super(message);
-        this.name = 'ProxyCommandRejectedError';
-    }
-}
-
-/**
- * Fork: ssh2 connect config that asks a server first for the host-key types already on
- * file for it (`knownKeyTypes`, known_hosts field 2) — see `serverHostKeyPreference`.
- * It only reorders ssh2's default offer (take the preferred names out, put them back in
- * front); the RegExp form of `prepend` adds nothing ssh2 does not support, where a
- * plain name would throw. Empty when nothing is on file: ssh2 keeps its own order.
- */
-export function hostKeyAlgorithms(knownKeyTypes: readonly string[]): Pick<ssh2.ConnectConfig, 'algorithms'> {
-    const preferred = serverHostKeyPreference(knownKeyTypes);
-    if (!preferred.length) {
-        return {};
-    }
-    const serverHostKey = {
-        remove: preferred,
-        prepend: preferred.map((name) => new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`)),
-    };
-    // ssh2 accepts a RegExp in these lists (lib/utils.js `generateAlgorithmList`); its
-    // typings declare algorithm names only, and require an `append` we have no use for.
-    return { algorithms: { serverHostKey: serverHostKey as unknown as ssh2.AlgorithmList<ssh2.ServerHostKeyAlgorithm> } };
 }
 
 // What a `%h`/`%n`/`%r` value expanded into a ProxyCommand may not contain. It starts
@@ -606,7 +410,8 @@ export function connectDestination(
         resolveAttempt: number;
         proxied: boolean;
         onRetry: (err: unknown, delayMs: number) => void;
-        /** False once the resolver released `connection` (a newer attempt, dispose): never re-dial it. */
+        /** False once the resolver released `connection` (a newer attempt, dispose), or the
+         * user was asked something: never re-dial it, never ask the same thing over itself. */
         isCurrent: () => boolean;
     },
 ): Promise<unknown> {
@@ -677,52 +482,12 @@ export function teardownAttempt(state: AttemptTeardown, onError: (message: strin
     }
 }
 
-/** What the user and the log are told when a host key is refused. Message only —
- * there is deliberately no action/override field for a caller to wire a button to. */
-export interface HostKeyRejectionNotice {
-    readonly logMessage: string;
-    readonly message: string;
-}
-
-/**
- * The operator-facing explanation for a refused host key, per verdict — the only
- * part of `buildHostVerifier`'s reaction that isn't already `verifyKnownHost`'s
- * (tested) decision, extracted so the wording itself is pinned by a test.
- *
- * `known` and `unknown` produce nothing: the first is a plain accept, the second
- * is handled by the first-connect consent prompt, not by an error.
- *
- * `mismatch` and `revoked` must never share wording. Mismatch means the key
- * changed — the honest remediation is "if that was legitimate, drop the stale
- * known_hosts entry and reconnect". Applying that advice to a `@revoked` record
- * (which `hostfile.ts` parses since it learned OpenSSH's markers — before that a
- * revoked key surfaced as `unknown` and the user was offered the ordinary
- * first-connect prompt for a key the admin had explicitly revoked) would be
- * telling the user to delete the revocation and then trust the revoked key.
- * OpenSSH hard-refuses a revoked key; so do we — no bypass, and no hint at one.
- */
-export function hostKeyRejectionNotice(verdict: HostKeyVerdict, identity: string): HostKeyRejectionNotice | undefined {
-    switch (verdict) {
-        case 'mismatch':
-            return {
-                logMessage: `Host key verification failed for ${identity}: presented key does not match known_hosts`,
-                message: `Host key verification failed for '${identity}': the key does not match the one recorded in known_hosts. This may indicate a man-in-the-middle attack, so the connection was refused. If the host key legitimately changed, remove the stale entry from your known_hosts file and reconnect.`,
-            };
-        case 'revoked':
-            return {
-                logMessage: `Host key verification failed for ${identity}: presented key is marked @revoked`,
-                message: `The host key for '${identity}' has been revoked. Whoever administers this host marked the key as no longer valid, so the connection was refused. Ask them for the host's current key.`,
-            };
-        default:
-            return undefined;
-    }
-}
-
 export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode.Disposable {
 
     private proxyConnections: SSHConnection[] = [];
     private sshConnection: SSHConnection | undefined;
-    private sshAgentSock: string | undefined;
+    /** Fork: the run of `resolve()` whose state the fields here hold — see {@link ResolveAttempt}. */
+    private currentAttempt: ResolveAttempt | undefined;
     private proxyCommandProcess: cp.ChildProcessWithoutNullStreams | undefined;
 
     private socksTunnel: SSHTunnelConfig | undefined;
@@ -741,6 +506,8 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
     private readonly appliedEnvVariables = new Map<string, string>();
 
     private labelFormatterDisposable: vscode.Disposable | undefined;
+    /** Fork: verifies the host key of the destination and of every jump host. */
+    private readonly hostKeys: HostKeyVerifier;
 
     /** Exposed for tmux terminal provider wiring — the SSH connection after resolve completes. */
     getSSHConnection(): SSHConnection | undefined {
@@ -778,6 +545,7 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
         readonly context: vscode.ExtensionContext,
         readonly logger: Log
     ) {
+        this.hostKeys = new HostKeyVerifier(logger);
     }
 
     /**
@@ -790,8 +558,13 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
      * what the current attempt is building. The one case it does cut short is a
      * *still-in-flight* earlier attempt (VS Code awaits our promise before
      * retrying, so this needs a caller that re-enters concurrently): that attempt's
-     * connection dies under it and it fails fast into the catch below. Newest
+     * connection dies under it, and it is no longer `currentAttempt`, so it stops at its
+     * next step (`assertCurrent`) instead of storing its state over ours. Newest
      * attempt wins, deliberately — the alternative is the leak this exists to fix.
+     *
+     * A run that fails calls this for itself too: VS Code retries only some failures, and
+     * the others left an authenticated connection, a proxy child and listening ports behind
+     * in a window that would never use them.
      */
     private teardownPreviousAttempt(): void {
         teardownAttempt(
@@ -801,8 +574,9 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                 proxyConnections: this.proxyConnections,
                 proxyCommandProcess: this.proxyCommandProcess,
             },
-            (message, err) => this.logger.trace(`${message}: ${err instanceof Error ? err.message : String(err)}`)
+            this.reportTeardownError
         );
+        this.currentAttempt = undefined;
         this.sshConnection = undefined;
         this.proxyConnections = [];
         this.proxyCommandProcess = undefined;
@@ -812,6 +586,10 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
         // through a dead tunnel's port.
         this.socksTunnel = undefined;
     }
+
+    private readonly reportTeardownError = (message: string, err: unknown): void => {
+        this.logger.trace(`${message}: ${err instanceof Error ? err.message : String(err)}`);
+    };
 
     resolve(authority: string, context: vscode.RemoteAuthorityResolverContext): Thenable<vscode.ResolverResult> {
         const { type, dest } = parseAuthority(authority);
@@ -847,55 +625,83 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
             location: vscode.ProgressLocation.Notification,
             cancellable: false
         }, async () => {
+            // Every attempt starts from a clean slate — see teardownPreviousAttempt().
+            this.teardownPreviousAttempt();
+            // Fork: this run may be overtaken at any `await` — see ResolveAttempt.
+            const attempt: ResolveAttempt = { connections: [], isReconnect: context.resolveAttempt > 1, hostKeyRefused: undefined, linkLost: false };
+            this.currentAttempt = attempt;
+            const isCurrent = () => this.currentAttempt === attempt;
+            const assertCurrent = () => {
+                if (!isCurrent()) {
+                    throw new AttemptOvertakenError();
+                }
+            };
+            // Fork: retried on a window's first resolve (see `connectDestination`).
+            const connect = (connection: SSHConnection, proxied: boolean, prompts: ConnectPrompts) => {
+                attempt.connections.push(connection);
+                prompts.connection = connection;
+                return connectDestination(connection, {
+                    resolveAttempt: context.resolveAttempt,
+                    proxied,
+                    isCurrent: () => isCurrent() && !prompts.asked && !attempt.hostKeyRefused,
+                    onRetry: (err, delayMs) => this.logger.info(`SSH connect failed (${err instanceof Error ? err.message || err.name : String(err)}), retrying in ${delayMs / 1000}s`),
+                }).catch((err: unknown) => { throw prompts.cancelled ? new LoginCancelledError() : err; });
+            };
             try {
-                // Every attempt starts from a clean slate — see teardownPreviousAttempt().
-                this.teardownPreviousAttempt();
-
                 // Fork: Include problems (a legacy comma-separated list) go to the log.
                 const sshconfig = await SSHConfiguration.loadFromFS(undefined, (message) => this.logger.info(`SSH config: ${message}`));
-                const sshHostConfig = sshconfig.getHostConfiguration(sshDest.hostname);
-                const sshHostName = resolveHostName(sshHostConfig['HostName'], sshDest.hostname);
-                // Fork: a user/port written in the destination beats ssh_config, as in OpenSSH — see resolveUser(), resolveHopPort().
+                // Fork: a user/port written in the destination beats ssh_config, as in OpenSSH — see resolveTarget().
                 const localUser = () => os.userInfo().username || '';
-                const sshUser = resolveUser(sshDest.user, sshHostConfig['User'], localUser); // https://github.com/openssh/openssh-portable/blob/5ec5504f1d328d5bfa64280cd617c3efec4f78f3/sshconnect.c#L1561-L1562
-                const sshPort = resolveHopPort(sshHostConfig['Port'], sshDest.port);
+                const { config: sshHostConfig, hostName: sshHostName, user: sshUser, port: sshPort } = resolveTarget(sshDest, sshconfig, localUser);
 
-                this.sshAgentSock = sshHostConfig['IdentityAgent'] || process.env['SSH_AUTH_SOCK'] || (isWindows ? '\\\\.\\pipe\\openssh-ssh-agent' : undefined);
-                this.sshAgentSock = this.sshAgentSock ? untildify(this.sshAgentSock) : undefined;
-                const agentForward = enableAgentForwarding && (sshHostConfig['ForwardAgent'] || 'no').toLowerCase() === 'yes';
-                const agent = agentForward && this.sshAgentSock ? new ssh2.OpenSSHAgent(this.sshAgentSock) : undefined;
+                // Fork: whichever of ProxyJump/ProxyCommand comes first wins — see chooseProxy().
+                // Fork: a jump host's own proxy is followed too — see resolveProxyChain().
+                const { hops: proxyJumps, proxyCommand } = resolveProxyChain({ dest: sshDest, config: sshHostConfig }, (host, user) => sshconfig.getHostConfiguration(host, user), localUser);
 
-                const preferredAuthentications = sshHostConfig['PreferredAuthentications'] ? sshHostConfig['PreferredAuthentications'].split(',').map(s => s.trim()) : ['publickey', 'password', 'keyboard-interactive'];
+                // Fork: `%` tokens in both, and what IdentityAgent may say besides a path — see identityTokens(), resolveAgentSocket().
+                const sshTokens = identityTokens({ hostName: sshHostName, alias: sshDest.hostname, port: sshPort, user: sshUser, hostKeyAlias: sshHostConfig['HostKeyAlias'], jumpHost: proxyJumps[proxyJumps.length - 1]?.dest.hostname ?? '' });
+                const sshAgentSock = resolveAgentSocket(sshHostConfig['IdentityAgent'], sshTokens);
+                const sshHostKeyConfig = { ...sshHostConfig, UserKnownHostsFile: expandKnownHostsFiles(sshHostConfig['UserKnownHostsFile'], sshTokens) };
+                // Fork: ssh2 throws when it is to forward an agent and has none; ssh just forwards nothing.
+                const agentForward = enableAgentForwarding && !!sshAgentSock && (sshHostConfig['ForwardAgent'] || 'no').toLowerCase() === 'yes';
+                const agent = agentForward ? new ssh2.OpenSSHAgent(sshAgentSock) : undefined;
 
-                const identityFiles: string[] = (sshHostConfig['IdentityFile'] as unknown as string[]) || [];
+                const preferredAuthentications = resolvePreferredAuthentications(sshHostConfig['PreferredAuthentications']);
+
+                const identityFiles: string[] = ((sshHostConfig['IdentityFile'] as unknown as string[]) || []).map((file) => expandTokens(file, sshTokens));
                 const identitiesOnly = (sshHostConfig['IdentitiesOnly'] || 'no').toLowerCase() === 'yes';
-                const identityKeys = await gatherIdentityFiles(identityFiles, this.sshAgentSock, identitiesOnly, this.logger);
+                const identityKeys = await gatherIdentityFiles(identityFiles, sshAgentSock, identitiesOnly, this.logger);
 
                 // Create proxy jump connections if any. `none` cancels an inherited
                 // proxy and must not be treated as a host/command — see isProxyDisabled().
-                // Fork: whichever of ProxyJump/ProxyCommand comes first wins — see chooseProxy().
                 let proxyStream: ssh2.ClientChannel | stream.Duplex | undefined;
-                const proxyChoice = chooseProxy(sshHostConfig);
-                if (proxyChoice.kind === 'jump') {
-                    const proxyJumps = proxyChoice.value.split(',').filter(i => !!i.trim())
-                        .map(i => {
-                            const proxy = SSHDestination.parse(i);
-                            const proxyHostConfig = sshconfig.getHostConfiguration(proxy.hostname);
-                            return [proxy, proxyHostConfig] as [SSHDestination, Record<string, string>];
-                        });
+                if (proxyJumps.length) {
                     for (let i = 0; i < proxyJumps.length; i++) {
-                        const [proxy, proxyHostConfig] = proxyJumps[i];
+                        const { dest: proxy, config: proxyHostConfig } = proxyJumps[i];
                         // Fork: the hop's own user/host/port, never the destination's login — see resolveProxyJumpHop().
                         const { hostName: proxyHostName, user: proxyUser, port: proxyPort } = resolveProxyJumpHop(proxy, proxyHostConfig, localUser);
+                        // Fork: and its own agent, keys and methods: a hop is a separate `ssh` to OpenSSH.
+                        const proxyTokens = identityTokens({ hostName: proxyHostName, alias: proxy.hostname, port: proxyPort, user: proxyUser, hostKeyAlias: proxyHostConfig['HostKeyAlias'], jumpHost: proxyJumps[i - 1]?.dest.hostname ?? '' });
+                        const proxyAgentSock = resolveAgentSocket(proxyHostConfig['IdentityAgent'], proxyTokens);
+                        const proxyHostKeyConfig = { ...proxyHostConfig, UserKnownHostsFile: expandKnownHostsFiles(proxyHostConfig['UserKnownHostsFile'], proxyTokens) };
 
-                        const proxyAgentForward = enableAgentForwarding && (proxyHostConfig['ForwardAgent'] || 'no').toLowerCase() === 'yes';
-                        const proxyAgent = proxyAgentForward && this.sshAgentSock ? new ssh2.OpenSSHAgent(this.sshAgentSock) : undefined;
+                        const proxyAgentForward = enableAgentForwarding && !!proxyAgentSock && (proxyHostConfig['ForwardAgent'] || 'no').toLowerCase() === 'yes';
+                        const proxyAgent = proxyAgentForward ? new ssh2.OpenSSHAgent(proxyAgentSock) : undefined;
 
-                        const proxyIdentityFiles: string[] = (proxyHostConfig['IdentityFile'] as unknown as string[]) || [];
+                        const proxyIdentityFiles: string[] = ((proxyHostConfig['IdentityFile'] as unknown as string[]) || []).map((file) => expandTokens(file, proxyTokens));
                         const proxyIdentitiesOnly = (proxyHostConfig['IdentitiesOnly'] || 'no').toLowerCase() === 'yes';
-                        const proxyIdentityKeys = await gatherIdentityFiles(proxyIdentityFiles, this.sshAgentSock, proxyIdentitiesOnly, this.logger);
+                        const proxyIdentityKeys = await gatherIdentityFiles(proxyIdentityFiles, proxyAgentSock, proxyIdentitiesOnly, this.logger);
 
-                        const proxyAuthHandler = this.getSSHAuthHandler(proxyUser, proxyHostName, proxyIdentityKeys, preferredAuthentications);
+                        const proxyPrompts = new ConnectPrompts();
+                        const proxyAuthHandler = this.getSSHAuthHandler(proxyUser, proxyHostName, proxyIdentityKeys, resolvePreferredAuthentications(proxyHostConfig['PreferredAuthentications']), proxyAgentSock, proxyPrompts);
+                        // Fork: ask for the host-key types already in known_hosts first.
+                        const proxyAlgorithms = await this.hostKeys.preferredHostKeyAlgorithms(proxyHostName, proxyPort, proxyHostKeyConfig);
+                        assertCurrent();
+                        if (i === 0 && proxyCommand !== undefined) {
+                            // No `await` from here to connect() — see spawnProxyCommand().
+                            proxyStream = this.spawnProxyCommand(proxyCommand, { h: proxyHostName, n: proxy.hostname, p: proxyPort.toString(), r: proxyUser });
+                        }
+                        const proxied = proxyStream !== undefined;
                         const proxyConnection = new SSHConnection({
                             host: !proxyStream ? proxyHostName : undefined,
                             port: !proxyStream ? proxyPort : undefined,
@@ -905,57 +711,36 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                             // Fork: notice a half-dead hop instead of waiting on it forever.
                             ...keepaliveConfig(proxyHostConfig['ServerAliveInterval'], proxyHostConfig['ServerAliveCountMax']),
                             strictVendor: false,
-                            // Fork: ask for the host-key types already in known_hosts first.
-                            ...await this.preferredHostKeyAlgorithms(proxyHostName, proxyPort, proxyHostConfig),
+                            ...proxyAlgorithms,
                             agentForward: proxyAgentForward,
                             agent: proxyAgent,
-                            hostVerifier: this.buildHostVerifier(proxyHostName, proxyPort, proxyHostConfig),
+                            hostVerifier: this.hostKeys.buildHostVerifier(proxyHostName, proxyPort, proxyHostKeyConfig, attempt, proxyPrompts),
                             authHandler: (arg0, arg1, arg2) => (proxyAuthHandler(arg0, arg1, arg2 as NextAuth), undefined)
                         });
                         this.proxyConnections.push(proxyConnection);
+                        // Fork: the first hop is dialled directly, so it is retried like a destination is.
+                        await connect(proxyConnection, proxied, proxyPrompts);
 
                         const nextProxyJump = i < proxyJumps.length - 1 ? proxyJumps[i + 1] : undefined;
-                        const destIP = nextProxyJump ? resolveHostName(nextProxyJump[1]['HostName'], nextProxyJump[0].hostname) : sshHostName;
-                        const destPort = nextProxyJump ? resolveHopPort(nextProxyJump[1]['Port'], nextProxyJump[0].port) : sshPort;
+                        const destIP = nextProxyJump ? resolveHostName(nextProxyJump.config['HostName'], nextProxyJump.dest.hostname) : sshHostName;
+                        const destPort = nextProxyJump ? resolveHopPort(nextProxyJump.config['Port'], nextProxyJump.dest.port) : sshPort;
                         // Fork: bounded — an unanswered channel open on a dead hop hung the connect.
                         proxyStream = await openProxyJumpStream(proxyConnection, destIP, destPort, connectTimeout * 1000);
                     }
-                } else if (proxyChoice.kind === 'command') {
-                    // Fork: argv construction extracted (unsafe-token and cmd.exe injection guards) — see buildProxyCommandSpawn().
-                    const { command: proxyCommand, args: proxyArgs, options } = buildProxyCommandSpawn(
-                        proxyChoice.value,
-                        { h: sshHostName, n: sshDest.hostname, p: sshPort.toString(), r: sshUser });
-
-                    this.logger.trace(`Spawning ProxyCommand: ${redactedProxyCommandLine(proxyCommand, proxyArgs)}`);
-
-                    const child = cp.spawn(proxyCommand, proxyArgs, options);
-                    proxyStream = stream.Duplex.from({ readable: child.stdout, writable: child.stdin });
-                    // A bad ProxyCommand binary (e.g. ENOENT) emits 'error' on the child process
-                    // asynchronously, after this synchronous setup has returned — left unhandled
-                    // that's an uncaught exception instead of the resolver's error dialog. Destroy
-                    // the sock so ssh2's Client (which already listens for 'error' on `sock`, see
-                    // node_modules/ssh2/lib/client.js) surfaces it through the normal
-                    // connect()-rejects-into-catch path below. The stream listener is a defensive
-                    // backstop against Duplex.from itself emitting 'error'.
-                    child.on('error', (err) => {
-                        this.logger.error(`ProxyCommand '${proxyCommand}' failed to start`, err);
-                        proxyStream?.destroy(err);
-                    });
-                    proxyStream.on('error', (err) => {
-                        this.logger.trace(`ProxyCommand stream error: ${err instanceof Error ? err.message : String(err)}`);
-                    });
-                    // stdio is piped (spawn's default) but only stdout/stdin are wired
-                    // up above; an unread stderr pipe fills at ~64KB and blocks the
-                    // child forever. Drain it — at trace level, since it's third-party
-                    // output — see drainProxyCommandStderr().
-                    drainProxyCommandStderr(child.stderr, (line) => this.logger.trace(`ProxyCommand stderr: ${line}`));
-                    this.proxyCommandProcess = child;
                 }
 
                 // Create final shh connection
-                const sshAuthHandler = this.getSSHAuthHandler(sshUser, sshHostName, identityKeys, preferredAuthentications);
+                const sshPrompts = new ConnectPrompts();
+                const sshAuthHandler = this.getSSHAuthHandler(sshUser, sshHostName, identityKeys, preferredAuthentications, sshAgentSock, sshPrompts);
+                // Fork: ask for the host-key types already in known_hosts first.
+                const sshAlgorithms = await this.hostKeys.preferredHostKeyAlgorithms(sshHostName, sshPort, sshHostKeyConfig);
+                assertCurrent();
+                if (!proxyJumps.length && proxyCommand !== undefined) {
+                    // No `await` from here to connect() — see spawnProxyCommand().
+                    proxyStream = this.spawnProxyCommand(proxyCommand, { h: sshHostName, n: sshDest.hostname, p: sshPort.toString(), r: sshUser });
+                }
 
-                this.sshConnection = new SSHConnection({
+                const destination = this.sshConnection = new SSHConnection({
                     host: !proxyStream ? sshHostName : undefined,
                     port: !proxyStream ? sshPort : undefined,
                     sock: proxyStream,
@@ -964,21 +749,15 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                     // Fork: notice a half-dead link instead of waiting on it forever.
                     ...keepaliveConfig(sshHostConfig['ServerAliveInterval'], sshHostConfig['ServerAliveCountMax']),
                     strictVendor: false,
-                    // Fork: ask for the host-key types already in known_hosts first.
-                    ...await this.preferredHostKeyAlgorithms(sshHostName, sshPort, sshHostConfig),
+                    ...sshAlgorithms,
                     agentForward,
                     agent,
-                    hostVerifier: this.buildHostVerifier(sshHostName, sshPort, sshHostConfig),
+                    hostVerifier: this.hostKeys.buildHostVerifier(sshHostName, sshPort, sshHostKeyConfig, attempt, sshPrompts),
                     authHandler: (arg0, arg1, arg2) => (sshAuthHandler(arg0, arg1, arg2 as NextAuth), undefined),
                 });
-                // Fork: retried on a window's first resolve (see `connectDestination`).
-                const destination = this.sshConnection;
-                await connectDestination(destination, {
-                    resolveAttempt: context.resolveAttempt,
-                    proxied: proxyStream !== undefined,
-                    isCurrent: () => this.sshConnection === destination,
-                    onRetry: (err, delayMs) => this.logger.info(`SSH connect failed (${err instanceof Error ? err.message || err.name : String(err)}), retrying in ${delayMs / 1000}s`),
-                });
+                await connect(destination, proxyStream !== undefined, sshPrompts);
+                assertCurrent();
+                destination.on('ssh:disconnect', () => { attempt.linkLost = true; });
 
                 const envVariables: Record<string, string | null> = {};
                 if (agentForward) {
@@ -988,8 +767,14 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                 // Find the custom install path for this hostname (supports wildcards)
                 const customInstallPath = findServerInstallPath(sshDest.hostname, serverInstallPathMap);
 
+                // Fork (upstream #241): names only in the log, the values may be secrets.
+                const sentEnv = sendEnvVariables(sshHostConfig['SendEnv']);
+                if (Object.keys(sentEnv).length) {
+                    this.logger.trace(`SendEnv: ${Object.keys(sentEnv).join(', ')}`);
+                }
+
                 const installResult = await installCodeServer(
-                    this.sshConnection,
+                    destination,
                     serverDownloadUrlTemplate,
                     serverVersion,
                     defaultExtensions,
@@ -998,21 +783,35 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                     remoteServerListenOnSocket,
                     customInstallPath,
                     this.logger,
-                    this.context.extensionPath
+                    this.context.extensionPath,
+                    sentEnv
                 );
 
-                this.remotePlatform = installResult.platform;
                 // Probe for tmux capability on the remote
-                this.tmuxCapability = await probeTmux(
-                    (cmd) => this.sshConnection!.exec(cmd),
+                assertCurrent();
+                const tmuxCapability = await probeTmux(
+                    (cmd) => destination.exec(cmd),
                     installResult.platform
                 );
+                assertCurrent();
+                this.remotePlatform = installResult.platform;
+                // Fork: a probe that got no answer says nothing new about the tmux it found before:
+                // the running terminals are still on that one. Without its path and TMUX_TMPDIR
+                // the terminal layer asks the default server, and reads "no such session" as gone.
+                const { path, tmpdir } = this.tmuxCapability ?? {};
+                this.tmuxCapability = tmuxCapability.reason === 'unreachable' ? { ...tmuxCapability, path, tmpdir } : tmuxCapability;
                 if (!this.tmuxCapability.available) {
                     this.logger.info(`Persistent terminals unavailable: ${this.tmuxCapability.reason}`);
                 }
                 if (this.tmuxCapability.socketRecovered) {
                     // Fork: the tmux server had lost its socket; the probe restored it.
                     this.logger.info('Persistent terminals: restored the tmux server socket, which had been deleted');
+                }
+                if (this.tmuxCapability.otherServer) {
+                    // Fork: terminals an older version started on a second tmux server.
+                    this.logger.info(this.tmuxCapability.otherServer === 'followed'
+                        ? 'Persistent terminals: found them on another tmux server of this user, working there'
+                        : 'Persistent terminals: another tmux server of this user may hold some, but it is not clear which to use, staying on the default one');
                 }
 
                 for (const key of Object.keys(envVariables)) {
@@ -1038,14 +837,22 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
 
                 if (enableDynamicForwarding) {
                     const socksPort = await findRandomPort();
-                    this.socksTunnel = await this.sshConnection!.addTunnel({
+                    assertCurrent();
+                    const socksTunnel = await destination.addTunnel({
                         name: `ssh_tunnel_socks_${socksPort}`,
                         localPort: socksPort,
                         socks: true
                     });
+                    assertCurrent();
+                    this.socksTunnel = socksTunnel;
                 }
 
                 const tunnelConfig = await this.openTunnel(0, installResult.listeningOn);
+                if (!isCurrent()) {
+                    // Nobody else knows about this listener.
+                    tunnelConfig.dispose();
+                    throw new AttemptOvertakenError();
+                }
                 this.tunnels.push(tunnelConfig);
 
                 // Enable ports view
@@ -1076,7 +883,21 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
 
                 return resolvedResult;
             } catch (e: unknown) {
-                this.logger.error(`Error resolving authority`, e);
+                if (!isCurrent()) {
+                    // Fork: overtaken. Whoever did that released what this run had stored; a
+                    // step that was still in flight may have opened more on its connections
+                    // since. Its failure is no news to the user: no dialog.
+                    this.logger.info(`Connection attempt #${context.resolveAttempt} was replaced or cancelled`);
+                    teardownAttempt({ tunnels: [], sshConnection: undefined, proxyConnections: attempt.connections, proxyCommandProcess: undefined }, this.reportTeardownError);
+                    throw vscode.RemoteAuthorityResolverError.TemporarilyNotAvailable(new AttemptOvertakenError().message);
+                }
+
+                this.logger.error(`Error resolving authority`, redactedError(e));
+
+                // Fork: release what this run built, now — see teardownPreviousAttempt(). Decide
+                // first: closing the connection ourselves also reads as a lost link.
+                const fatal = isFatalResolveError(e, attempt);
+                this.teardownPreviousAttempt();
 
                 // Initial connection
                 if (context.resolveAttempt === 1) {
@@ -1084,7 +905,7 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
 
                     const closeRemote = 'Close Remote';
                     const retry = 'Retry';
-                    const result = await vscode.window.showErrorMessage(`Could not establish connection to "${sshDest.hostname}"`, { modal: true }, closeRemote, retry);
+                    const result = await vscode.window.showErrorMessage(`Could not establish connection to "${sshDest.hostname}"`, { modal: true, detail: connectFailureDetail(e) }, closeRemote, retry);
                     if (result === closeRemote) {
                         await vscode.commands.executeCommand('workbench.action.remote.close');
                     } else if (result === retry) {
@@ -1092,28 +913,74 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                     }
                 }
 
-                if (e instanceof ServerInstallError || e instanceof ProxyCommandRejectedError || !(e instanceof Error)) {
-                    throw vscode.RemoteAuthorityResolverError.NotAvailable(e instanceof Error ? e.message : String(e));
+                if (fatal || !(e instanceof Error)) {
+                    throw vscode.RemoteAuthorityResolverError.NotAvailable(redactSecrets(errorText(e)));
                 } else {
-                    throw vscode.RemoteAuthorityResolverError.TemporarilyNotAvailable(e.message);
+                    // Fork: redacted — VS Code shows this message too.
+                    throw vscode.RemoteAuthorityResolverError.TemporarilyNotAvailable(redactSecrets(e.message));
                 }
             }
         });
     }
 
+    /**
+     * Fork: start a ProxyCommand and return the stream to connect over. Moved out of
+     * `resolve()` because a jump host may need one too; argv construction is
+     * buildProxyCommandSpawn() (unsafe-token and cmd.exe injection guards).
+     *
+     * The caller must reach connect() without another `await`. A proxy that failed to start,
+     * or exited, while known_hosts was being read did so before ssh2 listened to the stream:
+     * the connect then never settled, and now that SSHConnection refuses a dead stream the
+     * user would still be told that instead of what went wrong with the proxy.
+     */
+    private spawnProxyCommand(value: string | string[], tokens: { h: string; n: string; p: string; r: string }): stream.Duplex {
+        const { command: proxyCommand, args: proxyArgs, options } = buildProxyCommandSpawn(value, tokens);
+
+        this.logger.trace(`Spawning ProxyCommand: ${redactedProxyCommandLine(proxyCommand, proxyArgs)}`);
+
+        const child = cp.spawn(proxyCommand, proxyArgs, options);
+        const proxyStream = stream.Duplex.from({ readable: child.stdout, writable: child.stdin });
+        // A bad ProxyCommand binary (e.g. ENOENT) emits 'error' on the child process
+        // asynchronously, after this synchronous setup has returned — left unhandled
+        // that's an uncaught exception instead of the resolver's error dialog. Destroy
+        // the sock so ssh2's Client (which already listens for 'error' on `sock`, see
+        // node_modules/ssh2/lib/client.js) surfaces it through the normal
+        // connect()-rejects-into-catch path in resolve(). The stream listener is a defensive
+        // backstop against Duplex.from itself emitting 'error'.
+        child.on('error', (err) => {
+            this.logger.error(`ProxyCommand '${proxyCommand}' failed to start`, err);
+            proxyStream.destroy(err);
+        });
+        // Fork: all ssh2 can say about a proxy that gave up is "Premature close".
+        child.on('exit', (code, signal) => this.logger.info(`ProxyCommand exited (${signal ?? `code ${code}`})`));
+        proxyStream.on('error', (err) => {
+            this.logger.trace(`ProxyCommand stream error: ${err instanceof Error ? err.message : String(err)}`);
+        });
+        // stdio is piped (spawn's default) but only stdout/stdin are wired
+        // up above; an unread stderr pipe fills at ~64KB and blocks the
+        // child forever. Drain it — at trace level, since it's third-party
+        // output — see drainProxyCommandStderr().
+        drainProxyCommandStderr(child.stderr, (line) => this.logger.trace(`ProxyCommand stderr: ${line}`));
+        this.proxyCommandProcess = child;
+        return proxyStream;
+    }
+
     private async openTunnel(localPort: number, remotePortOrSocketPath: number | string) {
+        // Fork: this run's own, read before the first `await` — a newer run may replace the fields.
+        const sshConnection = this.sshConnection;
+        const socksTunnel = this.socksTunnel;
         localPort = localPort > 0 ? localPort : await findRandomPort();
 
         const disposables: vscode.Disposable[] = [];
         const remotePort = typeof remotePortOrSocketPath === 'number' ? remotePortOrSocketPath : undefined;
         const remoteSocketPath = typeof remotePortOrSocketPath === 'string' ? remotePortOrSocketPath : undefined;
-        if (this.socksTunnel && remotePort) {
+        if (socksTunnel && remotePort) {
             const forwardingServer = await new Promise<net.Server>((resolve, reject) => {
-                this.logger.trace(`Creating forwarding server ${localPort}(local) => ${this.socksTunnel!.localPort!}(socks) => ${remotePort}(remote)`);
+                this.logger.trace(`Creating forwarding server ${localPort}(local) => ${socksTunnel.localPort!}(socks) => ${remotePort}(remote)`);
                 const socksOptions: SocksClientOptions = {
                     proxy: {
                         host: '127.0.0.1',
-                        port: this.socksTunnel!.localPort!,
+                        port: socksTunnel.localPort!,
                         type: 5
                     },
                     command: 'connect',
@@ -1127,8 +994,16 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                     // Fork: `net.Server` ignores the listener's return value; the body
                     // catches every failure itself, so the promise is safe to drop.
                     .on('connection', (socket: net.Socket) => void (async () => {
+                        // Fork: from the start — a client that resets while the SOCKS
+                        // handshake runs would otherwise raise an uncaught 'error'.
+                        socket.on('error', () => socket.destroy());
                         try {
                             const socksConn = await SocksClient.createConnection(socksOptions);
+                            if (socket.destroyed) {
+                                // Fork: nobody is left to use, or end, the remote connection.
+                                socksConn.socket.destroy();
+                                return;
+                            }
                             // An unhandled 'error' on either end of the pipe (e.g. ECONNRESET) would
                             // otherwise be an uncaught exception that kills the extension host.
                             // Destroy the counterpart so the pipe tears down cleanly instead.
@@ -1158,7 +1033,7 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
             });
         } else {
             this.logger.trace(`Opening tunnel ${localPort}(local) => ${remotePortOrSocketPath}(remote)`);
-            const tunnelConfig = await this.sshConnection!.addTunnel({
+            const tunnelConfig = await sshConnection!.addTunnel({
                 name: `ssh_tunnel_${localPort}_${remotePortOrSocketPath}`,
                 remoteAddr: '127.0.0.1',
                 remotePort,
@@ -1169,7 +1044,7 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                 dispose: () => {
                     // Fork: fire-and-forget — closing a named tunnel never rejects, and
                     // `dispose` is synchronous by contract.
-                    void this.sshConnection?.closeTunnel(tunnelConfig.name);
+                    void sshConnection?.closeTunnel(tunnelConfig.name);
                     this.logger.trace(`Tunnel ${tunnelConfig.name} closed`);
                 }
             });
@@ -1178,83 +1053,11 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
         return new TunnelInfo(localPort, remotePortOrSocketPath, disposables);
     }
 
-    /**
-     * Build the ssh2 `hostVerifier` for a target (the destination or a ProxyJump
-     * hop). Upstream shipped none, so every host key was accepted silently — any
-     * MITM went through. We verify the presented key against known_hosts: a known
-     * key connects, an unseen host prompts for first-connect consent (then records
-     * it), and a changed key hard-fails with no click-through. All decision/record
-     * logic is the pure, unit-tested `verifyKnownHost`; this only adds the vscode
-     * UI and bridges ssh2's key argument (see below).
-     */
-    private buildHostVerifier(
-        host: string,
-        port: number,
-        // Fork: the known-hosts files and HostKeyAlias OpenSSH would use for this host.
-        hostConfig: { UserKnownHostsFile?: string | string[]; GlobalKnownHostsFile?: string | string[]; HostKeyAlias?: string }
-    ): ssh2.HostVerifier {
-        const identity = knownHostsLookupName(host, port, hostConfig.HostKeyAlias);
-        const files = knownHostsFiles(hostConfig.UserKnownHostsFile, hostConfig.GlobalKnownHostsFile);
-        // We never set `hostHash`, so ssh2 hands us the raw wire-format host-key Buffer.
-        // known_hosts stores that blob base64-encoded, which is what verifyKnownHost
-        // compares against.
-        return (key, callback) => {
-            void verifyKnownHost({
-                host: identity,
-                key,
-                promptForUnknownHost: (id, fingerprint) => this.promptNewHostKey(id, fingerprint),
-            }, files).then(
-                ({ verdict, verified }) => {
-                    // A refusal is otherwise silent — ssh2 just fails the connect and the
-                    // user sees "Could not establish connection" with no reason. Each
-                    // refusing verdict gets its own wording; see hostKeyRejectionNotice().
-                    const notice = hostKeyRejectionNotice(verdict, identity);
-                    if (notice) {
-                        this.logger.error(notice.logMessage);
-                        void vscode.window.showErrorMessage(notice.message, { modal: true });
-                    }
-                    callback(verified);
-                },
-                (err) => {
-                    // Read/record failure (e.g. EACCES) — fail closed, never accept.
-                    this.logger.error(`Host key verification errored for ${identity}`, err);
-                    callback(false);
-                },
-            );
-        };
-    }
-
-    /**
-     * Fork: the host-key algorithm order for a target, from the key types its
-     * known-hosts files (the same ones {@link buildHostVerifier} reads) hold for it.
-     */
-    private async preferredHostKeyAlgorithms(
-        host: string,
-        port: number,
-        hostConfig: { UserKnownHostsFile?: string | string[]; GlobalKnownHostsFile?: string | string[]; HostKeyAlias?: string }
-    ): Promise<Pick<ssh2.ConnectConfig, 'algorithms'>> {
-        const identity = knownHostsLookupName(host, port, hostConfig.HostKeyAlias);
-        const files = knownHostsFiles(hostConfig.UserKnownHostsFile, hostConfig.GlobalKnownHostsFile);
-        return hostKeyAlgorithms(await readKnownHostKeyTypes(identity, files));
-    }
-
-    /**
-     * First-connect consent prompt for an unknown host key (OpenSSH-style wording,
-     * fingerprint shown). Cancelling or dismissing the modal rejects the key.
-     */
-    private async promptNewHostKey(identity: string, fingerprint: string): Promise<boolean> {
-        const cont = 'Continue';
-        const answer = await vscode.window.showWarningMessage(
-            `The authenticity of host '${identity}' can't be established.\nKey fingerprint is ${fingerprint}.\n\nAre you sure you want to continue connecting? The key will be added to your known_hosts file.`,
-            { modal: true },
-            cont,
-        );
-        return answer === cont;
-    }
-
-    private getSSHAuthHandler(sshUser: string, sshHostName: string, identityKeys: SSHKey[], preferredAuthentications: string[]) {
+    private getSSHAuthHandler(sshUser: string, sshHostName: string, identityKeys: SSHKey[], preferredAuthentications: string[], sshAgentSock: string | undefined, userPrompts: ConnectPrompts) {
         let passwordRetryCount = PASSWORD_RETRY_COUNT;
         let keyboardRetryCount = PASSWORD_RETRY_COUNT;
+        // Fork: set when the server let an agent key sign — see where it is read.
+        let agentKeySigned = false;
         identityKeys = identityKeys.slice();
         return async (methodsLeft: string[] | null, _partialSuccess: boolean | null, callback: NextAuth) => {
             // ssh2 invokes this handler without awaiting it (it's a plain
@@ -1273,7 +1076,26 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                         username: sshUser,
                     });
                 }
-                if (methodsLeft.includes('publickey') && identityKeys.length && preferredAuthentications.includes('publickey')) {
+                if (agentKeySigned) {
+                    // Fork: the server accepted the agent key and still wants more
+                    // (`AuthenticationMethods publickey,password`). ssh2 records which methods
+                    // are left only for the other auth types, so `methodsLeft` still says
+                    // `publickey` and the second factor was never asked for. `none` makes the
+                    // server repeat its list. Only then: each `none` counts towards MaxAuthTries.
+                    agentKeySigned = false;
+                    return callback({
+                        type: 'none',
+                        username: sshUser,
+                    });
+                }
+                // Fork: in PreferredAuthentications order, as OpenSSH does; upstream only used it as a filter.
+                const attemptsLeft: Record<string, number | undefined> = {
+                    'publickey': identityKeys.length,
+                    'password': passwordRetryCount,
+                    'keyboard-interactive': keyboardRetryCount,
+                };
+                const method = preferredAuthentications.find((name) => methodsLeft.includes(name) && attemptsLeft[name]);
+                if (method === 'publickey') {
                     const identityKey = identityKeys.shift()!;
 
                     this.logger.info(identityKey.parsedKey
@@ -1290,7 +1112,14 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                                     // Invariant: agentSupport is only ever set alongside a resolved parsedKey (see identityFiles.ts).
                                     callback(undefined, [identityKey.parsedKey!]);
                                 }
-                            }(this.sshAgentSock!)
+                                override sign(pubKey: ParsedKey, data: Buffer, options?: ssh2.SigningRequestOptions | ssh2.SignCallback, cb?: ssh2.SignCallback): boolean {
+                                    const [request, done] = typeof options === 'function' ? [undefined, options] : [options, cb];
+                                    return super.sign(pubKey, data, request, (err, signature) => {
+                                        agentKeySigned = !err;
+                                        done?.(err, signature);
+                                    });
+                                }
+                            }(sshAgentSock!)
                         });
                     }
                     if (identityKey.isPrivate && identityKey.parsedKey) {
@@ -1305,17 +1134,25 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                         return callback(null);
                     }
 
-                    const keyBuffer = await fs.promises.readFile(identityKey.filename);
+                    let keyBuffer: Buffer;
+                    try {
+                        keyBuffer = await fs.promises.readFile(identityKey.filename);
+                    } catch (err) {
+                        // Fork: readable `.pub`, unreadable key — one bad file must not end the
+                        // whole authentication (the catch below does), other keys may work.
+                        this.logger.info(`Skipping identity file ${identityKey.filename}: ${err instanceof Error ? err.message : String(err)}`);
+                        return callback(null);
+                    }
                     let result = ssh2.utils.parseKey(keyBuffer); // First try without passphrase
                     // Fork: every encrypted format (OpenSSH, legacy PEM, PPK) — see isPassphraseRequired().
                     if (isPassphraseRequired(result)) {
                         let passphraseRetryCount = PASSPHRASE_RETRY_COUNT;
                         while (result instanceof Error && passphraseRetryCount > 0) {
-                            const passphrase = await vscode.window.showInputBox({
+                            const passphrase = await userPrompts.ask(() => vscode.window.showInputBox({
                                 title: `Enter passphrase for ${identityKey.filename}`,
                                 password: true,
                                 ignoreFocusOut: true
-                            });
+                            }));
                             if (!passphrase) {
                                 break;
                             }
@@ -1335,68 +1172,64 @@ export class RemoteSSHResolver implements vscode.RemoteAuthorityResolver, vscode
                         key
                     });
                 }
-                if (methodsLeft.includes('password') && passwordRetryCount > 0 && preferredAuthentications.includes('password')) {
+                if (method === 'password') {
                     if (passwordRetryCount === PASSWORD_RETRY_COUNT) {
                         this.logger.info(`Trying password authentication`);
                     }
 
-                    const password = await vscode.window.showInputBox({
+                    const password = await userPrompts.ask(() => vscode.window.showInputBox({
                         title: `Enter password for ${sshUser}@${sshHostName}`,
                         password: true,
                         ignoreFocusOut: true
-                    });
+                    }));
                     passwordRetryCount--;
 
-                    return callback(password
-                        ? {
-                            type: 'password',
-                            username: sshUser,
-                            password
-                        }
-                        : false);
+                    if (!password) {
+                        return userPrompts.cancel();
+                    }
+                    return callback({
+                        type: 'password',
+                        username: sshUser,
+                        password
+                    });
                 }
-                if (methodsLeft.includes('keyboard-interactive') && keyboardRetryCount > 0 && preferredAuthentications.includes('keyboard-interactive')) {
+                if (method === 'keyboard-interactive') {
                     if (keyboardRetryCount === PASSWORD_RETRY_COUNT) {
                         this.logger.info(`Trying keyboard-interactive authentication`);
                     }
+                    // Fork: counted per attempt, not per round of prompts: a password and a code
+                    // asked in two rounds used up two, and a server that refuses without asking
+                    // anything used up none, so it was asked again without end.
+                    keyboardRetryCount--;
 
                     return callback({
                         type: 'keyboard-interactive',
                         username: sshUser,
-                        prompt: (_name, _instructions, _instructionsLang, prompts, finish) => void (async () => {
+                        prompt: (_name, instructions, _instructionsLang, prompts, finish) => void (async () => {
                             // Same fire-and-forget hazard as the outer handler: ssh2 calls
                             // `prompt` without awaiting it, so a throw here (e.g.
                             // showInputBox rejecting) would otherwise leave `finish` never
                             // called and this keyboard-interactive attempt stalled until
-                            // `readyTimeout`. Treat a failure like a user cancel — finish
-                            // with a full-length padded response array (never a short one,
-                            // which would desync the protocol) and mark retries exhausted.
+                            // `readyTimeout`. Treat a failure like a user cancel.
                             try {
                                 const responses: string[] = [];
-                                let cancelled = false;
                                 for (const prompt of prompts) {
-                                    const response = await vscode.window.showInputBox({
+                                    const response = await userPrompts.ask(() => vscode.window.showInputBox({
                                         title: `(${sshUser}@${sshHostName}) ${prompt.prompt}`,
+                                        // Fork: the server's own text, e.g. the challenge a code answers (RFC 4256 3.2: "SHOULD be displayed").
+                                        prompt: instructions.trim() || undefined,
                                         password: !prompt.echo,
                                         ignoreFocusOut: true
-                                    });
+                                    }));
                                     if (response === undefined) {
-                                        cancelled = true;
-                                        break;
+                                        return userPrompts.cancel();
                                     }
                                     responses.push(response);
                                 }
-                                const { finishWith, retriesExhausted } = buildKeyboardInteractiveFinish(prompts.length, responses, cancelled);
-                                if (retriesExhausted) {
-                                    keyboardRetryCount = 0;
-                                } else {
-                                    keyboardRetryCount--;
-                                }
-                                finish(finishWith);
+                                finish(responses);
                             } catch (err) {
                                 this.logger.error(`Keyboard-interactive prompt failed`, err);
-                                keyboardRetryCount = 0;
-                                finish(buildKeyboardInteractiveFinish(prompts.length, [], true).finishWith);
+                                userPrompts.cancel();
                             }
                         })()
                     });

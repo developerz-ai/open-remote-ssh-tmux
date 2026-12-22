@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { isProxyDisabled } from '../src/authResolver';
+import { isProxyDisabled } from '../src/ssh/connectTarget';
 
 // `none` is the documented OpenSSH way to *cancel* a proxy inherited from an
 // earlier or wildcard block (ssh_config(5), ProxyCommand/ProxyJump). ssh-config's
-// first-seen-wins `compute()` faithfully returns `'none'`, and `'none'` is truthy,
+// first-seen-wins evaluation faithfully returns `'none'`, and `'none'` is truthy,
 // so the resolver used to take the proxy branch anyway:
 //
 //     Host internal

@@ -77,3 +77,32 @@ describe('Log.trace level gating', () => {
         expect(linesOf(log)).toHaveLength(1);
     });
 });
+
+// What `data` may be: anything a `catch` hands over.
+describe('Log data formatting', () => {
+    const written = (data: unknown) => {
+        const log = new Log('test');
+        log.info('message', data);
+        return linesOf(log).slice(1);
+    };
+
+    it('writes a primitive as it is, and an Error with its stack', () => {
+        const error = new Error('boom');
+        expect(written('text')).toEqual(['text']);
+        expect(written(42)).toEqual(['42']);
+        expect(written(error)).toEqual([error.stack]);
+    });
+
+    it('falls back to the message of an Error without a stack', () => {
+        expect(written(Object.assign(new Error('boom'), { stack: undefined }))).toEqual(['boom']);
+    });
+
+    it('writes the message of a failed result, and inspects any other object', () => {
+        expect(written({ success: false, message: 'refused', detail: 1 })).toEqual(['refused']);
+        expect(written({ success: true, message: 'fine' })).toEqual([`{ success: true, message: 'fine' }`]);
+    });
+
+    it('writes no second line without data', () => {
+        expect(written(undefined)).toEqual([]);
+    });
+});

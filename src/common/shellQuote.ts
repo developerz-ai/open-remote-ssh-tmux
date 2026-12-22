@@ -1,5 +1,5 @@
 // Leaf utility — depends on nothing in the project (see CLAUDE.md `common/*`
-// dependency rule). Shared by `src/tmux/tmuxSession.ts` (building tmux command
+// dependency rule). Shared by `src/tmux/*` and `src/clipboard/*` (building remote command
 // lines) and `src/ssh/sshConnection.ts` (quoting `exec`/`execPartial` params)
 // so both a hostile workspace path and a hostile task/exec argument are inert
 // shell words rather than an injection surface.
@@ -11,6 +11,23 @@
  */
 export function escapeShellArg(value: string): string {
     return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * `script` as one command line that every login shell hands to POSIX `sh` byte for byte.
+ *
+ * POSIX single quotes ({@link escapeShellArg}) are not enough for the OUTERMOST word: fish
+ * reads `\\` and `\'` inside them as escapes, csh expands `!` there. Under both, commands were
+ * refused by the login shell itself, or did something else. So the three characters leave the
+ * quotes and are backslash-escaped, which bash, zsh, dash, fish and tcsh read alike
+ * (verified on the rig). A newline cannot be written in any way they all accept, so a script
+ * holding one (a folder name may) is sent `printf %b`-encoded and evaluated by `sh`.
+ */
+export function loginShellCommand(script: string): string {
+    const oneLine = script.includes('\n')
+        ? `eval "$(printf %b ${escapeShellArg(script.replace(/\\/g, '\\\\').replace(/\n/g, '\\n'))})"`
+        : script;
+    return `sh -c '${oneLine.replace(/['\\!]/g, char => `'\\${char}'`)}'`;
 }
 
 /**

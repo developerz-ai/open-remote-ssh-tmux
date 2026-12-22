@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { hostKeyRejectionNotice } from '../src/authResolver';
+import { hostKeyRejectionNotice } from '../src/hostKeyVerifier';
 
 // `buildHostVerifier` refuses a bad host key by handing ssh2 `callback(false)` —
 // correct but silent, so the user just sees an opaque "Could not establish

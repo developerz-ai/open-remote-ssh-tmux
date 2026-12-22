@@ -1,8 +1,30 @@
+import { isNullable } from '@zokugun/is-it-type';
+
 // Fork: a port outside 1-65535 is not a destination. `:0` used to be dropped by `toString`
 // (silently connecting on 22) and `:99999` only failed later as an opaque connect error.
 // The empty hostname is what callers already treat as "not a valid destination".
 function validPort(port: number | undefined): boolean {
     return port === undefined || (Number.isInteger(port) && port >= 1 && port <= 65535);
+}
+
+/**
+ * Fork: `ssh://[user@]host[:port]`, which ssh_config(5) allows as a ProxyJump hop and ssh as a
+ * destination, in the plain form. The user part of a URI is percent-encoded.
+ */
+function fromURI(dest: string): string {
+    const uri = /^ssh:\/\/(?:(.*)@)?(.*?)\/?$/i.exec(dest);
+    if (!uri) {
+        return dest;
+    }
+    const [, user, host] = uri;
+    if (user === undefined) {
+        return host;
+    }
+    try {
+        return `${decodeURIComponent(user)}@${host}`;
+    } catch {
+        return `${user}@${host}`; // a bare `%`: not encoded after all
+    }
 }
 
 export default class SSHDestination {
@@ -14,6 +36,7 @@ export default class SSHDestination {
     }
 
     static parse(dest: string): SSHDestination {
+        dest = fromURI(dest);
         let user: string | undefined;
         const atPos = dest.lastIndexOf('@');
         if (atPos !== -1) {
@@ -84,8 +107,11 @@ export default class SSHDestination {
                 data !== null &&
                 typeof (data as { hostName?: unknown }).hostName === 'string'
             ) {
-                const decoded = data as { hostName: string; user?: string; port?: number };
-                return new SSHDestination(decoded.hostName, decoded.user, decoded.port);
+                // Fork: the same goes for the other two; an unusable port is refused as in parse().
+                const { hostName, user, port } = data as { hostName: string; user?: unknown; port?: unknown };
+                if ((typeof user === 'string' || isNullable(user)) && (typeof port === 'number' || isNullable(port))) {
+                    return validPort(port ?? undefined) ? new SSHDestination(hostName, user ?? undefined, port ?? undefined) : INVALID_DESTINATION;
+                }
             }
         } catch {
             // ignore
@@ -95,7 +121,9 @@ export default class SSHDestination {
     }
 
     toEncodedString(): string {
-        return this.toString().replace(/[A-Z]/g, (ch) => `\\x${ch.charCodeAt(0).toString(16).toLowerCase()}`);
+        // Fork: and a `\` that starts what parseEncoded() would decode (`corp\xaden`), only that one:
+        // any other name keeps the encoding its saved windows carry.
+        return this.toString().replace(/[A-Z]|\\(?=x[0-9a-f]{2})/g, (ch) => `\\x${ch.charCodeAt(0).toString(16).toLowerCase()}`);
     }
 }
 

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { expandTokens, resolveHopPort, resolveHostName, resolveProxyJumpHop, resolveUser, buildKeyboardInteractiveFinish, connectionsToClose } from '../src/authResolver';
+import { connectionsToClose } from '../src/authResolver';
+import { expandTokens, resolveHopPort, resolveHostName, resolveProxyJumpHop, resolveUser } from '../src/ssh/connectTarget';
 import type SSHConnection from '../src/ssh/sshConnection';
 
 // `expandTokens` replaces OpenSSH-style `%x` config tokens (HostName, ProxyCommand
@@ -119,44 +120,6 @@ describe('resolveHostName', () => {
 
     it('keeps %% as a literal %', () => {
         expect(resolveHostName('a%%b', 'x')).toBe('a%b');
-    });
-});
-
-// `buildKeyboardInteractiveFinish` decides what to hand ssh2's keyboard-interactive
-// `finish()` callback. Before this fix (`src/authResolver.ts:602-618`), cancelling a
-// prompt mid-sequence (`showInputBox` returning `undefined`) broke out of the
-// collection loop and called `finish()` with a *shorter* array than `prompts`,
-// desyncing the protocol, and then unconditionally decremented the retry counter
-// (already zeroed on cancel) into negative territory. The fix always sends a
-// full-length array and reports whether retries should be considered exhausted so
-// the retry counter is set exactly once, never decremented past that.
-describe('buildKeyboardInteractiveFinish', () => {
-    it('passes collected responses through unchanged when not cancelled', () => {
-        expect(buildKeyboardInteractiveFinish(2, ['a', 'b'], false)).toEqual({
-            finishWith: ['a', 'b'],
-            retriesExhausted: false,
-        });
-    });
-
-    it('pads a cancelled mid-sequence response array out to the full prompt count', () => {
-        expect(buildKeyboardInteractiveFinish(3, ['a'], true)).toEqual({
-            finishWith: ['a', '', ''],
-            retriesExhausted: true,
-        });
-    });
-
-    it('pads from empty when cancelled on the very first prompt', () => {
-        expect(buildKeyboardInteractiveFinish(2, [], true)).toEqual({
-            finishWith: ['', ''],
-            retriesExhausted: true,
-        });
-    });
-
-    it('never truncates below the prompt count even if responses is somehow longer', () => {
-        expect(buildKeyboardInteractiveFinish(1, ['a', 'b'], true)).toEqual({
-            finishWith: ['a'],
-            retriesExhausted: true,
-        });
     });
 });
 
