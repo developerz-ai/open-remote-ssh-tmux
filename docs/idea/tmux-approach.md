@@ -114,7 +114,7 @@ pivot, just swap the injection point in `terminalProvider.ts`.
   schema during `09` acceptance testing), so making tmux "the default terminal on a
   resolved Unix host" (as stated above) still needs exactly one settings write:
   `terminal.integrated.defaultProfile.linux`, **Workspace**-scoped and only when unset
-  (`extension.ts#setDefaultTerminalProfileIfUnset`) — never User/Global, never
+  (`src/tmux/defaultProfile.ts`) — never User/Global, never
   overriding a choice already made. This is narrower than Route B and was missing from
   the original v1.0.0 RC; `09`'s matrix row 1 caught it (fresh terminal launched plain
   bash, zero tmux sessions on the remote) alongside a second bug in the same area: the
@@ -136,7 +136,7 @@ The v1.0.0 design neutralised VS Code's persistent-terminal layer
 layouts on every reload, so it was reversed (1.1.0): VS Code persists and revives
 the *tabs* and their layout, tmux owns the *processes*, and every revive is
 answered by the profile provider with the same session — never a new one
-(`REVIVE_GRACE_MS` / `REVIVE_DEADLINE_MS` in `terminalProvider.ts` explain the
+(`REVIVE_GRACE_MS` / `REVIVE_DEADLINE_MS` in `reviveWait.ts` explain the
 ordering). One owner per concern, so re-attach is predictable.
 
 ## Session lifecycle — no zombies

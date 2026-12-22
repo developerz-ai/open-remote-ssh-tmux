@@ -29,7 +29,7 @@ lines alone rarely say *why*.
 | Line | Level | Meaning |
 |---|---|---|
 | `Tmux terminal layer wired successfully` | Trace | Persistent terminals are on for this window. |
-| `Tmux wiring failed: …` | Trace | Wiring threw; terminals are plain shells until the next connect. The message says why. |
+| `Tmux wiring failed: …` | Info | Wiring threw; terminals are plain shells until the next connect. The message says why. |
 | `Persistent terminals: the remote did not answer the capability check — plain shells for now, retrying on reconnect` | Info | The tmux check (5 s limit) got no answer. Nothing is cached; the next connect checks again. |
 | `Persistent terminals: the remote did not answer in time — opening a plain shell for this terminal` | Info | One **New Terminal** could not reach the remote; that one terminal is a plain shell. For 5 s after such a failure, further new terminals are plain shells at once instead of waiting again. |
 | `Persistent terminals: close watch failed: …` | Trace | The remote could not be set up to notice this window closing. Another machine then waits for 2 minutes without typing before taking the terminals over. |
@@ -81,7 +81,12 @@ All are ordinary, non-modal notifications.
 - **"Terminals on this host may not survive a disconnect: the host ends your
   processes when you log out."** Shown once per host — see the next section.
 - **"remote.SSH.tmux.enabled is set to "on" … but tmux is not available on this
-  remote."** Install tmux 2.6 or newer on the remote, or set the setting to `auto`.
+  remote."** Install tmux 2.6 or newer on the remote, or set the setting to `auto`. The
+  message says so when the reason is another one: the installed tmux is too old, or the
+  remote runs Windows, where persistent terminals are not supported.
+- **"npm finished while you were away."**, **"claude has been quiet for 40 min."** One
+  notification after a reconnect, when you were away for 5 minutes or more.
+  **[Show]** goes to the terminal. `remote.SSH.tmux.awayNotice` turns it off.
 
 ## Terminals closed after disconnect
 

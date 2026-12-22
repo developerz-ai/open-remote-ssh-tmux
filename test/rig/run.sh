@@ -112,4 +112,7 @@ export RIG_KEY="${work}/id_ed25519"
 echo "rig: targets ${RIG_TARGETS}"
 
 cd "${repo_root}"
-npx --no -- vitest run --project integration "${vitest_args[@]}"
+# One worker per test file, not per CPU: the tests wait on the remote (about 12 s of CPU in
+# 120 s of tests), and each file has a login user, so a tmux server, to itself.
+test_files=(test/integration/*.itest.ts)
+npx --no -- vitest run --project integration --maxWorkers="${#test_files[@]}" "${vitest_args[@]}"

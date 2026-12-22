@@ -18,11 +18,12 @@ test/rig/edh/run.sh --list                                   # the rows, without
 
 Needs docker on Linux only — nothing is installed on the host and the host display is never used.
 The first run builds three images (rig tmux, `orst-edh-remote`, `orst-edh-client`; a few
-minutes, then cached). Output: `EDH_OUT` (default a fresh `mktemp -d`) holds `results.tsv`
+minutes, then cached), and a remote variant only when a chosen row runs on it. Output: `EDH_OUT` (default a fresh `mktemp -d`) holds `results.tsv`
 (row, PASS/FAIL/NOT-AUTOMATED/NOT-RUN, duration, dir; one file whatever the number of jobs, in
 the order asked for) and per row a `transcript.txt`, the `… .remote-ssh.log` ("Remote - SSH"
 output channel), screenshots (`*.png`) and `remote-state.txt`. Exit status 0 only when every
-selected row passed.
+selected row passed, no job failed and the results could be written. An older `results.tsv` in
+`EDH_OUT` is removed first.
 
 ## Running rows in parallel
 
@@ -57,11 +58,11 @@ split everywhere). A failed shard uploads its whole `EDH_OUT` as the artifact `e
 | `job.sh` | one job: its own network, remote and clients, on which it runs the rows no other job has taken |
 | `remote.Dockerfile` | `orst-tmux-rig:<EDH_TMUX>` (default 3.4) + user `wedh` with the VSCodium REH pre-installed at `~/.vscodium-server/bin/<commit>` (no download at connect; the rig has no wget/curl); user `wpw` likewise, password-only in sshd (row 51 sets a random password per run) |
 | `remote-variants.Dockerfile` | the same remote with one change, per row header `# edh: remote=<target>`: `notmux` (row 12, no tmux binary), `logind` (row 36, a `loginctl` stub, `remote/loginctl-kill-user-processes`, answering `KillUserProcesses=yes`). Same host keys, so the clients' pinned entry holds |
-| `client.Dockerfile` | Debian + pinned VSCodium (`run.sh`: version + sha256) + Xvfb + xdotool + ImageMagick + `ss`; user `pc`; row 17's probe extension (`fixtures/edh-probe-ext`, `"extensionKind": ["workspace"]`) zipped into `/opt/edh/edh-probe-0.0.1.vsix` (row 17 copies it to the remote and installs it from there) |
+| `client.Dockerfile` | Debian + pinned VSCodium (`run.sh`: version + sha256) + Xvfb + xdotool + ImageMagick + `ss` + `xclip`; user `pc`; the previous release's `.vsix` (`run.sh`: `RELEASED_VERSION` + sha256, bump it with every release) for the rows that upgrade from it; row 17's probe extension (`fixtures/edh-probe-ext`, `"extensionKind": ["workspace"]`) zipped into `/opt/edh/edh-probe-0.0.1.vsix` (row 17 copies it to the remote and installs it from there) |
 | `client/entrypoint.sh` | key + `~/.ssh/config` + pinned host key (`ssh-keyscan`; pristine copies kept for `reset_client`), `argv.json` `enable-proposed-api` (as README "Activation"), Xvfb `:99 -nolisten tcp`, installs the mounted `.vsix` |
 | `client/settings.json` | quiet start-up, no confirmations, in-workbench dialogs (`window.dialogStyle: custom`, so a modal takes Enter/Esc), `remote.SSH.remotePlatform`, driver commands in `commandsToSkipShell`, and `-workbench.action.toggleSidebarVisibility` so Ctrl+B reaches the terminal (stock VS Code eats it — upstream behaviour, not this extension) |
-| `client/keybindings.json` | Ctrl+Alt+Shift+F1 new terminal, F2 reload window, F3 close window, F4 kill terminal, F5 focus terminal, F6 Remote-SSH: Connect to Host..., F7 Remote Explorer, F8 clear notifications, F9 Forward a Port |
-| `client/dom.js` | asks VSCodium, over its DevTools port on the client's loopback, whether an element is on screen (`lib.sh` `dom`) — used to wait, never to assert |
+| `client/keybindings.json` | Ctrl+Alt+Shift+F1 new terminal, F2 reload window, F3 close window, F4 kill terminal, F5 focus terminal, F6 Remote-SSH: Connect to Host..., F7 Remote Explorer, F8 clear notifications, F9 Forward a Port, F10 show the notification center |
+| `client/dom.js` | asks VSCodium, over its DevTools port on the client's loopback, whether an element is on screen and what it says (`lib.sh` `dom`, `dom_text`) — used to wait, and to assert only what nobody but the editor knows (which notification it shows) |
 | `lib.sh` | remote probes, client control (`palette`, `file_dialog`, `set_setting`, `EDH_CONNECT_HOST`/`EDH_CONNECT_WS` for another alias or folder), remote variants (`ensure_remote`), `wait_until`/`wait_stable`/`wait_dom`/`expect` |
 | `rows/*.sh` | one per row; header settings, one per line: `# edh: machines=2` starts the second client ("laptop"), `# edh: remote=<target>` runs the row against a remote variant, `# edh: alone=yes` keeps other rows from running beside it, `# edh: seconds=<n>` is roughly how long it takes (30 when absent; only spreads the work) |
 
@@ -83,7 +84,7 @@ Every docker call is under `timeout`; nothing attaches a TTY.
 
 Between rows: VSCodium is killed, its user-data and log dirs wiped and `~/.ssh` restored; on
 the remote every `wedh`/`wpw` process (vscode-server, pty host, tmux server, sshd sessions) is
-killed and per-row files removed (remote-installed extensions, `~/.tmux.conf`, hostile folders). Rows that kill a machine (`23`) get a fresh one from the next row's
+killed and per-row files removed (remote-installed extensions, `~/.tmux.conf`, `~/.profile`, other folders, sshd settings). A client on which a row installed another version of the extension gets the one under test back. Rows that kill a machine (`23`) get a fresh one from the next row's
 `ensure_client`.
 
 ## Rows
@@ -124,6 +125,16 @@ killed and per-row files removed (remote-installed extensions, `~/.tmux.conf`, h
 | `51-password-auth` | base pass | user `wpw` (password only, random per run): the password input box → xdotool types it → connected, tmux session for `wpw`, password not in the log |
 | `52-hostkey-prompt` | base pass | empty `known_hosts`: connect stops at the host-key modal (screenshot), Enter accepts → connected and the remote's ed25519 key recorded; the second connect wires with no prompt |
 | `60-socket-deleted` | field bug 2026-12-18 | the tmux socket dir deleted while the window is closed: reopen restores the socket (log line), same session + creation time, same single tmux server, `sleep` alive, marker in scrollback, nothing pruned, 1 tmux / 0 plain |
+| `61-detach-session` | 1.6.0 | "Terminal: Detach Session" with a ticker running: 15 s later same session, client and process; "Go to Running Terminal..." brings it back (one client, none new); closing that tab ends it. "Attach to Session..." is not used: with an extension's profile as the default, VS Code opens a new terminal instead |
+| `61b-drag-tab` | 1.6.0 | a tab dragged into another window: session, client and process untouched 15 s later; "Go to Running Terminal..." in the first window brings it back, one client; closing it ends that session only |
+| `62-upgrade` | 1.6.0 | the previous release opens 2 terminals (ticker, scrollback); updated, reopened: same 2 sessions and names, one client each, tickers, scrollback; and once more after going back to the previous release |
+| `62b-upgrade-include` | 1.6.0 | the same for a host whose `HostName` is in a `Host` block of a file included below a `Host` line, which 1.5.1 did not read: the sessions get new names and are adopted (log line) |
+| `63-go-to-running` | 1.6.0 | picked by its program from a window on another folder: its folder opens in a second window, that terminal in front with the focus (typed text lands in it); from a window with no folder: in that window. No new session, one client each |
+| `64-away` | 1.6.0 | really waits 5 minutes: a program that ended while the window was closed gives exactly one notice, also when the host only notices after the close that an earlier connection had died; none after a 30 s link drop, none after a reload |
+| `65-tmux-tmpdir` | 1.6.0 | `TMUX_TMPDIR` exported in `~/.profile`: one session on one server, the same after a reload, gone on both servers once its tab is closed (1.5.1: the terminal ran on the profile's server while an empty session sat on the default one, a reload put a second client on it, and closing the tab left it running) |
+| `65b-tmux-tmpdir-upgrade` | 1.6.0 | the terminal 1.5.1 left on the profile's server is found after the update: same session, one client, ticker; closing its tab ends it |
+| `66-max-sessions` | 1.6.0 | sshd with `MaxSessions` 2, then 1: 2 terminals back after a reopen, one client each; New Terminal is persistent and ends with its tab |
+| `67-copy-diagnostics` | 1.6.0 | after a reconnect: the clipboard (`xclip`) holds the report with the terminal counts and log lines, and no host, user, folder, address, key or session name |
 
 "Tabs" are counted as the children of the remote VS Code pty host: one process per terminal
 VS Code keeps, `tmux: client` for ours and the login shell for a plain one. Both machines

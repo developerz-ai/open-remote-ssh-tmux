@@ -291,7 +291,7 @@ describe.runIf(process.platform === 'linux')('.github/scripts', () => {
 
         /** A release already on GitHub, holding `assets` (name to contents). */
         function existing(assets: Record<string, string>, overrides: Partial<Release> = {}): void {
-            const release: Release = { body: 'Release v1.0.0\n\n## Checksum (SHA-256)\nold\n', isDraft: false, assets: [], ...overrides };
+            const release: Release = { body: `Release v1.0.0\n\n## Checksum (SHA-256)\n${sha256('some older build')}\n`, isDraft: false, assets: [], ...overrides };
             for (const [name, contents] of Object.entries(assets)) {
                 fs.writeFileSync(path.join(remote, name), contents);
                 release.assets.push({ name, state: 'uploaded' });
@@ -429,8 +429,8 @@ else fail('unexpected: gh release ' + verb);
             expect(readRelease().body).toContain(sha256('built now'));
         });
 
-        it('corrects the checksum only, keeping what was added to the notes since', () => {
-            const body = (checksum: string) => `Release v1.0.0\n\n## Checksum (SHA-256)\n\`\`\`\n${checksum}\n\`\`\`\n\n**Upgrading:** read this first.\n`;
+        it.each(['', 'text'])('corrects the checksum only, keeping what was added to the notes since (fence label "%s")', (label) => {
+            const body = (checksum: string) => `Release v1.0.0\n\n## Checksum (SHA-256)\n\`\`\`${label}\n${checksum}\n\`\`\`\n\n**Upgrading:** read this first.\n`;
             existing({ [asset]: 'released', [`${asset}.sha256`]: `${sha256('released')}  ${asset}\n` }, { body: body(sha256('lost build')) });
             const { status, output } = release();
 
@@ -603,6 +603,12 @@ describe.runIf(process.platform === 'linux')('test/rig/run.sh', () => {
         expect(called).toContain('docker up --detach --no-build --wait tmux-2.6 tmux-3.4');
         expect(called.find(call => call.startsWith('npx'))).toContain('targets=2.6=127.0.0.1:4242,3.4=127.0.0.1:4242');
         expect(called[called.length - 1]).toMatch(/^docker down /);
+    });
+
+    it('gives every test file a worker of its own', () => {
+        const files = fs.readdirSync(path.join(root, 'test', 'integration')).filter(name => name.endsWith('.itest.ts'));
+
+        expect(rig(['3.4']).called.find(call => call.startsWith('npx'))).toContain(`--project integration --maxWorkers=${files.length} `);
     });
 
     it('saves the image it had to build, and next time loads it instead', () => {

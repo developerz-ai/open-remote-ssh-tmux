@@ -118,7 +118,17 @@ shell instead, see [Troubleshooting](#troubleshooting).
   restart** leaves the terminals running. Reconnecting puts them back in their
   tabs, with their scrollback.
 - **Closing a terminal tab** ends that terminal and what runs in it, as in stock
-  open-remote-ssh.
+  open-remote-ssh. Dragging the tab to another window, or **Terminal: Detach
+  Session**, does not. **Go to Running Terminal...** brings a detached one back (the
+  editor's own **Attach to Session...** opens a new terminal instead).
+- **Finding what you left running.** **Remote-SSH: Go to Running Terminal...** lists
+  every persistent terminal on the host, in whatever folder: the program, the folder,
+  how long ago it last printed, and whether it is open somewhere. Picking one brings
+  it to the front, opening its folder first if need be.
+- **While you were away.** Reconnect after 5 minutes or more and one notification says
+  which programs finished or went quiet, for example "npm finished while you were
+  away." or "claude has been quiet for 40 min." Turn it off with
+  `remote.SSH.tmux.awayNotice`.
 - **Another machine.** Each window marks the terminals it opens with an id
   derived from a hash of its machine id (never the raw id). When a window's
   connection ends — the window closed, or the network dropped — the remote marks
@@ -145,6 +155,7 @@ shell instead, see [Troubleshooting](#troubleshooting).
 | `remote.SSH.tmux.enabled` | `auto` | `auto`: persistent terminals on Unix-like remotes, plain shells on Windows. `on`: show an error when the remote has no usable tmux (the connection still opens). `off`: plain shells only; turning it off while connected offers to close this workspace's terminals that are still running. |
 | `remote.SSH.tmux.historyLimit` | `50000` | Scrollback lines kept per terminal, `0` to `1000000`. |
 | `remote.SSH.tmux.handOff` | `auto` | What to do when this workspace's terminals are open on another machine. `auto`: move them here without asking if that machine has been idle for 2 minutes, otherwise offer. `ask`: always offer, never move them without a click. `never`: leave them on the other machine. |
+| `remote.SSH.tmux.awayNotice` | `true` | When you reconnect after 5 minutes or more, say once if a program in this folder's terminals finished or went quiet while you were away. Nothing is said when it is not certain. |
 | `remote.SSH.tmux.reapOnConnect` | `true` | Clean up dead terminals, and those older than `orphanMaxAgeDays`, when connecting. |
 | `remote.SSH.tmux.orphanMaxAgeDays` | `14` | Close a terminal no window has been attached to and that has had no activity for this many days. `0` keeps them forever. |
 | `remote.SSH.tmux.setDefaultProfile` | `true` | Make "Persistent Shell" the default profile so a plain **New Terminal** is persistent. Written as `terminal.integrated.defaultProfile.<platform>` at Workspace scope — into `.vscode/settings.json` **inside your remote folder**, a file your repository may track — and only when no default is set at any scope. Set to `false` to leave your settings alone and pick the profile from the terminal dropdown; that does not remove a value written earlier. |
@@ -176,8 +187,8 @@ remote and its **path** is pasted, which is all a CLI tool needs.
   can trigger completion or submit early on the incoming path.
 - Progress appears in the status bar only if the upload takes longer than
   ~300 ms, so the common case stays silent.
-- Images older than **48 hours** are swept on each connect, scoped to that one
-  directory (`-maxdepth 1 -type f -name '*.png'`).
+- Images older than **48 hours** are swept on each connect and after each paste, only
+  in that one directory and only the image files put there (png, jpg, gif, webp).
 - If there is no image on the clipboard, the keybinding falls through to an
   ordinary text paste — it never swallows a normal paste.
 
@@ -186,7 +197,7 @@ remote and its **path** is pasted, which is all a CLI tool needs.
 | Local OS | Tried first (silent) | Fallback |
 |----------|----------------------|----------|
 | Windows | PowerShell (built in) | editor panel |
-| macOS | `pngpaste` (`brew install pngpaste`) | editor panel |
+| macOS | `pngpaste` (`brew install pngpaste`), then `osascript` (built in) | editor panel |
 | Linux | `wl-paste` (Wayland), then `xclip` (X11) | editor panel |
 
 If no native reader is installed — or the platform has none — the extension
@@ -301,8 +312,11 @@ Scheduled checkups, briefs in [`.dz/schedules/`](.dz/schedules/), every Monday: 
   matched as OpenSSH does: hashed entries, `[host]:port`, `*`/`?` patterns, `!`
   negation, case-insensitively — so `@revoked * <key>` revokes that key everywhere.
   The key types already on file for a host are asked for first, so a host recorded
-  with only its RSA or ECDSA key is not refused as changed. `@cert-authority`
-  lines and `%`-tokens in those options are not supported.
+  with only its RSA or ECDSA key is not refused as changed. `%`-tokens and `${VAR}` in
+  `UserKnownHostsFile` are expanded; an entry that cannot be is an error, never "no
+  file". Every jump host is checked the same way. With `StrictHostKeyChecking yes` an
+  unknown host is refused; every other value asks. `@cert-authority` lines are not
+  supported: such a host is asked about.
 - **ProxyCommand** is run without a shell: the line is split into arguments (double
   quotes, and on Linux/macOS single quotes and backslash escapes) and `%h`, `%n`,
   `%p`, `%r`, `%%` are expanded — no pipes, redirects or `$VAR` unless the command is
@@ -326,6 +340,11 @@ Scheduled checkups, briefs in [`.dz/schedules/`](.dz/schedules/), every Monday: 
   (or in a `ProxyJump` entry) is used even when the config sets `User`/`Port` for that
   host, as with `ssh`. A `ProxyJump` host without a user of its own (in the entry or
   in its config) is logged in to as your local user, not as the destination's user.
+- **Jump hosts follow their own config:** their own `ProxyJump` or `ProxyCommand`,
+  keys and agent, as with `ssh`. Hosts that jump through each other in a circle are an
+  error.
+- **`SendEnv`** passes the matching local variables to the host, whose `AcceptEnv`
+  decides. A persistent terminal sees them only if that connection started tmux.
 
 Report vulnerabilities privately — see [SECURITY.md](SECURITY.md).
 
@@ -406,6 +425,7 @@ close terminals on the remote by hand, and where the log files are.
 |---|---|
 | Terminals are plain shells; `tmux ls` on the remote shows no `code-*` sessions | Check [Requirements](#requirements) and `argv.json` ([Activation](#activation)), then fully close and reopen the remote window. |
 | "Persistent Shell" is in the dropdown but **New Terminal** opens a normal shell | Another default profile is set. Set `terminal.integrated.defaultProfile.linux` (`.osx` on a macOS remote) to `Persistent Shell`, or remove your default so the extension can set it. |
+| Something is wrong and you want to report it | Run **Remote-SSH: Copy Diagnostics**: a report without host names, user names or folder paths. |
 | Every terminal is gone after a disconnect | The host ends your processes at logout — see [Terminals closed after disconnect](docs/troubleshooting.md#terminals-closed-after-disconnect). |
 | Terminals moved to another machine you did not expect to take them | That window was idle for 2 minutes — see `remote.SSH.tmux.handOff` and [Known limitations](#known-limitations). |
 

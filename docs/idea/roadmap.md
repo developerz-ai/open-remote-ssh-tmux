@@ -7,31 +7,40 @@ considered and explicitly deferred — recorded here so they aren't re-litigated
 or silently forgotten, per the "honesty over completeness" principle
 ([`principles.md`](principles.md)).
 
-## Session-manager tree view
+## Delivered in 1.6.0
 
-A tree view (mirroring `src/hostTreeView.ts`'s `sshHosts` view) listing tmux
-sessions on the connected host, with attach / create / rename / kill commands.
+- **Claude Code first-class attach**, as **Go to Running Terminal...**: every
+  persistent terminal on the host by what runs in it, from any window, without
+  knowing a session name.
+- **While you were away**: one notification after a reconnect when a program
+  finished or went quiet.
 
-**Why deferred:** the v1 release's attach-or-create + connect-time reap already
-satisfy "no zombies" without any UI — a tree view is a discoverability/power-user
-affordance, not a correctness requirement. Building it now would add UI surface
-before the underlying session model has a release's worth of real usage behind
-it. Candidate for a follow-up once the pure-logic layer (`src/tmux/tmuxSession.ts`)
-has proven itself.
+Both are UI that stock open-remote-ssh does not have. Neither mentions tmux, and
+terminals come back without them.
 
-## Claude Code first-class attach
+## Terminals tree view
 
-A dedicated command/UI to attach to "my long Claude Code task" by intent,
-rather than by knowing the deterministic session name.
+A permanent view (mirroring `src/hostTreeView.ts`) of the terminals on the
+connected host.
 
-**Why deferred:** v1 resolves this narrowly — `code-<hash>-0` (slot 0, the first
-terminal opened in a workspace) is a findable, deterministic name a long task
-naturally lands on, and `tmux attach -t code-<hash>-0` works from any client that
-knows the host+workspace. That is enough for the headline scenario in
-[`why.md`](why.md) without new UI. A first-class "my task" concept (naming by
-intent, e.g. tagging a session as *the* long-running one) is real, but depends on
-usage patterns not yet observed — revisit alongside the session-manager tree view
-above, since the two would likely share affordances.
+**Why deferred:** it repeats Go to Running Terminal, and it either polls the host
+or shows stale rows. `src/tmux/runningTerminals.ts` can feed it if that changes.
+
+## Local server download
+
+Fetch the VS Code server on the local machine and send it over the connection, for
+hosts without internet access (upstream #411 does this for its native backend).
+
+**Why deferred:** a large change to the install path, best made on its own.
+
+## ProxyCommand through a shell
+
+`ssh` runs a ProxyCommand with the user's shell, so redirects and `~` work in it
+(upstream #378). Here it is split into arguments and run without one.
+
+**Why deferred:** running without a shell is a stated security property (README,
+"Security"): no host or user name can become a command. Giving that up is the owner's
+decision. Until then `sh -c '...'` in the config opts in, per host.
 
 ## Mosh-over-tmux
 

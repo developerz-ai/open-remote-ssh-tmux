@@ -9,7 +9,7 @@ new_terminal "${EDH_PC}"
 wait_sessions_attached 1 || exit 1
 read -r name _ created < <(sessions)
 wait_prompt "${name}" || exit 1
-type_line "${EDH_PC}" 'while :; do date +%s > /tmp/edh-r05.tick; sleep 1; done & echo $! > /tmp/edh-r05.pid; echo MARKER-R05'
+type_line "${EDH_PC}" 'while :; do date +%s >> /tmp/edh-r05.tick; sleep 1; done & echo $! > /tmp/edh-r05.pid; echo MARKER-R05'
 wait_until "ticker pid recorded" 20 'rsh "test -s /tmp/edh-r05.pid"' || exit 1
 pid=$(rsh 'cat /tmp/edh-r05.pid')
 client=$(client_pids "${name}")
@@ -19,7 +19,7 @@ before_sshd=$(sshd_sessions)
 note "sshd sessions before the drop: ${before_sshd}"
 timeout 30 docker network disconnect --force "${EDH_NET}" "${EDH_PC}" || exit 1
 sleep 30 # stimulus timing: the link is down
-tick_at_return=$(rsh 'cat /tmp/edh-r05.tick')
+tick_at_return=$(rsh 'tail -n 1 /tmp/edh-r05.tick')
 timeout 30 docker network connect "${EDH_NET}" "${EDH_PC}" || exit 1
 
 new_sshd() {
@@ -35,7 +35,7 @@ dump_remote
 expect "same session (name + creation time)" '[[ "$(sessions | awk "{print \$1, \$3}")" == "${name} ${created}" ]]'
 expect "same tmux client — the terminal never went away" '[[ "$(client_pids "${name}")" == "${client}" ]]'
 expect "ticker ${pid} alive" 'rsh "kill -0 ${pid}"'
-expect "ticker kept ticking" '[[ $(rsh "cat /tmp/edh-r05.tick") -gt ${tick_at_return} ]]'
+expect "ticker kept ticking" '[[ $(rsh "tail -n 1 /tmp/edh-r05.tick") -gt ${tick_at_return} ]]'
 expect "marker in scrollback" 'pane_has "${name}" MARKER-R05'
 expect "pty host: 1 tmux, 0 plain" '[[ $(pty_tmux_count) -eq 1 && $(pty_plain_count) -eq 0 ]]'
 focus_terminal "${EDH_PC}"

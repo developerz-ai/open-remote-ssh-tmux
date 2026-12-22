@@ -10,14 +10,14 @@ new_terminal "${A}"
 wait_sessions_attached 1 || exit 1
 read -r name _ created < <(sessions)
 wait_prompt "${name}" || exit 1
-type_line "${A}" 'while :; do date +%s > /tmp/edh-r03b.tick; sleep 1; done & echo $! > /tmp/edh-r03b.pid; echo MARKER-R03B'
+type_line "${A}" 'while :; do date +%s >> /tmp/edh-r03b.tick; sleep 1; done & echo $! > /tmp/edh-r03b.pid; echo MARKER-R03B'
 wait_until "ticker pid recorded" 20 'rsh "test -s /tmp/edh-r03b.pid"' || exit 1
 pid=$(rsh 'cat /tmp/edh-r03b.pid')
 pc_client=$(client_pids "${name}")
 
 close_window "${A}"
 wait_until "PC VSCodium exited" 30 '! codium_running "${A}"' || true
-tick_at_close=$(rsh 'cat /tmp/edh-r03b.tick')
+tick_at_close=$(rsh 'tail -n 1 /tmp/edh-r03b.tick')
 
 connect "${B}" || exit 1
 expect "laptop holds the session (its own client, not the PC's leftover)" \
@@ -26,7 +26,7 @@ wait_stable 5 40 || true
 dump_remote
 expect "same session (name + creation time)" '[[ "$(sessions | awk "{print \$1, \$3}")" == "${name} ${created}" ]]'
 expect "ticker ${pid} alive" 'rsh "kill -0 ${pid}"'
-expect "ticker kept ticking through the hand-off" '[[ $(rsh "cat /tmp/edh-r03b.tick") -gt ${tick_at_close} ]]'
+expect "ticker kept ticking through the hand-off" '[[ $(rsh "tail -n 1 /tmp/edh-r03b.tick") -gt ${tick_at_close} ]]'
 expect "marker in scrollback" 'pane_has "${name}" MARKER-R03B'
 expect "pty host: 1 tmux, 0 plain" '[[ $(pty_tmux_count) -eq 1 && $(pty_plain_count) -eq 0 ]]'
 focus_terminal "${B}"

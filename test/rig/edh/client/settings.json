@@ -20,12 +20,14 @@
 		"workbench.action.terminal.new",
 		"workbench.action.terminal.kill",
 		"notifications.clearAll",
+		"notifications.showList",
 		"remote.tunnel.forwardCommandPalette",
 		"-workbench.action.toggleSidebarVisibility"
 	],
 	"remote.SSH.remotePlatform": {
 		"edh-remote": "linux",
 		"edh-viajump": "linux",
-		"edh-pw": "linux"
+		"edh-pw": "linux",
+		"edh-upgrade": "linux"
 	}
 }

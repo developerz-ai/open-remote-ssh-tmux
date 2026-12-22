@@ -43,7 +43,7 @@ COPY sshd_config /etc/ssh/sshd_config.d/rig.conf
 COPY entrypoint.sh /usr/local/sbin/rig-entrypoint
 # Host keys are generated per image build and never leave it; tests do not pin them.
 # Login users: one per login shell (`u-<shell>`) for shell-sensitivity tests, plus bash
-# "worker" users `w1`..`w8` — each integration test file runs as its own worker, so
+# "worker" users `w1`..`w9` — each integration test file runs as its own worker, so
 # every file gets a private tmux server (sockets are per uid) and files run in parallel.
 # Every interactive session gets a UTF-8 locale, as a real remote would: tmux replaces
 # non-ASCII with `_` under the C locale.
@@ -54,7 +54,7 @@ RUN ssh-keygen -A \
   && for shell in bash zsh fish dash tcsh; do \
     useradd --create-home --shell "$(command -v "${shell}")" "u-${shell}"; \
   done \
-  && for n in 1 2 3 4 5 6 7 8; do \
+  && for n in 1 2 3 4 5 6 7 8 9; do \
     useradd --create-home --shell /bin/bash "w${n}"; \
   done
 EXPOSE 22
