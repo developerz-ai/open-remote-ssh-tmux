@@ -422,6 +422,8 @@ export const createdTerminals: unknown[] = [];
 
 export const window = {
     terminals: [] as unknown[],
+    /** What VS Code has as the active terminal; a test sets it, as `show()` does for a real tab. */
+    activeTerminal: undefined as unknown,
     /** The focused editor; a test sets the one a command is to find. */
     activeTextEditor: undefined as unknown,
     onDidOpenTerminal: terminalEvents.opened.event,

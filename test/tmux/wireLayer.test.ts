@@ -13,10 +13,11 @@ import type { TmuxCapability } from '../../src/tmux/tmuxBootstrap';
 import { sessionName } from '../../src/tmux/tmuxSession';
 import type { TmuxRemote } from '../../src/tmux/tmuxExec';
 import { wireTmuxTerminalLayer, type WireDeps } from '../../src/tmux/wireLayer';
-import { configOverrides, inspectOverrides, remoteFiles, terminalEvents, updateCalls, updateControl, workspace as mockWorkspace } from '../mocks/vscode';
+import { configOverrides, executedCommands, inspectOverrides, remoteFiles, terminalEvents, updateCalls, updateControl, window as mockWindow, workspace as mockWorkspace } from '../mocks/vscode';
 import { memento } from '../support/memento';
 import { sshConfigSaying } from '../support/sshConfig';
 import { LIVE_SETTINGS } from './layerHarness';
+import { terminalOn } from './providerHarness';
 
 // The real wiring against the mock editor: what one attempt registers, what the layer it
 // returns does, and that an attempt which fails or is superseded leaves nothing behind.
@@ -219,6 +220,56 @@ describe('wireTmuxTerminalLayer: what changed while the user was away', () => {
 });
 
 describe('wireTmuxTerminalLayer: going to a terminal', () => {
+    const session = sessionName('me@box:22', '/w', 0);
+
+    afterEach(() => {
+        mockWindow.activeTerminal = undefined;
+        executedCommands.length = 0;
+    });
+
+    /** A wired window with one persistent terminal, as VS Code reports it. */
+    async function windowWithTerminal() {
+        const { controller } = harness();
+        const layer = await controller.resolved();
+        const terminal = terminalOn(session);
+        terminalEvents.opened.fire(terminal);
+        return { controller, layer: layer!, terminal };
+    }
+
+    it('shows its tab, which VS Code then has as the active one', async () => {
+        const { controller, layer, terminal } = await windowWithTerminal();
+        vi.mocked(terminal.show).mockImplementation(() => { mockWindow.activeTerminal = terminal; });
+
+        expect(await layer.goTo(session)).toBe('shown');
+        controller.unwire();
+    });
+
+    it('asks VS Code itself about a tab that is the active one already', async () => {
+        const { controller, layer, terminal } = await windowWithTerminal();
+        mockWindow.activeTerminal = terminal;
+
+        expect(await layer.goTo(session)).toBe('shown');
+        expect(executedCommands.map(({ command }) => command)).toEqual(['workbench.action.terminal.focus']);
+        controller.unwire();
+    });
+
+    // Dragged to another window, a tab stays listed here, and showing it does nothing.
+    it('does not call it shown when the tab never becomes the active one', async () => {
+        const { controller, layer } = await windowWithTerminal();
+
+        expect(await layer.goTo(session)).toBe('unreachable'); // and there is no host to attach it from
+        controller.unwire();
+    });
+
+    it('does not look for a tab that was closed', async () => {
+        const { controller, layer, terminal } = await windowWithTerminal();
+        terminalEvents.closed.fire(Object.assign(terminal, { exitStatus: { code: 0, reason: 2 } }));
+
+        expect(await layer.goTo(session)).not.toBe('shown');
+        expect(terminal.show).not.toHaveBeenCalled();
+        controller.unwire();
+    });
+
     it('brings the one another window asked for to the front, once the restore is under way', async () => {
         const { controller, deps } = harness();
         deps.takeFocusRequest.mockResolvedValue('code-0123456789-3');

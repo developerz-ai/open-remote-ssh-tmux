@@ -163,6 +163,18 @@ describe('hand-off ownership (03: owner tag, staleness, offer)', () => {
         expect(offerTakeOver).toHaveBeenCalledTimes(1);
     });
 
+    it('takes a question that cannot be shown for a no', async () => {
+        const exec = fakeExec({ list: [owned(name(0), true, OTHER)], existing: [name(0)], clients: clients([name(0), NOW - 5]) });
+        const opened: LaunchOptions[] = [];
+        const { provider, log } = makeProvider({ exec, opened, offerTakeOver: async () => { throw new Error('no window'); } });
+
+        await provider.initialize();
+        await flush();
+
+        expect(opened).toEqual([]);
+        expect(log.trace).toHaveBeenCalledWith(expect.stringContaining('take-over offer failed: no window'));
+    });
+
     // A SIGKILLed VS Code / a sleeping laptop leaves its client attached for 3h. Once it has
     // been idle past the threshold, `auto` hands the session over with no question asked.
     it('takes over an idle foreign client silently under auto', async () => {

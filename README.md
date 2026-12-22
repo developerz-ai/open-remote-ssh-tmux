@@ -119,7 +119,7 @@ shell instead, see [Troubleshooting](#troubleshooting).
   tabs, with their scrollback.
 - **Closing a terminal tab** ends that terminal and what runs in it, as in stock
   open-remote-ssh. Dragging the tab to another window, or **Terminal: Detach
-  Session**, does not. **Go to Running Terminal...** brings a detached one back (the
+  Session**, does not. **Go to Running Terminal...** brings either back (the
   editor's own **Attach to Session...** opens a new terminal instead).
 - **Finding what you left running.** **Remote-SSH: Go to Running Terminal...** lists
   every persistent terminal on the host, in whatever folder: the program, the folder,

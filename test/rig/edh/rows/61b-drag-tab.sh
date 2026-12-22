@@ -53,6 +53,9 @@ expect "b) picked: it has a tab in the first window again" 'wait_until "its tab"
 wait_stable 5 40 || true
 dump_remote
 expect "b) same session, one client, ticker running" 'kept && [[ $(client_count "${name}") -eq 1 ]]'
+# After a drag VS Code puts the keyboard focus on the tab's label whenever a terminal opens in that
+# window, its own New Terminal included. So this goes to the terminal first, as a click would.
+focus_terminal "${EDH_PC}"
 type_line "${EDH_PC}" 'echo BACK-R61B'
 expect "b) typing reaches it" 'wait_until "typed" 20 "pane_has_line ${name} BACK-R61B"'
 capture "${EDH_PC}" b-back

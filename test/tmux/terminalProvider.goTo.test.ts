@@ -29,6 +29,14 @@ describe('goTo', () => {
         expect(remote.commands).toHaveLength(asked); // nothing to ask the remote
     });
 
+    it('says it could not when VS Code refuses to show the tab', async () => {
+        const { provider, newTerminal, log } = windowOn(new FakeRemote());
+        vi.mocked((await newTerminal()).show).mockImplementation(() => { throw new Error('disposed'); });
+
+        expect(await provider.goTo(name(0))).toBe('unreachable');
+        expect(log.trace).toHaveBeenCalledWith(expect.stringContaining('disposed'));
+    });
+
     it('attaches a detached session of this folder in one new tab, and shows it when it opens', async () => {
         const remote = new FakeRemote();
         remote.add(name(4), { owner: OTHER });

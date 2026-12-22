@@ -282,6 +282,26 @@ describe('watchTmuxLayerInputs (05 b/h: settings and folder changes without a re
         expect(controller.wired).toBe(true);
     });
 
+    it('a folder change before anything is wired is left to the connect that wires it', async () => {
+        const { folders, reactions } = harness();
+
+        folders();
+        await settle();
+
+        expect(reactions.currentIdentity).not.toHaveBeenCalled();
+    });
+
+    it('a folder change does nothing to a layer that went away while the identity was read', async () => {
+        const { controller, folders, reactions } = harness({ identity: undefined });
+        await controller.resolved();
+        folders();
+        controller.unwire();
+        await settle();
+
+        expect(reactions.currentIdentity).toHaveBeenCalledTimes(1);
+        expect(reactions.clearDefaultProfile).not.toHaveBeenCalled();
+    });
+
     it('a folder change that leaves no folder unwires (no stale identity)', async () => {
         const { controller, layer, folders, reactions } = harness({ identity: undefined });
         await controller.resolved();
