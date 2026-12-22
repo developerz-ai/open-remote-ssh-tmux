@@ -260,12 +260,14 @@ connect_to_host() { key "$1" ctrl+alt+shift+F6; }
 show_remote_explorer() { key "$1" ctrl+alt+shift+F7; }
 
 # Every notification client $1's window has shown and nobody has closed, one per line, as the
-# notification center lists them (a toast hides itself after a while).
+# notification center lists them (a toast hides itself after a while). Fails when that could not
+# be read, which is not the same as "none": VS Code fills the center as it makes it visible.
 notifications() {
-  local c=$1
-  key "${c}" ctrl+alt+shift+F10 || return 1
-  dom_text "${c}" '.notifications-center .notification-list-item' || true
+  local c=$1 status=0
+  key "${c}" ctrl+alt+shift+F10 && wait_dom "${c}" "the notification center" .notifications-center.visible || return 1
+  dom_text "${c}" '.notifications-center.visible .notification-list-item' || status=$?
   key "${c}" Escape
+  ((status < 2)) || { note "could not read the notification center on ${c}"; return 1; }
 }
 
 # Flip remote.SSH.tmux.enabled in client $1's user settings (application scope) while the

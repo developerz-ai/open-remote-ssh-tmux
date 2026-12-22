@@ -43,6 +43,13 @@ describe.runIf(process.platform === 'linux')('test/rig/edh/run.sh', () => {
         expect(status).toBe(1);
     });
 
+    it('leaves no older verdicts behind when docker is not reachable', () => {
+        fs.writeFileSync(path.join(out, 'results.tsv'), '06-exit-closes\tPASS\t9s\t/somewhere\n');
+        fs.writeFileSync(path.join(dir, 'docker'), '#!/bin/sh\necho "$*" >> "$DOCKER_CALLS"\nexit 1\n');
+
+        expect(run('06')).toEqual({ status: 2, results: '', docker: 'info\n' });
+    });
+
     it('fails when it cannot write its results', () => {
         fs.mkdirSync(path.join(out, 'results.tsv'));
 

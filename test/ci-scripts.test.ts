@@ -429,9 +429,14 @@ else fail('unexpected: gh release ' + verb);
             expect(readRelease().body).toContain(sha256('built now'));
         });
 
-        it.each(['', 'text'])('corrects the checksum only, keeping what was added to the notes since (fence label "%s")', (label) => {
+        it.each([
+            ['', sha256('lost build')],
+            ['text', sha256('lost build')],
+            ['', sha256('lost build').toUpperCase()],
+            ['', 'TODO'],
+        ])('corrects the checksum only, keeping what was added to the notes since (fence "%s", %s)', (label, stale) => {
             const body = (checksum: string) => `Release v1.0.0\n\n## Checksum (SHA-256)\n\`\`\`${label}\n${checksum}\n\`\`\`\n\n**Upgrading:** read this first.\n`;
-            existing({ [asset]: 'released', [`${asset}.sha256`]: `${sha256('released')}  ${asset}\n` }, { body: body(sha256('lost build')) });
+            existing({ [asset]: 'released', [`${asset}.sha256`]: `${sha256('released')}  ${asset}\n` }, { body: body(stale) });
             const { status, output } = release();
 
             expect(status, output).toBe(0);

@@ -79,6 +79,12 @@ if [[ ${#rows[@]} -eq 0 ]]; then
   exit 0
 fi
 
+EDH_OUT=${EDH_OUT:-$(mktemp -d -t orst-edh-XXXXXX)}
+mkdir -p "${EDH_OUT}"
+EDH_OUT=$(cd "${EDH_OUT}" && pwd)
+# Cleared before anything can fail: whatever happens next, an earlier run's verdicts are not read.
+rm -f "${EDH_OUT}/results.tsv" && : > "${EDH_OUT}/results.tsv" || wrong_call "cannot write ${EDH_OUT}/results.tsv"
+
 command -v docker >/dev/null 2>&1 || wrong_call "docker is not installed"
 timeout 20 docker info >/dev/null 2>&1 || wrong_call "the docker daemon is not reachable"
 
@@ -89,11 +95,6 @@ elif ((jobs > room && jobs > 1)); then
   note "--jobs ${jobs}: half of what is free now holds ${room}; expect slower, less reliable rows"
 fi
 
-EDH_OUT=${EDH_OUT:-$(mktemp -d -t orst-edh-XXXXXX)}
-mkdir -p "${EDH_OUT}"
-EDH_OUT=$(cd "${EDH_OUT}" && pwd)
-# Cleared before anything runs: whatever happens next, an earlier run's verdicts are not read.
-rm -f "${EDH_OUT}/results.tsv" && : > "${EDH_OUT}/results.tsv" || wrong_call "cannot write ${EDH_OUT}/results.tsv"
 EDH_TMUX_VERSION=${EDH_TMUX:-3.4}
 work=$(mktemp -d)
 EDH_RUN=$$.$(date +%s) # a pid alone comes round again, and a killed run may have left containers

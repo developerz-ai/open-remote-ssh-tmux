@@ -80,7 +80,7 @@ notes_to_correct() {
     return
   fi
   jq --raw-output --arg checksum "$(checksum_in "${vsix}.sha256")" \
-    '.body | sub("(?<heading>## Checksum \\(SHA-256\\)\\s+(```[^\\n]*\\s+)?)[0-9a-f]{64}"; .heading + $checksum)' <<<"${release}" >"${work}/notes.md" || exit 1
+    '.body | sub("(?<heading>## Checksum \\(SHA-256\\)\\s+(```[^\\n]*\\n\\s*)?)[^\\s`]+"; .heading + $checksum)' <<<"${release}" >"${work}/notes.md" || exit 1
   ! jq --raw-output .body <<<"${release}" | cmp --quiet - "${work}/notes.md"
 }
 

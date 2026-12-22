@@ -114,6 +114,7 @@ killed and per-row files removed (remote-installed extensions, `~/.tmux.conf`, `
 | `22-handoff-clean` | 22 | laptop closes cleanly → PC takes over at once (`-> handoff-takeover` or `-> adopt`, never `-> offer`), one session, no `new slot` → laptop reopens: PC's client pid unchanged, laptop logs `-> offer` (notification: screenshot) |
 | `23-handoff-cut` | 23 | PC cut off the network then killed; after the PC client idles > 120 s the laptop takes over (`-> handoff-takeover`), sole client, process + scrollback intact |
 | `24-exec-hang` | 24 | tmux server SIGSTOPped: new terminal is a plain shell within 13 s (one 8 s deadline + overhead) + info log line; reload completes while hung, and New Terminal after it is plain within 13 s too; SIGCONT → session intact |
+| `24b-exec-hang-resume` | 24 (no reload) | tmux server SIGSTOPped, New Terminal times out to a plain shell, SIGCONT → within a minute the original session is the only one (what the window had asked for still runs), same creation time and client, also 15 s later; New Terminal is persistent again |
 | `28-toggle-enabled` | 28 | setting `off` live → next terminal plain, existing tmux terminal stays; `auto` → tmux again (cleanup offer: screenshot) |
 | `30-reconnect-storm` | 30 | remote `sshd: wedh` killed 3× in ~10 s → same 2 sessions, one client each, 2 tmux / 0 plain ptys |
 | `32-listener-audit` | 32 | `ss -ltnp`/`-lunp` in the client: every VSCodium-owned listener is loopback (VSCodium started without the driver's DevTools port) |

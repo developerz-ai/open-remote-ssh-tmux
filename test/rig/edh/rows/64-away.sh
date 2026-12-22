@@ -62,7 +62,7 @@ sleep 15
 timeout 30 docker network connect "${EDH_NET}" "${A}" || exit 1
 wait_until "reconnected" 180 relogged || exit 1
 sleep 5 # the look at the host has 1.5 s to answer
-shown=$(notifications "${A}")
+shown=$(notifications "${A}") || exit 1
 expect "a) no notice after a short link drop" '[[ $(away_notices "${shown}") -eq 0 ]]'
 
 focus_terminal "${A}"
@@ -80,7 +80,7 @@ wait_dom "${A}" "a notification" .notification-toast 20 || true
 capture "${A}" b-notice
 wait_until "the terminal is back" 60 '[[ $(client_count "${name}") -eq 1 ]]' || true
 wait_stable 5 40 || true
-shown=$(notifications "${A}")
+shown=$(notifications "${A}") || exit 1
 note "b) notifications: ${shown//$'\n'/ | }"
 expect "b) one notice: sleep finished while you were away" 'one_notice "${shown}"'
 expect "b) the terminal is back, once" '[[ $(session_count) -eq 2 && $(client_count "${name}") -eq 1 ]]'
@@ -89,7 +89,7 @@ reload_window "${A}"
 wait_wired "${A}" 3 || exit 1
 wait_stable 5 40 || true
 sleep 5
-shown=$(notifications "${A}")
+shown=$(notifications "${A}") || exit 1
 expect "c) no notice after a reload" '[[ $(away_notices "${shown}") -eq 0 ]]'
 capture "${A}" c-after-reload
 
@@ -98,6 +98,6 @@ connect "${B}" 2 || exit 1
 wait_dom "${B}" "a notification" .notification-toast 20 || true
 capture "${B}" d-plain-notice
 wait_stable 5 40 || true
-shown=$(notifications "${B}")
+shown=$(notifications "${B}") || exit 1
 note "d) notifications: ${shown//$'\n'/ | }"
 expect "d) the plain case: one notice" 'one_notice "${shown}"'

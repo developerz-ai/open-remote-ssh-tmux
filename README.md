@@ -120,7 +120,8 @@ shell instead, see [Troubleshooting](#troubleshooting).
 - **Closing a terminal tab** ends that terminal and what runs in it, as in stock
   open-remote-ssh. Dragging the tab to another window, or **Terminal: Detach
   Session**, does not. **Go to Running Terminal...** brings either back (the
-  editor's own **Attach to Session...** opens a new terminal instead).
+  editor's own **Attach to Session...** opens a new terminal instead while Persistent
+  Shell is the default profile).
 - **Finding what you left running.** **Remote-SSH: Go to Running Terminal...** lists
   every persistent terminal on the host, in whatever folder: the program, the folder,
   how long ago it last printed, and whether it is open somewhere. Picking one brings
@@ -299,7 +300,7 @@ Scheduled checkups, briefs in [`.dz/schedules/`](.dz/schedules/), every Monday: 
 - **What is logged.** Logs go to the local "Remote - SSH" output channel only.
   Passwords, passphrases, key material and the server connection token are never
   written; ProxyCommand arguments are replaced by their count. Detailed lines
-  (install command, identity files found, per-terminal decisions) appear only at
+  (install options, identity files found, per-terminal decisions) appear only at
   the Trace log level. The channel still names hosts, users and remote paths —
   check it before pasting it into a public issue.
 - **The VS Code server download is verified by TLS only.** The install script
@@ -315,8 +316,9 @@ Scheduled checkups, briefs in [`.dz/schedules/`](.dz/schedules/), every Monday: 
   with only its RSA or ECDSA key is not refused as changed. `%`-tokens and `${VAR}` in
   `UserKnownHostsFile` are expanded; an entry that cannot be is an error, never "no
   file". Every jump host is checked the same way. With `StrictHostKeyChecking yes` an
-  unknown host is refused; every other value asks. `@cert-authority` lines are not
-  supported: such a host is asked about.
+  unknown key is refused; every other value asks. Host certificates (`@cert-authority`),
+  `VerifyHostKeyDNS` and `KnownHostsCommand` are not supported: such a host counts as
+  unknown. A key on file under the bare host name also counts on another port.
 - **ProxyCommand** is run without a shell: the line is split into arguments (double
   quotes, and on Linux/macOS single quotes and backslash escapes) and `%h`, `%n`,
   `%p`, `%r`, `%%` are expanded — no pipes, redirects or `$VAR` unless the command is

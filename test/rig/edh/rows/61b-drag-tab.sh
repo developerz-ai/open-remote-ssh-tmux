@@ -29,13 +29,20 @@ to=$(window_id "${EDH_PC}")
 # panel's title bar, and 1348,823 is inside the second one's terminal.
 cx "${EDH_PC}" sh -c "xdotool windowmove ${from} 0 0 windowsize ${from} 800 1000 windowmove ${to} 800 0 windowsize ${to} 800 1000"
 has_tab() { dom_text "${EDH_PC}" .single-terminal-tab | grep -qx ws; }
+# Both windows are there and could be asked (dom.js: 0 or 1), and neither has it.
+no_tab() {
+  local tabs status=0
+  [[ $(window_count "${EDH_PC}") -eq 2 ]] || return 1
+  tabs=$(dom_text "${EDH_PC}" .single-terminal-tab) || status=$?
+  ((status < 2)) && ! grep -qx ws <<<"${tabs}"
+}
 wait_until "the tab to drag" 30 has_tab || exit 1
 sleep 2 # the layout follows the new size
 capture "${EDH_PC}" a-before
 cx "${EDH_PC}" sh -c 'xdotool mousemove 303 696; sleep 0.5; xdotool mousedown 1; sleep 0.3
   for step in "310 700" "330 710" "500 720" "700 740" "900 770" "1100 800" "1300 820" "1345 822" "1348 823"; do xdotool mousemove $step; sleep 0.2; done
   sleep 0.5; xdotool mouseup 1'
-wait_until "the first window's tab gone" 30 '! has_tab' || { capture "${EDH_PC}" a-not-dragged; exit 1; }
+wait_until "the first window's tab gone" 30 no_tab || { capture "${EDH_PC}" a-not-dragged; exit 1; }
 sleep 15 # were the extension ending the session, it would be over by now
 dump_remote
 capture "${EDH_PC}" a-dragged

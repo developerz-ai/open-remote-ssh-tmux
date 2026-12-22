@@ -21,7 +21,12 @@ function evaluate(url) {
 		socket.onopen = () => socket.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression } }));
 		socket.onmessage = event => {
 			socket.close();
-			resolve(JSON.parse(JSON.parse(event.data).result?.result?.value ?? '[]'));
+			const answer = JSON.parse(event.data).result?.result?.value;
+			if (answer === undefined) {
+				reject(new Error(`no answer from ${url}`)); // the page is loading: that is not "nothing there"
+			} else {
+				resolve(JSON.parse(answer));
+			}
 		};
 		socket.onerror = () => reject(new Error(`no DevTools connection to ${url}`));
 	});
@@ -30,6 +35,9 @@ function evaluate(url) {
 async function matches() {
 	const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
 	const pages = targets.filter(({ type }) => type === 'page');
+	if (pages.length === 0) {
+		throw new Error('no window to ask');
+	}
 	return (await Promise.all(pages.map(({ webSocketDebuggerUrl }) => evaluate(webSocketDebuggerUrl)))).flat();
 }
 
