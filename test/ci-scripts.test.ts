@@ -458,8 +458,8 @@ else fail('unexpected: gh release ' + verb);
             expect(readRelease().body).toContain(sha256('built now'));
         });
 
-        it('leaves a sentence under the checksum heading alone', () => {
-            const body = 'Release v1.0.0\n\n## Checksum (SHA-256)\nSee the attached checksum.\n';
+        it.each(['See the attached checksum.', 'Pending.'])('leaves words under the checksum heading alone: %s', (words) => {
+            const body = `Release v1.0.0\n\n## Checksum (SHA-256)\n${words}\n`;
             existing({ [asset]: 'released', [`${asset}.sha256`]: `${sha256('released')}  ${asset}\n` }, { body });
 
             expect(release().status).toBe(0);

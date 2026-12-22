@@ -42,6 +42,20 @@ hosts without internet access (upstream #411 does this for its native backend).
 "Security"): no host or user name can become a command. Giving that up is the owner's
 decision. Until then `sh -c '...'` in the config opts in, per host.
 
+## Small gaps known at 1.6.0
+
+Found by review, none of them loses work:
+
+- A tab dragged in from another folder's window and closed within one round trip leaves
+  its program running in the background (`src/tmux/foreignTabs.ts`).
+- After a host's address changed under an open window, Go to Running Terminal lists
+  terminals opened under the new address without their folder until a reload
+  (`src/goToRunningTerminalCommand.ts`).
+- Replacing a dead installer's lock leaves a gap of milliseconds for a second installer,
+  and waiting for a repair download rescans `/proc` on every poll
+  (`src/scripts/server-setup.sh`).
+- EDH row 61b does not check that the destination window of the drag survives.
+
 ## Mosh-over-tmux
 
 Layering mosh's roaming transport underneath tmux-backed terminals, so a

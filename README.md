@@ -304,8 +304,9 @@ Scheduled checkups, briefs in [`.dz/schedules/`](.dz/schedules/), every Monday: 
   the Trace log level. The channel still names hosts, users and remote paths —
   check it before pasting it into a public issue.
 - **The VS Code server download is verified by TLS only.** The install script
-  fetches the server from `remote.SSH.serverDownloadUrlTemplate` over HTTPS and
-  checks no checksum or signature. Put no password into that address: other users of
+  fetches the server from `remote.SSH.serverDownloadUrlTemplate` and checks no
+  checksum or signature. The default address is HTTPS; a mirror of your own is used as
+  you write it, so give it an `https://` address too. Put no password into that address: other users of
   the host can see it in the process list during an install. `~/.netrc` (wget) or
   `~/.curlrc` (curl) on the host is the place for it.
 - **Remote commands are quoted.** Workspace folder names, host names and settings
