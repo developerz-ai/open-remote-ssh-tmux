@@ -1,0 +1,223 @@
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import Log from '../../src/common/logger';
+import { installCodeServer, ServerInstallError, ServerInstallResult } from '../../src/serverSetup';
+import type SSHConnection from '../../src/ssh/sshConnection';
+import { describeRig, RigSession, RigTarget, SHELL_USERS } from './rig';
+
+// server-setup.sh, run for real: rendered and sent by `installCodeServer`, through each login
+// shell, against a stand-in server and a stand-in wget (the rig has no downloader and no
+// network). The unit tests only see its text.
+
+const COMMIT = 'c0ffee0c0ffee';
+
+vi.mock('../../src/serverConfig', async (importOriginal) => ({
+    ...await importOriginal<typeof import('../../src/serverConfig')>(),
+    getVSCodeServerConfig: vi.fn(async () => ({
+        version: '1.0.0',
+        commit: 'c0ffee0c0ffee',
+        quality: 'stable',
+        release: '1',
+        serverApplicationName: 'fake-server',
+        serverDataFolderName: '.unused',
+        serverValidation: 'strict',
+    })),
+}));
+
+/** Starts like the real launcher: a script that stays the parent of the server. */
+const FAKE_SERVER = `#!/usr/bin/env sh
+ROOT="$(dirname "$(dirname "$(readlink -f "$0")")")"
+[ -f "$ROOT/out/main.js" ] || { echo "Error: Cannot find module '$ROOT/out/main.js'"; exit 1; }
+sleep 1
+echo "Extension host agent listening on $$"
+while :; do sleep 1; done
+`;
+
+/** A launcher that leaves the server in the background, as remote.SSH.serverBinaryName may name. */
+const DAEMON_LAUNCHER = `#!/usr/bin/env sh
+"$(dirname "$(readlink -f "$0")")/server" "$@" &
+exit 0
+`;
+
+// The last segment of the URL picks what it delivers. It takes its time, so that installers
+// started together do overlap.
+const FAKE_WGET = `#!/bin/sh
+while [ $# -gt 0 ]; do case "$1" in -O) out=$2; shift ;; esac; url=$1; shift; done
+sleep 1
+case "$url" in
+  */good) cat "$HOME/orst-server/good.tgz" > "$out" ;;
+  */daemon) cat "$HOME/orst-server/daemon.tgz" > "$out" ;;
+  */truncated) head -c 5000 "$HOME/orst-server/good.tgz" > "$out" ;;
+  */page) echo '<!DOCTYPE html><title>Log in</title>' > "$out" ;;
+  *) echo "wget: server returned error: HTTP/1.1 404 Not Found" >&2; exit 1 ;;
+esac
+`;
+
+function encoded(text: string): string {
+    return Buffer.from(text).toString('base64');
+}
+
+// The archive holds the launcher first: cut short, it used to look installed.
+const PREPARE = `
+set -e
+rm -rf "$HOME/orst-server" "$HOME/orst install"; mkdir -p "$HOME/orst-server/src/bin" "$HOME/orst-server/src/out" "$HOME/bin"
+cd "$HOME/orst-server"
+echo ${encoded(FAKE_WGET)} | base64 -d > "$HOME/bin/wget"; chmod +x "$HOME/bin/wget"
+echo ${encoded(FAKE_SERVER)} | base64 -d > src/bin/fake-server; chmod +x src/bin/fake-server
+echo '{ "commit": "${COMMIT}" }' > src/product.json
+head -c 200000 /dev/urandom > src/node
+echo main > src/out/main.js
+tar -czf good.tgz ./src/bin/fake-server ./src/node ./src/product.json ./src/out/main.js
+# "./src" is two components, and the installer strips one.
+mkdir r && tar -xzf good.tgz -C r --strip-components 2 && tar -czf good.tgz -C r ./bin/fake-server ./node ./product.json ./out/main.js
+mv r/bin/fake-server r/bin/server
+echo ${encoded(DAEMON_LAUNCHER)} | base64 -d > r/bin/fake-server; chmod +x r/bin/fake-server
+tar -czf daemon.tgz -C r .
+`;
+
+const CLEAN = `
+pkill -KILL -u "$(id -u)" -f 'server --start-server'
+pkill -KILL -u "$(id -u)" -f 'sleep 98765'
+rm -rf "$HOME/orst-server" "$HOME/orst install" "$HOME/bin/wget" "$HOME/bin/od" "$HOME/.bash_profile"
+true
+`;
+
+/** What 1.5.1 left behind when it was killed at the wrong moment: a process that lives on with
+ * the install lock, which no installer will ever release. */
+function leakLock(where: string): string {
+    return `mkdir -p "$HOME/orst install/${where}"
+exec 9<>"$HOME/orst install/${where}/.server_install.lock"
+flock -n 9
+setsid sleep 98765 >/dev/null 2>&1 </dev/null &`;
+}
+
+describeRig('server install', (target: RigTarget) => {
+    const sessions = new Map<string, RigSession>();
+
+    beforeAll(async () => {
+        await Promise.all(SHELL_USERS.map(async (user) => {
+            const rig = await RigSession.open(target, user);
+            sessions.set(user, rig);
+            await rig.run(CLEAN);
+            await rig.ok(PREPARE);
+        }));
+    });
+
+    afterAll(async () => {
+        await Promise.all([...sessions.values()].map(async (rig) => {
+            await rig.run(CLEAN);
+            await rig.close();
+        }));
+    });
+
+    /** One window connecting: `where` is the install directory, `what` the archive it gets. */
+    function connect(user: string, where: string, what = 'good'): Promise<ServerInstallResult> {
+        const rig = sessions.get(user)!;
+        const conn = { exec: (cmd: string) => rig.rawExec(cmd) } as unknown as SSHConnection;
+        return installCodeServer(conn, `http://mirror.invalid/${what}`, 'match', [], [], 'linux', false, `~/orst install/${where}`, new Log('test'), process.cwd());
+    }
+
+    function serverCount(user: string, where: string): Promise<string> {
+        return sessions.get(user)!.ok(`pgrep -c -u "$(id -u)" -f '^sh .*/orst [i]nstall/${where}/bin/${COMMIT}/bin/fake-server --start-server' || true`);
+    }
+
+    it.each(SHELL_USERS)('installs once and is found again on reconnect, with login shell of %s', async (user) => {
+        const first = await connect(user, 'shell');
+        const again = await connect(user, 'shell');
+
+        expect(first.connectionToken).toMatch(/^[0-9a-f]{32}$/);
+        expect(again).toMatchObject({ listeningOn: first.listeningOn, connectionToken: first.connectionToken });
+        expect(await serverCount(user, 'shell')).toBe('1');
+    });
+
+    it('gives five windows that connect at once to a fresh host the same server', async () => {
+        const windows = await Promise.all(Array.from({ length: 5 }, () => connect('u-bash', 'race')));
+
+        expect(new Set(windows.map(w => `${w.listeningOn} ${w.connectionToken}`)).size).toBe(1);
+        expect(await serverCount('u-bash', 'race')).toBe('1');
+        expect(await sessions.get('u-bash')!.ok(`ls -A "$HOME/orst install/race/bin"`)).toBe(COMMIT);
+    });
+
+    it.each([
+        ['truncated', /unexpected end of file/i],
+        ['page', /it is a web page/],
+        ['missing', /404 Not Found/],
+    ])('keeps nothing of a %s download, says why, and installs on the next connect', async (what, reason) => {
+        const failure = await connect('u-bash', `bad-${what}`, what).catch((err: Error) => err);
+
+        expect(failure).toBeInstanceOf(ServerInstallError);
+        expect((failure as Error).message).toMatch(reason);
+        expect(await sessions.get('u-bash')!.ok(`ls -A "$HOME/orst install/bad-${what}/bin"`)).toBe('');
+        await expect(connect('u-bash', `bad-${what}`)).resolves.toMatchObject({ exitCode: 0 });
+    });
+
+    it('is not blocked by an installer that was killed while its server was starting', async () => {
+        const rig = sessions.get('u-zsh')!;
+        const killed = connect('u-zsh', 'killed').catch((err: Error) => err);
+        await rig.waitUntil('the server to be started', async () => await serverCount('u-zsh', 'killed') === '1');
+        await rig.run(`pkill -KILL -u "$(id -u)" -x bash`);
+        await killed;
+
+        await expect(connect('u-zsh', 'killed')).resolves.toMatchObject({ exitCode: 0 });
+        expect(await serverCount('u-zsh', 'killed')).toBe('1');
+    });
+
+    it('takes a running server at once while somebody holds the install lock', async () => {
+        const first = await connect('u-zsh', 'held');
+        await sessions.get('u-zsh')!.ok(leakLock('held'));
+
+        const started = Date.now();
+        const again = await connect('u-zsh', 'held');
+
+        expect(again).toMatchObject({ listeningOn: first.listeningOn, connectionToken: first.connectionToken });
+        expect(Date.now() - started).toBeLessThan(5_000);
+    });
+
+    // Each on its own user, so they can run side by side: the first waits half a minute.
+    it.concurrent('installs in spite of a lock whose installer is gone', async () => {
+        await sessions.get('u-bash')!.ok(leakLock('leaked'));
+
+        await expect(connect('u-bash', 'leaked')).resolves.toMatchObject({ exitCode: 0 });
+        // The lock works again: the windows after this one share its server.
+        const windows = await Promise.all([connect('u-bash', 'leaked'), connect('u-bash', 'leaked')]);
+        expect(new Set(windows.map(w => w.connectionToken)).size).toBe(1);
+        expect(await serverCount('u-bash', 'leaked')).toBe('1');
+    }, 90_000);
+
+    it.concurrent('waits for the address of a server whose launcher has exited', async () => {
+        await expect(connect('u-zsh', 'daemon', 'daemon')).resolves.toMatchObject({ exitCode: 0 });
+    });
+
+    it.concurrent('starts a reachable server when the data directory was deleted under a running one', async () => {
+        const first = await connect('u-dash', 'deleted');
+        await sessions.get('u-dash')!.ok(`rm -rf "$HOME/orst install/deleted"`);
+
+        const second = await connect('u-dash', 'deleted');
+        expect(second.listeningOn).not.toBe(first.listeningOn);
+    });
+
+    it.concurrent('replaces an installed server of another commit', async () => {
+        await connect('u-tcsh', 'commit');
+        await sessions.get('u-tcsh')!.ok(`cd "$HOME/orst install/commit/bin/${COMMIT}" && echo '{ "commit": "badbadbad" }' > product.json`);
+
+        await connect('u-tcsh', 'commit');
+        expect(await sessions.get('u-tcsh')!.ok(`cat "$HOME/orst install/commit/bin/${COMMIT}/product.json"`)).toContain(COMMIT);
+    });
+
+    it.concurrent('is not affected by what the login profile does to the shell, nor by a missing od', async () => {
+        const rig = sessions.get('u-fish')!;
+        await rig.ok(`printf '#!/bin/sh\\nexit 127\\n' > "$HOME/bin/od"; chmod +x "$HOME/bin/od"`);
+        const profiles = {
+            options: 'set -eu; set -o noclobber; echo -n "no newline"',
+            failglob: 'shopt -s failglob; IFS=:; trap "echo profile trap" EXIT',
+            // The usual way to get zsh where chsh is not allowed.
+            zsh: 'exec zsh -l',
+        };
+        for (const [name, profile] of Object.entries(profiles)) {
+            await rig.ok(`echo ${encoded(`PATH="$HOME/bin:$PATH"\n${profile}\n`)} | base64 -d > "$HOME/.bash_profile"`);
+
+            const first = await connect('u-fish', name);
+            expect(first.connectionToken, name).toMatch(/^[0-9a-f]{32}$/);
+            expect((await connect('u-fish', name)).connectionToken, name).toBe(first.connectionToken);
+        }
+    });
+});
