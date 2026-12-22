@@ -9,7 +9,7 @@ import { MachineState, RigWindow } from './window';
 
 const LEGACY = { hostKey: 'myvps', workspaceKey: '/home/w7/' };
 const CANONICAL = { hostKey: 'w7@203.0.113.7:22', workspaceKey: '/home/w7' };
-const CTX = { ...CANONICAL, cwd: '/home/w7/', legacy: LEGACY };
+const CTX = { ...CANONICAL, cwd: '/home/w7/', legacy: [LEGACY] };
 const legacy = (slot: number): string => sessionName(LEGACY.hostKey, LEGACY.workspaceKey, slot);
 const canonical = (slot: number): string => sessionName(CANONICAL.hostKey, CANONICAL.workspaceKey, slot);
 

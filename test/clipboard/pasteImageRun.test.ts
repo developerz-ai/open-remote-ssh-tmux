@@ -5,12 +5,11 @@ vi.mock('child_process', () => ({ execFile: vi.fn() }));
 import { execFile } from 'child_process';
 import {
     decideCapturePlan,
-    ImageTooLargeError,
     runCaptureCandidate,
     uploadWithDeadline,
     UPLOAD_DEADLINE_MS,
 } from '../../src/clipboard/pasteImage';
-import { MAX_IMAGE_BYTES } from '../../src/clipboard/clipboardWebview';
+import { ImageTooLargeError, MAX_IMAGE_BYTES } from '../../src/clipboard/clipboardWebview';
 
 type ExecCallback = (error: (Error & { code?: string }) | null, stdout: Buffer) => void;
 

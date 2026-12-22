@@ -58,6 +58,14 @@ describe('promptOpenRemoteSSHWindow', () => {
         expect(executedCommands.map(({ args }) => (args[0] as { reuseWindow: boolean }).reuseWindow)).toEqual([true, false]);
     });
 
+    // The whole command, typed out of habit. No host name has a space in it.
+    it.each(['ssh box', 'ssh -p 22 box', 'my host:22'])('rejects %j, which names no host', async (typed) => {
+        await promptOpenRemoteSSHWindow(false, answer(typed));
+
+        expect(executedCommands).toHaveLength(0);
+        expect(shownMessages.error).toHaveLength(1);
+    });
+
     it.each(['dev.example.com:0', 'dev.example.com:99999', '[::1]:70000'])('rejects the out-of-range port in %s', async (typed) => {
         await promptOpenRemoteSSHWindow(false, answer(typed));
 

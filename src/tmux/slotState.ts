@@ -24,6 +24,23 @@
 // {@link describeSlot} logs the observed inputs next to the verdict, so a support log
 // explains itself.
 
+// Which question to ask about a slot. They sound alike and are not: `goTo` once asked whether a
+// slot was being ended where it had to ask whether it was spoken for, and the next connect ended
+// the terminal the user had just picked.
+//
+//   may a new terminal take it?     `SlotClaim.isFree`, which asks everything it takes
+//   has it a tab here?              `WindowTabs.isOpen`     yes from the moment one is on its way
+//   ...that can be seen?            `WindowTabs.isOnScreen`
+//   is it this window's on record?  `SlotMapping.has`       seen on the remote or not
+//   is a tab planned for it?        `RestoreQueue.has`      `isReserved`: also while still planning
+//   is its session being killed?    `ClosedSessions.isEnding`   now, or between two attempts
+//   is it left from a tab gone?     `ClosedSessions.isHeld`     `isEnding`, or only noted: also a
+//                                                              session in use in a tab that moved
+//   is there a session on it?       `WorkspaceSessions.isOccupied`   as of the last list; a hint
+//
+// `WindowTabs.isSettled` is about a terminal, not a slot: it needs no recognising any more. Opening
+// a tab on a slot goes through `SlotMapping.set`, which ends whatever was noted about the last one.
+
 /** `remote.SSH.tmux.handOff`: what to do with a session another machine's client holds.
  *  - `auto` — take over a provably stale client silently; offer a live one;
  *  - `ask` — offer every held session, stale or not; never take one without a click;
@@ -120,7 +137,7 @@ export interface SlotInput {
  * decidable from the `list-sessions` snapshot, because that probe degrades to "no
  * sessions" when the channel fails. Pruning on absence would wipe every mapping on one
  * transient blip. The caller settles existence with a narrower `has-session` probe and
- * prunes on that — see `TmuxTerminalProvider#plan`.
+ * prunes on that — see `SessionReconciler#confirmUnlisted`.
  */
 export type SlotAction = 'restore-takeover' | 'handoff-takeover' | 'offer' | 'restore' | 'adopt' | 'skip';
 
@@ -148,9 +165,8 @@ export interface SlotDecision {
  * There is deliberately no "the user closed this one" input. An earlier version carried a
  * `tombstoned` flag that made such a slot skip BOTH restore and adoption — while its tmux
  * session went on running on the remote, reachable by nothing and surviving every reload.
- * That is the zombie this fork exists to prevent, and it shipped. An explicit close now kills
- * the session outright (`TmuxTerminalProvider#handleTerminalClosed`), so there is never a
- * survivor left for this decision to have an opinion about.
+ * That is the zombie this fork exists to prevent, and it shipped. An explicit close now ends
+ * the session (`ClosedSessions`), and a slot where that is not settled yet does not get here.
  */
 export function decideSlotAction(input: SlotInput): SlotDecision {
     if (input.openHere) {

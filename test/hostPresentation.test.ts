@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { connectedDestination, folderItemLook, hostAddress, hostItemLook, isConnectedFolder, isConnectedHost } from '../src/hostPresentation';
+import { connectedDestination, folderAccessibleName, folderItemLook, folderLabel, hostAccessibleName, hostAddress, hostItemLook, isConnectedFolder, isConnectedHost } from '../src/hostPresentation';
 import SSHDestination from '../src/ssh/sshDestination';
 
 // What "SSH Targets" and the Connect quick pick show about a host: which one this window is
@@ -77,6 +77,12 @@ describe('hostAddress', () => {
         expect(hostAddress('dev', { Port: 'ssh', User: ['a', 'b'] })).toBe('dev');
     });
 
+    // `HostName %h.example.com` is a common idiom; the row showed the token itself.
+    it('expands %h in HostName, as the connection does', () => {
+        expect(hostAddress('me@dev', { HostName: '%h.example.com' })).toBe('me@dev.example.com');
+        expect(hostAddress('dev', { HostName: '100%%.example.com' })).toBe('100%.example.com');
+    });
+
     it('brackets an IPv6 HostName so the address stays unambiguous', () => {
         expect(hostAddress('v6', { HostName: '::1', Port: '22' })).toBe('[::1]:22');
     });
@@ -91,5 +97,20 @@ describe('item looks', () => {
     it('marks the connected folder and keeps its parent directory', () => {
         expect(folderItemLook('/home/me', true)).toEqual({ icon: 'folder-opened', description: '/home/me · connected' });
         expect(folderItemLook('/home/me', false)).toEqual({ icon: 'folder', description: '/home/me' });
+    });
+});
+
+describe('names', () => {
+    it('labels a folder by its last segment, a workspace as such, and the root as "/"', () => {
+        expect(folderLabel('/srv/app')).toBe('app');
+        expect(folderLabel('/srv/app/')).toBe('app');
+        expect(folderLabel('/srv/team.code-workspace')).toBe('team (Workspace)');
+        expect(folderLabel('/')).toBe('/');
+    });
+
+    it('spells out the state for a screen reader', () => {
+        expect(hostAccessibleName('dev', false)).toBe('dev');
+        expect(hostAccessibleName('dev', true)).toBe('dev, connected');
+        expect(folderAccessibleName('app', '/srv', true)).toBe('app, folder in /srv, connected');
     });
 });

@@ -10,6 +10,10 @@ export const HISTORY_STORAGE_KEY = 'remoteLocationHistory_v0';
  *  "SSH Targets" tree) from growing without limit as workspaces are opened. */
 export const MAX_LOCATIONS_PER_HOST = 20;
 
+/** Fork: upper bound on remembered hosts, for the same reason: hosts connected to by address
+ *  (cloud machines, containers) are new every time and were never forgotten. */
+export const MAX_HOSTS = 100;
+
 /**
  * Coerce an arbitrary persisted value into the `{ host: string[] }` shape.
  *
@@ -29,11 +33,12 @@ function normalizeHistory(raw: unknown): Record<string, string[]> {
     }
 
     for (const [host, locations] of Object.entries(raw as Record<string, unknown>)) {
-        if (!Array.isArray(locations)) {
+        // Fork: an empty host or path is a blank row nobody can recognise; old versions stored both.
+        if (!host || !Array.isArray(locations)) {
             continue;
         }
         const paths = locations
-            .filter((location): location is string => typeof location === 'string')
+            .filter((location): location is string => typeof location === 'string' && location.length > 0)
             .slice(0, MAX_LOCATIONS_PER_HOST);
         if (paths.length > 0) {
             result[host] = paths;
@@ -79,7 +84,12 @@ export class RemoteLocationHistory {
         const existing = history[host] ?? [];
         // Dedupe + MRU: the freshly-opened path moves to the front (rather than
         // duplicating if it was already remembered), and the list is capped.
+        // Fork: re-inserted last, so key order says which host was opened longest ago.
+        delete history[host];
         history[host] = [path, ...existing.filter(location => location !== path)].slice(0, MAX_LOCATIONS_PER_HOST);
+        for (const oldest of Object.keys(history).slice(0, -MAX_HOSTS)) {
+            delete history[oldest];
+        }
 
         await this.write(history);
     }

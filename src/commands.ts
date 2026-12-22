@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
+import * as path from 'path';
 import { getRemoteAuthority } from './authResolver';
 import { getSSHConfigPath } from './ssh/sshConfig';
 import { exists as fileExists } from './common/files';
@@ -23,10 +24,11 @@ export async function promptOpenRemoteSSHWindow(reuseWindow: boolean, askDestina
     // raw typed string straight to the constructor would stuff the whole thing
     // into `hostname` unparsed.
     const sshDest = SSHDestination.parse(host);
-    if (!sshDest.hostname) {
+    if (!sshDest.hostname || /\s/.test(sshDest.hostname)) {
         // The pick offers a typed destination only once it parses, but Enter with nothing
         // selected still hands back the raw text — so a malformed destination can never
-        // open a window with an empty authority.
+        // open a window with an empty authority. No host name has a space in it: `ssh box`
+        // (the command, typed out of habit) opened a window that could only fail to connect.
         // Not awaited: notifications resolve only when dismissed, and never reject.
         void vscode.window.showErrorMessage(`Remote-SSH: "${host}" is not a valid [user@]hostname[:port] destination.`);
         return;
@@ -46,16 +48,26 @@ export function openRemoteSSHLocationWindow(host: string, path: string, reuseWin
     void vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.from({ scheme: 'vscode-remote', authority: getRemoteAuthority(host), path }), { forceNewWindow: !reuseWindow, forceReuseWindow: reuseWindow });
 }
 
-export async function addNewHost() {
+/** The SSH config file's path, creating it empty when there is none. On a machine that never
+ * used SSH `~/.ssh` is missing too. Private like OpenSSH's own: it refuses a config that others
+ * can write to, which a umask of 002 would make this one. */
+async function ensureSSHConfigFile(): Promise<string> {
     const sshConfigPath = getSSHConfigPath();
     if (!await fileExists(sshConfigPath)) {
-        await fs.promises.appendFile(sshConfigPath, '');
+        await fs.promises.mkdir(path.dirname(sshConfigPath), { recursive: true, mode: 0o700 });
+        await fs.promises.appendFile(sshConfigPath, '', { mode: 0o600 });
     }
+    return sshConfigPath;
+}
+
+export async function addNewHost() {
+    const sshConfigPath = await ensureSSHConfigFile();
 
     await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(sshConfigPath), { preview: false });
 
     const textEditor = vscode.window.activeTextEditor;
-    if (textEditor?.document.uri.fsPath !== sshConfigPath) {
+    // Compared as Uris: `fsPath` lower-cases a Windows drive letter and `os.homedir()` does not.
+    if (textEditor?.document.uri.fsPath !== vscode.Uri.file(sshConfigPath).fsPath) {
         return;
     }
 
@@ -77,10 +89,7 @@ export async function addNewHost() {
 }
 
 export async function openSSHConfigFile() {
-    const sshConfigPath = getSSHConfigPath();
-    if (!await fileExists(sshConfigPath)) {
-        await fs.promises.appendFile(sshConfigPath, '');
-    }
+    const sshConfigPath = await ensureSSHConfigFile();
     void vscode.commands.executeCommand('vscode.open', vscode.Uri.file(sshConfigPath));
 }
 
@@ -118,9 +127,9 @@ export interface WorkspaceSessionKiller {
 
 /**
  * What the kill command operates on: the workspace-scoped killer and the identities to
- * target. The wiring (`extension.ts`) resolves this lazily from the live SSH connection +
- * open workspace, and yields `undefined` when there is no remote connection — so the
- * command is a safe no-op off a remote.
+ * target. The wiring (`tmux/persistentTerminals.ts`) resolves this lazily from the live SSH connection +
+ * open workspace, and yields `undefined` when this window can have no such sessions (local, no
+ * folder, a Windows remote) — so the command is a safe no-op there.
  */
 export interface WorkspaceKillTarget {
     readonly reaper: WorkspaceSessionKiller;
@@ -133,7 +142,7 @@ export interface WorkspaceKillTarget {
  * terminates any process still running in those sessions — then delegates the
  * force-kill to the reaper. Deliberately thin: it owns no tmux/session logic and
  * builds no command lines (the reaper does, via module 02). `resolveTarget` is
- * injected so the SSH-connection/workspace plumbing stays in `extension.ts` and this
+ * injected so the SSH-connection/workspace plumbing stays in `tmux/persistentTerminals.ts` and this
  * handler is unit-testable; it may resolve asynchronously (the identity reads the SSH config).
  */
 export async function killWorkspaceSessions(
@@ -141,9 +150,8 @@ export async function killWorkspaceSessions(
 ): Promise<void> {
     const target = await resolveTarget();
     if (!target) {
-        // Off a remote (or before resolve completes) there is nothing to kill.
         // Not awaited: notifications resolve only when dismissed, and never reject.
-        void vscode.window.showInformationMessage('Remote-SSH: Not connected to a remote — no persistent terminal sessions to kill.');
+        void vscode.window.showInformationMessage('Remote-SSH: This window has no persistent terminal sessions to kill.');
         return;
     }
 

@@ -10,6 +10,15 @@ import { describeRig, PtyClient, RIG_TMUX, RigSession, RigTarget, versionAtLeast
 
 const HOST = 'rig-host';
 
+/** Wait until the attach chain of `name` has run to its end; recording the folder is its last
+ * command. The key bindings before it are shell jobs, and tmux drops what is left of a chain
+ * when its client goes: a test that closed the terminal as soon as the program ran found
+ * PageDown unbound whenever the machine was slow. */
+async function chainDone(rig: RigSession, name: string): Promise<void> {
+    await rig.waitUntil(`the attach chain of ${name}`, async () =>
+        (await rig.tmux('display-message', '-p', '-t', `=${name}:`, '#{@orst_folder}')).stdout.trim() !== '');
+}
+
 describeRig('argv chain hardening (real tmux)', target => {
     let rig: RigSession;
     let home: string;
@@ -35,6 +44,7 @@ describeRig('argv chain hardening (real tmux)', target => {
     async function launch(name: string, cwd: string, opts: AttachOrCreateOptions = {}): Promise<void> {
         await rig.spawnHeldClient(RIG_TMUX, buildAttachOrCreateArgv(name, cwd, undefined, { ...probed, ...opts }));
         await rig.waitUntil(`a client on ${name}`, async () => (await rig.clientCount(name)) >= 1);
+        await chainDone(rig, name);
     }
 
     /** Value-only `show-options` line, e.g. `history-limit 2000` → `2000`. */
@@ -81,10 +91,55 @@ describeRig('argv chain hardening (real tmux)', target => {
         expect(await option('-g', 'prefix')).toBe('C-b');
     });
 
+    /** Run `body` with `line` as the user's ~/.tmux.conf. */
+    async function withConfig(line: string, body: () => Promise<void>): Promise<void> {
+        await rig.ok(`printf '%s\\n' ${escapeShellArg(line)} > "$HOME/.tmux.conf"`);
+        try {
+            await body();
+        } finally {
+            await rig.ok('rm -f "$HOME/.tmux.conf"');
+        }
+    }
+
+    // With this in the user's config every disconnect killed the terminal and whatever ran in
+    // it, the one thing the extension exists to prevent.
+    it('a terminal survives its last client although the user\'s config destroys unattached sessions', async () => {
+        await withConfig('set-option -g destroy-unattached on', async () => {
+            const name = sessionName(HOST, home, 0);
+            const holder = await rig.spawnHeldClient(RIG_TMUX, buildAttachOrCreateArgv(name, home, undefined, probed));
+            await rig.waitUntil('attached', async () => (await rig.clientCount(name)) === 1);
+            const pid = (await rig.tmux('display-message', '-p', '-t', `=${name}:`, '#{pane_pid}')).stdout;
+
+            await rig.closeHeldClient(holder);
+            await rig.waitUntil('the client to go', async () => (await rig.run(`kill -0 ${holder}`)).code !== 0);
+
+            expect(await rig.sessionNames()).toEqual([name]); // each of these commands is a chance to be destroyed
+            expect((await rig.tmux('display-message', '-p', '-t', `=${name}:`, '#{pane_pid}')).stdout).toBe(pid);
+        });
+    });
+
+    // A popular setting (session switchers recommend it). `exit` in one terminal then moved
+    // its tab onto another session: a mirror of another terminal, or the user's own `main`.
+    it('`exit` closes the tab although the user\'s config switches sessions on destroy', async () => {
+        await withConfig('set-option -g detach-on-destroy off', async () => {
+            const [first, second] = [0, 1].map(slot => sessionName(HOST, home, slot));
+            expect((await rig.tmux('new-session', '-d', '-s', 'main')).code).toBe(0);
+            await launch(first, home);
+            await launch(second, home);
+
+            expect((await rig.tmux('send-keys', '-t', `=${first}:`, 'exit', 'Enter')).code).toBe(0);
+            await rig.waitUntil('the session to end', async () => !(await rig.sessionNames()).includes(first));
+
+            expect(await rig.clientCount('main')).toBe(0);
+            expect(await rig.clientCount(second)).toBe(1);
+        });
+    });
+
     const hostileDirs: ReadonlyArray<readonly [string, string]> = [
         ['a #(command) format', 'x#(touch $HOME/pwned)'],
         ['a #S format', 'x#S'],
         ['a trailing ;', 'x;'],
+        ['a #[style]', 'x#[b]'],
     ];
     for (const [label, dir] of hostileDirs) {
         it(`(04f) cwd containing ${label}: no command runs, cwd exact`, async () => {
@@ -267,7 +322,21 @@ function describePaging(target: RigTarget, rig: () => RigSession, home: () => st
         const client = await PtyClient.open(target, WORKERS.hardening, RIG_TMUX,
             buildAttachOrCreateArgv(ours(), home(), inner(programName), { tmuxPath: RIG_TMUX, tmuxVersion: target.version }));
         await paneRuns(ours(), programName);
+        await chainDone(rig(), ours());
         return client;
+    }
+
+    /** Open our terminal and close it once it has bound `key`. The attach chain binds from
+     * `if-shell` jobs that outlast the program's start, and closing the client drops what is
+     * left of its chain: closed too early, the terminal never binds the key at all. */
+    async function openUntilBound(key: string): Promise<void> {
+        const terminal = await openOurs('fakesh');
+        try {
+            await rig().waitUntil(`our ${key} binding`, async () =>
+                new RegExp(`-T root +${key} .*session_name`).test((await rig().tmux('list-keys', '-T', 'root')).stdout));
+        } finally {
+            terminal.close();
+        }
     }
 
     it('PageUp at a shell prompt of OUR session scrolls (copy mode)', async () => {
@@ -342,11 +411,10 @@ function describePaging(target: RigTarget, rig: () => RigSession, home: () => st
         expect(await userHasBound('PPage')).toBe(false);
         expect(await userHasBound('NPage')).toBe(false);
 
-        (await openOurs('fakesh')).close();
+        await openUntilBound('NPage'); // the last of the two to be bound
 
         const rootKeys = (await rig().tmux('list-keys', '-T', 'root')).stdout;
         expect(rootKeys).toMatch(/-T root +PPage .*session_name/);
-        expect(rootKeys).toMatch(/-T root +NPage .*session_name/);
         expect(rootKeys).toMatch(/-T root +F5 .*list-keys -T root PPage/);
     });
 
@@ -364,12 +432,11 @@ function describePaging(target: RigTarget, rig: () => RigSession, home: () => st
         expect(before).toHaveLength(1);
         expect(await userHasBound('PPage')).toBe(true);
 
-        (await openOurs('fakesh')).close();
-
-        expect(await pageUp()).toEqual(before);
-        // PageDown was unbound, so that one is ours now — the two keys are decided apart.
+        // PageDown was unbound, so that one is ours now — the two keys are decided apart. It is
+        // bound last, so by then PageUp has been decided too.
+        await openUntilBound('NPage');
         expect(await userHasBound('NPage')).toBe(false);
-        expect((await rig().tmux('list-keys', '-T', 'root')).stdout).toMatch(/NPage.*session_name/);
+        expect(await pageUp()).toEqual(before);
     });
 
     // A user's own binding built the same way ours starts — test `alternate_on`, pass the key
@@ -396,9 +463,7 @@ function describePaging(target: RigTarget, rig: () => RigSession, home: () => st
         expect((await rig().run(`${RIG_TMUX} bind-key -n PPage ${OLD_BINDING}`)).code).toBe(0);
         expect((await rig().tmux('list-keys', '-T', 'root')).stdout).not.toMatch(/PPage.*session_name/);
 
-        (await openOurs('fakesh')).close();
-
-        expect((await rig().tmux('list-keys', '-T', 'root')).stdout).toMatch(/PPage.*session_name/);
+        await openUntilBound('PPage');
     });
 }
 
@@ -438,16 +503,24 @@ function describeKeys(target: RigTarget, rig: () => RigSession, home: () => stri
     (escFast ? it : it.fails)(`(04d) Esc reaches the program within 50 ms of a normal key`, async () => {
         const terminal = await openTerminal();
         try {
-            const started = Date.now();
-            terminal.write('a');
-            await terminal.waitFor(/a/, 2000);
-            const plain = Date.now() - started;
-            const escStarted = Date.now();
-            terminal.write('\x1b');
-            await terminal.waitFor(/\^\[/, 2000);
-            const esc = Date.now() - escStarted;
+            // The best of five of each: a busy machine can only make a key later, while a held
+            // Esc is late every time.
+            // tmux may redraw in between, so cursor movement can sit between two keys.
+            const moves = '(?:\\x1b\\[[0-9;?]*[A-Za-z]|\\x1b[()]B|[\\r\\n])*';
+            const plain: number[] = [];
+            const esc: number[] = [];
+            for (const key of ['a', 'b', 'c', 'd', 'e']) {
+                let started = Date.now();
+                terminal.write(key);
+                await terminal.waitFor(new RegExp(plain.length === 0 ? key : `\\^\\[${moves}${key}`), 2000);
+                plain.push(Date.now() - started);
+                started = Date.now();
+                terminal.write('\x1b');
+                await terminal.waitFor(new RegExp(`${key}${moves}\\^\\[`), 2000);
+                esc.push(Date.now() - started);
+            }
 
-            expect(esc - plain, `Esc took ${esc} ms, a plain key ${plain} ms`).toBeLessThan(50);
+            expect(Math.min(...esc) - Math.min(...plain), `Esc took ${esc} ms, plain keys ${plain} ms`).toBeLessThan(50);
         } finally {
             terminal.close();
         }

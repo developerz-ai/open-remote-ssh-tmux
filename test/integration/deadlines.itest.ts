@@ -1,8 +1,11 @@
-import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { buildRemoteHomeCommand, buildRemoteMkdirCommand, MKDIR_OK_MARKER } from '../../src/clipboard/clipboardImage';
+import { DeadlineError } from '../../src/common/deadline';
+import { createCloseWatch, createRemoteExec, WATCH_STOPPED_MARKER } from '../../src/tmux/remoteExec';
 import { probeTmux } from '../../src/tmux/tmuxBootstrap';
 import { SLOT_MAPPING_STATE_KEY } from '../../src/tmux/terminalProvider';
-import { sessionName } from '../../src/tmux/tmuxSession';
-import { describeRig, RigSession, WORKERS } from './rig';
+import { buildCloseWatchCommand, sessionName } from '../../src/tmux/tmuxSession';
+import { describeRig, RIG_TMUX, RigSession, sleep, WORKERS } from './rig';
 import { MachineState, RigWindow } from './window';
 
 // Remote exec under failure: a remote that cannot answer must never hang the connect and
@@ -90,5 +93,95 @@ describeRig('remote exec deadlines and failure classification (real tmux)', targ
             await rig.ok(`kill -CONT ${sshdPid}`);
             await victim.close();
         }
+    });
+
+    // sshd's `MaxSessions`: 10 by default, 2 in common hardening guides, 1 at the strictest.
+    // 1.5.1 restored nothing at 1 and 2, and opened plain shells instead.
+    describe('a server that runs only a few commands at a time', () => {
+        /** A window that connects over `limited`; its terminals run on the pty host, which needs
+         * no channel of ours, so they are started over the unlimited connection. */
+        function windowOver(limited: RigSession, machine = new MachineState()): RigWindow {
+            return new RigWindow({
+                exec: limited.exec,
+                spawnHeldClient: (path: string, args: readonly string[]) => rig.spawnHeldClient(path, args),
+            } as unknown as RigSession, machine, CTX);
+        }
+
+        const closedBy = async (session: string): Promise<string> =>
+            (await rig.tmux('display-message', '-p', '-t', `=${session}:`, '#{@orst_closed}')).stdout.trim();
+
+        it.each([1, 2, 3, 10])('MaxSessions %i: connects, restores, opens and pastes; the close watch only where there is room', async max => {
+            const names = [0, 1].map(slot => sessionName(CTX.hostKey, CTX.workspaceKey, slot));
+            for (const name of names) {
+                expect((await rig.tmux('new-session', '-d', '-s', name)).code).toBe(0);
+            }
+            const limited = await rig.openLimited(WORKERS.deadlines, max);
+            let watch: string | undefined;
+            const failures: string[] = [];
+            try {
+                // The connect: platform, server install, probe, one right after the other.
+                for (let i = 0; i < 6; i++) {
+                    expect((await limited.rawExec('uname -s')).stdout.trim()).toBe('Linux');
+                }
+                expect(await probeTmux(limited.rawExec, 'linux')).toMatchObject({ available: true, path: RIG_TMUX });
+
+                // The window: everything at once, the watch first, which is the worst order.
+                const window = windowOver(limited);
+                createCloseWatch({
+                    current: () => limited,
+                    run: async (connection, command, options) => { watch = (await connection.rawExec(command, undefined, options)).stdout; },
+                    log: { trace: message => failures.push(message) },
+                })(buildCloseWatchCommand(window.clientId, RIG_TMUX));
+                const paste = limited.rawExec(buildRemoteHomeCommand())
+                    .then(({ stdout }) => limited.rawExec(buildRemoteMkdirCommand(`${stdout}/.cache/orst-test`)));
+                await window.connect();
+                expect(window.opened.map(({ session }) => session).sort()).toEqual(names);
+                expect((await window.newTerminal()).session).toBe(sessionName(CTX.hostKey, CTX.workspaceKey, 2));
+                expect((await paste).stdout).toContain(MKDIR_OK_MARKER);
+
+                expect(failures).toEqual([]);
+                expect(watch?.trim()).toBe(max === 1 ? WATCH_STOPPED_MARKER : undefined);
+                expect(await closedBy(names[0]), 'marked as closed while its window is open').toBe('');
+            } finally {
+                await limited.close();
+            }
+            if (max === 1) {
+                await sleep(1000);
+                expect(await closedBy(names[0])).toBe('');
+            } else {
+                await rig.waitUntil('the close marker', async () => await closedBy(names[0]) !== '');
+            }
+        });
+
+        it('many terminals come back within their deadlines', async () => {
+            const names = Array.from({ length: 10 }, (_, slot) => sessionName(CTX.hostKey, CTX.workspaceKey, slot));
+            for (const name of names) {
+                expect((await rig.tmux('new-session', '-d', '-s', name)).code).toBe(0);
+            }
+            const limited = await rig.openLimited(WORKERS.deadlines, 1);
+            try {
+                const window = windowOver(limited);
+                await window.connect();
+                expect(window.opened.map(({ session }) => session).sort()).toEqual(names);
+            } finally {
+                await limited.close();
+            }
+        });
+
+        it('a command that got no channel by its deadline never runs', async () => {
+            await rig.ok('rm -f ~/ran');
+            const limited = await rig.openLimited(WORKERS.deadlines, 1);
+            try {
+                const busy = limited.rawExec('sleep 3');
+                const late = createRemoteExec(limited.rawExec, 1000)('touch ~/ran');
+                await expect(late).rejects.toBeInstanceOf(DeadlineError);
+                await busy;
+                expect((await limited.exec('true')).code).toBe(0); // there is a channel again
+                await sleep(1000);
+                expect((await rig.run('test -e ~/ran')).code).toBe(1);
+            } finally {
+                await limited.close();
+            }
+        });
     });
 });

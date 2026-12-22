@@ -55,11 +55,13 @@ describe('killWorkspaceSessions command handler', () => {
         expect(kill).not.toHaveBeenCalled();
     });
 
-    it('no-ops without a confirm dialog when not connected to a remote', async () => {
+    it('no-ops without a confirm dialog when this window can have no such sessions', async () => {
         await killWorkspaceSessions(() => undefined);
 
         expect(shownMessages.warning).toHaveLength(0);
         expect(shownMessages.information).toHaveLength(1); // told the user why nothing happened
+        // True off a remote, with no folder open, and on a Windows remote alike.
+        expect(shownMessages.information[0][0]).toBe('Remote-SSH: This window has no persistent terminal sessions to kill.');
     });
 
     it('surfaces a plain-language error instead of an unhandled rejection when the reaper call rejects', async () => {

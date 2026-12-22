@@ -1,14 +1,16 @@
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
     buildCloseWatchCommand,
     buildListClientPidsCommand,
     buildListClientsCommand,
     buildListSessions,
+    buildSetOwnerCommand,
     parseListClientPids,
     parseListClients,
     parseListSessions,
 } from '../../src/tmux/tmuxSession';
-import { describeRig, PtyClient, RIG_TMUX, RigSession, sleep, WORKERS } from './rig';
+import { escapeShellArg } from '../../src/common/shellQuote';
+import { describeRig, PtyClient, RIG_TMUX, RigSession, SHELL_USERS, sleep, WORKERS } from './rig';
 import { MachineState, RigWindow } from './window';
 
 // Hand-off between two machines on the same remote workspace — the fork's headline
@@ -124,7 +126,7 @@ describeRig('hand-off between machines (real tmux)', target => {
         expect((await rigB.tmux('display-message', '-p', '-t', `=${terminalA.session}:`, '#{pane_pid}')).stdout.trim()).toBe(panePid);
     });
 
-    /** A's close watch on its own connection, as `extension.ts` starts it at wiring. */
+    /** A's close watch on its own connection, as `persistentTerminals.ts` starts it at wiring. */
     const watchClose = (windowA: RigWindow): void => {
         void rigA.rawExec(buildCloseWatchCommand(windowA.clientId, RIG_TMUX)).catch(() => undefined);
     };
@@ -197,6 +199,111 @@ describeRig('hand-off between machines (real tmux)', target => {
 
     // What the staleness rule measures (recorded in slotState.ts): `client_activity` moves on
     // input through the client, not on output — a pane printing every 200 ms leaves it alone.
+    // sshd notices a dead link only minutes later (a laptop that changed network). The window has
+    // long been back on a new connection by then, or was closed for good. A connection that is
+    // still open stands in for one that sshd has not given up on.
+    describe('a watch whose connection ends after the window came back on another', () => {
+        /** The watch as 1.5.1 sent it: one can still be running while the extension is updated. */
+        const watch151 = (client: string): string => {
+            const script = `trap '' HUP; exec >/dev/null 2>&1; cat; now=$(date +%s); `
+                + `'${RIG_TMUX}' list-sessions -F '#{@orst_owner} #{session_name}' | while read -r o n; do `
+                + `[ "$o" = '${client}' ] && '${RIG_TMUX}' set-option -t "=$n:" @orst_closed "${client}:$now"; done`;
+            return `sh -c ${escapeShellArg(script)}`;
+        };
+        const watchNow = (client: string): string => buildCloseWatchCommand(client, RIG_TMUX);
+        const running = async (session: string): Promise<string> =>
+            (await rigB.tmux('display-message', '-p', '-t', `=${session}:`, '#{@orst_running}')).stdout.trim();
+        const watchers = async (client: string): Promise<number> =>
+            Number(await rigB.ok(`ps -ww -A -o args= | grep -c "^sh -c trap.* = '${client}' \\]" || true`));
+
+        /** A window with one terminal, its first connection (`rigA`) given up but still open on the
+         * remote, and the window back on `again`. */
+        async function reconnected(firstWatch: (client: string) => string) {
+            const machine = new MachineState();
+            const before = new RigWindow(rigA, machine, CTX);
+            await before.connect();
+            void rigA.rawExec(firstWatch(before.clientId)).catch(() => undefined);
+            const terminal = await before.newTerminal();
+            await rigB.waitUntil('A attached', () => rigB.heldClientAttached(terminal.holderPid, terminal.session));
+            await rigB.waitUntil('the first watch', async () => await watchers(before.clientId) === 1);
+
+            const again = await RigSession.open(target, WORKERS.handoff);
+            const ended = { value: false };
+            void again.rawExec(watchNow(before.clientId)).catch(() => undefined).then(() => { ended.value = true; });
+            await sleep(SETTLE_MS);
+            return { client: before.clientId, terminal, again, ended };
+        }
+
+        it.each([['this version', watchNow], ['1.5.1', watch151]])('does not touch what the later close recorded (first watch of %s)', async (_version, firstWatch) => {
+            const { client, terminal, again } = await reconnected(firstWatch);
+            await rigB.tmux('send-keys', '-t', `=${terminal.session}:`, 'sleep 3', 'Enter');
+            await rigB.waitUntil('sleep runs', async () =>
+                (await rigB.tmux('display-message', '-p', '-t', `=${terminal.session}:`, '#{pane_current_command}')).stdout.trim() === 'sleep');
+
+            await again.close(); // the user closes the window
+            await rigB.waitUntil('the close marker', async () => (await closedMarker(terminal.session)).startsWith(client));
+            const marker = await closedMarker(terminal.session);
+            expect(await running(terminal.session)).toBe('sleep');
+            await sleep(3500); // the program ends
+
+            await rigA.close(); // sshd gives up on the first connection
+            await sleep(SETTLE_MS);
+            expect(await closedMarker(terminal.session)).toBe(marker);
+            expect(await running(terminal.session)).toBe('sleep');
+        });
+
+        // The marker says "nobody can be typing here": a machine that read it on a live window took
+        // the terminal without a question.
+        it.each([['this version', watchNow], ['1.5.1', watch151]])('does not give an open window\'s terminal away (first watch of %s)', async (_version, firstWatch) => {
+            const { client, terminal, again, ended } = await reconnected(firstWatch);
+            try {
+                await rigA.close();
+                await sleep(SETTLE_MS);
+
+                let offered = 0;
+                const laptop = new RigWindow(rigB, new MachineState(), CTX, { offerTakeOver: async () => { offered++; return false; } });
+                await laptop.connect();
+                await sleep(SETTLE_MS);
+                expect(laptop.opened, 'taken without asking').toEqual([]);
+                expect(offered).toBe(1);
+                expect(await rigB.heldClientAttached(terminal.holderPid, terminal.session)).toBe(true);
+                expect(ended.value, 'the watch of the open window').toBe(false);
+            } finally {
+                await again.close();
+            }
+            // And the close that does come is recorded.
+            await rigB.waitUntil('the close marker', async () => (await closedMarker(terminal.session)).startsWith(client));
+        });
+
+        it('leaves the watch of another window of the same machine alone', async () => {
+            const [machine] = new RigWindow(rigA, new MachineState(), CTX).clientId.split('-');
+            const [one, other] = [`${machine}-00000001`, `${machine}-00000002`];
+            void rigA.rawExec(watchNow(one)).catch(() => undefined);
+            void rigA.rawExec(watchNow(other)).catch(() => undefined);
+            await sleep(SETTLE_MS);
+            expect([await watchers(one), await watchers(other)]).toEqual([1, 1]);
+        });
+
+        // The login shell runs the watch, and some stay around it: found by its text, a watch must
+        // not take that shell, or itself, for an older one.
+        it.each(SHELL_USERS)('ends the older one and only that with %s', async user => {
+            const [first, second] = [await RigSession.open(target, user), await RigSession.open(target, user)];
+            const client = `0123abcd-0000000${SHELL_USERS.indexOf(user)}`;
+            const over: string[] = [];
+            try {
+                void first.rawExec(watchNow(client)).catch(() => undefined).then(() => over.push('first'));
+                await sleep(SETTLE_MS);
+                void second.rawExec(watchNow(client)).catch(() => undefined).then(() => over.push('second'));
+                await sleep(SETTLE_MS);
+                expect(await watchers(client)).toBe(1);
+                expect(over).not.toContain('second');
+            } finally {
+                await first.close();
+                await second.close();
+            }
+        });
+    });
+
     it('client_activity moves on keystrokes, not on output', async () => {
         const name = 'code-000000000000-9';
         expect((await rigB.tmux('new-session', '-d', '-s', name, 'while :; do date; sleep 0.2; done')).code).toBe(0);
@@ -245,5 +352,77 @@ describeRig('hand-off between machines (real tmux)', target => {
         expect(code).toBe(0);
         const process = Number((await rigB.run(`pgrep -P ${terminalA.holderPid}`)).stdout.trim());
         expect(parseListClientPids(stdout).filter(c => c.session === terminalA.session).map(c => c.pid)).toEqual([process]);
+    });
+
+    // A window that recognises one of its tabs as a client of a session tagged for another
+    // machine takes the tag, unless the session was taken over in the meantime: tag and all.
+    describe('taking the owner tag for a recognised client', () => {
+        const name = 'code-000000000000-0';
+        const [MINE, THEIRS] = ['0123abcd-89ef4567', '99999999-88888888'];
+        const owner = async (): Promise<string> =>
+            (await rigB.tmux('display-message', '-p', '-t', `=${name}:`, '#{@orst_owner}')).stdout.trim();
+        const attached = async (): Promise<number[]> => rigB.clientPids(name);
+
+        /** Our client on the session, which carries the other machine's tag. */
+        async function recognise(): Promise<number> {
+            await rigB.spawnHeldClient(RIG_TMUX, ['new-session', '-A', '-s', name]);
+            await rigB.waitUntil('our client', async () => (await attached()).length === 1);
+            expect((await rigB.tmux('set-option', '-t', `=${name}:`, '@orst_owner', THEIRS)).code).toBe(0);
+            return (await attached())[0];
+        }
+
+        /** tmux, except that before its first `command` another machine takes the session over
+         * with `-D`, tag and all. The tag it writes is the one that is there already. */
+        async function takenOverBefore(command: string): Promise<string> {
+            const path = await rigB.ok('mkdir -p "$HOME/bin" && printf %s "$HOME/bin/racing-tmux"');
+            await rigB.ok([
+                `rm -f ${path}.done; cat > ${path} <<'SCRIPT'`,
+                '#!/bin/sh',
+                `if [ "$1" = ${command} ] && [ ! -e ${path}.done ]; then`,
+                `  touch ${path}.done; mkfifo ${path}.$$; sleep 600 > ${path}.$$ 2>/dev/null </dev/null &`,
+                `  TERM=xterm setsid script -qfc '${RIG_TMUX} attach-session -d -t =${name}' /dev/null < ${path}.$$ >/dev/null 2>&1 &`,
+                `  n=0; while ${RIG_TMUX} list-clients -t =${name} -F '#{client_pid}' | grep -qx "$(cat ${path}.pid)"; do sleep 0.02; n=$((n+1)); [ $n -lt 200 ] || exit 9; done`,
+                'fi',
+                `exec ${RIG_TMUX} "$@"`,
+                'SCRIPT',
+                `chmod +x ${path}`,
+            ].join('\n'));
+            return path;
+        }
+
+        it('writes it when nothing happened in between', async () => {
+            const pid = await recognise();
+
+            expect((await rigB.exec(buildSetOwnerCommand(name, MINE, pid, RIG_TMUX))).code).toBe(0);
+
+            expect(await owner()).toBe(MINE);
+        });
+
+        it('writes nothing for a client that is not on the session, or a session that is gone', async () => {
+            const pid = await recognise();
+            // A bystander on another session, whose tag and time must not stand in for ours.
+            expect((await rigB.tmux('new-session', '-d', '-s', 'main')).code).toBe(0);
+
+            await rigB.exec(buildSetOwnerCommand(name, MINE, pid + 1, RIG_TMUX));
+            expect(await owner()).toBe(THEIRS);
+            expect((await rigB.exec(buildSetOwnerCommand('code-000000000000-7', MINE, pid, RIG_TMUX))).code).not.toBe(0);
+            expect(await owner()).toBe(THEIRS);
+            expect((await rigB.tmux('show-options', '-t', '=main:')).stdout).not.toContain(MINE);
+        });
+
+        // Right after our client attached, so that all of it can fall into one second, which is
+        // as fine as tmux's clock for the last attach goes.
+        it.each(['list-clients', 'if-shell'])('writes nothing when the machine the tag names takes the session over just before %s', async command => {
+            const tmux = await takenOverBefore(command);
+            await sleep(1000 - Date.now() % 1000);
+            const pid = await recognise();
+            await rigB.ok(`echo ${pid} > ${tmux}.pid`);
+
+            await rigB.exec(buildSetOwnerCommand(name, MINE, pid, tmux));
+
+            expect(await rigB.ok(`ls ${tmux}.done`)).toBe(`${tmux}.done`); // the take-over did happen
+            expect(await attached()).not.toContain(pid);
+            expect(await owner()).toBe(THEIRS);
+        });
     });
 });

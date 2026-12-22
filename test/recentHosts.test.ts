@@ -55,6 +55,12 @@ describe('RecentHosts', () => {
         expect(store.get(RECENT_HOSTS_STORAGE_KEY)).toEqual(['dev', 'me@staging:2222']);
     });
 
+    it('forgets one host and keeps the rest in order', async () => {
+        const { memento, store } = fakeMemento(['a', 'gone', 'b']);
+        await new RecentHosts(memento).remove('gone');
+        expect(store.get(RECENT_HOSTS_STORAGE_KEY)).toEqual(['a', 'b']);
+    });
+
     it('reads through to storage, so another window\'s connection shows up', async () => {
         const { memento, store } = fakeMemento(['dev']);
         const recent = new RecentHosts(memento);

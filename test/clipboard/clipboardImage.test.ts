@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'child_process';
-import { mkdtempSync, rmSync, statSync } from 'fs';
+import { mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -10,6 +10,8 @@ import {
     buildRemoteMkdirCommand,
     MKDIR_OK_MARKER,
     bracketedPaste,
+    imageExtension,
+    quotePathForPaste,
     remoteImageDir,
     remoteImagePath,
 } from '../../src/clipboard/clipboardImage';
@@ -144,6 +146,16 @@ describe('buildLocalCaptureCandidates: read the LOCAL clipboard (extension runs 
         expect(forms).toContain('Clipboard]::GetImage()');
     });
 
+    // Print Screen and many capture tools put a 32-bit bitmap on the clipboard whose alpha bytes
+    // are all zero. WPF honours them, so the PNG came out fully transparent: a blank image.
+    // Converting to Rgb24 drops the channel, as vscode-paste-image's pc.ps1 does.
+    it('drops the alpha channel in the WPF reader, so a zero-alpha bitmap is not saved blank', () => {
+        const [wpf] = buildLocalCaptureCandidates('win32', 'C:\\tmp\\shot.png');
+        const script = decodePowerShell(wpf);
+        expect(script).toMatch(/FormatConvertedBitmap\(\$img, \[Windows\.Media\.PixelFormats\]::Rgb24, \$null, 0\)/);
+        expect(script).toContain('BitmapFrame]::Create($opaque)');
+    });
+
     // Two candidates on one binary: without distinct labels the "tried: ..." log line reads
     // "powershell.exe, powershell.exe" and cannot say which API declined the clipboard.
     it('labels the two Windows candidates distinctly for the log', () => {
@@ -268,27 +280,28 @@ describe('remoteImageDir / remoteImagePath: under the user\'s own home, never wo
         expect(() => remoteImageDir('/home/a\nb')).toThrow();
     });
 
-    it('builds a .png path under the image dir from an injected id', () => {
-        expect(remoteImagePath('/home/alice', 'ab12cd34'))
+    it('builds a path under the image dir from an injected id, named for the format', () => {
+        expect(remoteImagePath('/home/alice', 'ab12cd34', 'png'))
             .toBe('/home/alice/.cache/open-remote-ssh-tmux/images/ab12cd34.png');
+        expect(remoteImagePath('/home/alice', 'ab12cd34', 'jpg')).toMatch(/\/ab12cd34\.jpg$/);
     });
 
     it('rejects an id that is not plain hex/alphanumeric (no traversal, no spaces)', () => {
-        expect(() => remoteImagePath('/home/alice', '../../../etc/passwd')).toThrow();
-        expect(() => remoteImagePath('/home/alice', 'a;rm -rf /')).toThrow();
-        expect(() => remoteImagePath('/home/alice', '')).toThrow();
+        expect(() => remoteImagePath('/home/alice', '../../../etc/passwd', 'png')).toThrow();
+        expect(() => remoteImagePath('/home/alice', 'a;rm -rf /', 'png')).toThrow();
+        expect(() => remoteImagePath('/home/alice', '', 'png')).toThrow();
     });
 });
 
 /** The POSIX script inside a `sh -c '<script>'` command line, unquoted again — the inverse
- * of `escapeShellArg`. Throws if the command is anything other than exactly that shape, so a
+ * of `loginShellCommand`. Throws if the command is anything other than exactly that shape, so a
  * builder that leaves syntax outside the wrapper fails every test that reads its script. */
 const shScript = (command: string): string => {
-    const match = /^sh -c '((?:[^']|'\\'')*)'$/s.exec(command);
+    const match = /^sh -c '((?:[^'\\!]|'\\['\\!]')*)'$/s.exec(command);
     if (!match) {
         throw new Error(`not a single sh -c word: ${command}`);
     }
-    return match[1].replace(/'\\''/g, '\'');
+    return match[1].replace(/'\\(['\\!])'/g, '$1');
 };
 
 describe('remote commands: one sh -c word, whatever the login shell is', () => {
@@ -339,6 +352,19 @@ describe.skipIf(process.platform === 'win32')('remote commands: run for real thr
         const dir = join(scratch, 'it\'s', 'images');
         expect(run(buildRemoteMkdirCommand(dir))).toContain(MKDIR_OK_MARKER);
         expect(statSync(dir).mode & 0o777).toBe(0o700);
+    });
+
+    it('sweeps old images of every format it writes, and nothing else', () => {
+        scratch = mkdtempSync(join(tmpdir(), 'orst-clip-'));
+        const old = new Date(Date.now() - 49 * 3600_000);
+        const sweepable = ['a.png', 'b.jpg', 'c.gif', 'd.webp'];
+        for (const name of [...sweepable, 'notes.txt']) {
+            writeFileSync(join(scratch, name), 'x');
+            utimesSync(join(scratch, name), old, old);
+        }
+        writeFileSync(join(scratch, 'fresh.png'), 'x');
+        run(buildCleanupCommand(scratch, 48));
+        expect(readdirSync(scratch).sort()).toEqual(['fresh.png', 'notes.txt']);
     });
 
     // find still exits non-zero here; `exec` ignores exit codes, so silence is what counts.
@@ -427,5 +453,34 @@ describe('bracketedPaste: hand the path to a TUI as PASTED text, not typed', () 
 
     it('does not append a newline (the user decides when to submit)', () => {
         expect(bracketedPaste('/tmp/x/ab.png')).not.toContain('\n');
+    });
+});
+
+describe('imageExtension: name a file for what it holds', () => {
+    // A JPEG under a .png name is refused by tools that trust the name (an image API answers
+    // "does not match the provided media type"), so the content decides.
+    it.each<[string, number[], string | undefined]>([
+        ['PNG', [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a], 'png'],
+        ['JPEG', [0xff, 0xd8, 0xff, 0xe0], 'jpg'],
+        ['GIF', [...Buffer.from('GIF89a')], 'gif'],
+        ['WebP', [...Buffer.from('RIFF\x10\0\0\0WEBPVP8 ')], 'webp'],
+        ['another RIFF file', [...Buffer.from('RIFF\x10\0\0\0WAVEfmt ')], undefined],
+        ['BMP', [...Buffer.from('BM\0\0')], undefined],
+        ['SVG', [...Buffer.from('<svg xmlns=""/>')], undefined],
+        ['nothing', [], undefined],
+    ])('%s', (_name, bytes, extension) => {
+        expect(imageExtension(new Uint8Array(bytes))).toBe(extension);
+    });
+});
+
+describe('quotePathForPaste: one argument at a prompt', () => {
+    it('leaves an ordinary path bare, non-ASCII letters included', () => {
+        expect(quotePathForPaste('/home/alice/.cache/x/ab12.png')).toBe('/home/alice/.cache/x/ab12.png');
+        expect(quotePathForPaste('/home/jos\u00e9/x.png')).toBe('/home/jos\u00e9/x.png');
+    });
+
+    it('quotes a path a shell would split or expand', () => {
+        expect(quotePathForPaste('/home/John Smith/x.png')).toBe('\'/home/John Smith/x.png\'');
+        expect(quotePathForPaste('/home/a$b/x.png')).toBe('\'/home/a$b/x.png\'');
     });
 });

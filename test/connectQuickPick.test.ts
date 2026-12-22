@@ -1,8 +1,33 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// The shared mock's quick pick has no item buttons; add the event and the icon class here.
+const buttons = vi.hoisted(() => ({ press: undefined as ((event: { item: unknown }) => void) | undefined }));
+vi.mock('vscode', async importOriginal => {
+    const actual = await importOriginal<typeof import('./mocks/vscode')>();
+    return {
+        ...actual,
+        ThemeIcon: class {
+            constructor(public id: string) { }
+        },
+        window: {
+            ...actual.window,
+            createQuickPick: () => Object.assign(actual.window.createQuickPick(), {
+                onDidTriggerItemButton: (listener: (event: { item: unknown }) => void) => {
+                    buttons.press = listener;
+                    return { dispose: () => { buttons.press = undefined; } };
+                },
+            }),
+        },
+    };
+});
+
 import {
-    acceptedAction, ADD_HOST_LABEL, buildConnectItems, CONFIGURE_HOSTS_LABEL, pickConnectDestination, typedItem,
+    acceptedAction, ADD_HOST_LABEL, buildConnectItems, CONFIGURE_HOSTS_LABEL, loadConnectPickSources, pickConnectDestination, typedItem,
     type ConnectPickItem, type ConnectPickSources,
 } from '../src/connectQuickPick';
+import SSHConfiguration, { type HostConfiguration } from '../src/ssh/sshConfig';
+import type { RecentHosts } from '../src/recentHosts';
+import type { RemoteLocationHistory } from '../src/remoteLocationHistory';
 import { createdQuickPicks, QuickPickItemKind, type MockQuickPick } from './mocks/vscode';
 
 // "Connect to Host..." used to be a bare input box: the user had to remember and type every
@@ -15,6 +40,7 @@ const sources = (recent: string[], hosts: string[]): ConnectPickSources => ({
     recent,
     hosts,
     address: host => addresses[host] ?? host,
+    forget: () => Promise.resolve(),
 });
 
 const labels = (items: readonly ConnectPickItem[]): string[] =>
@@ -51,6 +77,60 @@ describe('buildConnectItems', () => {
     });
 });
 
+describe('buildConnectItems: what goes wrong', () => {
+    // Resolving a host walks the whole config, so describing every host of a 2000-host config
+    // took 19 s before the pick appeared.
+    it('resolves only as many addresses as a large config allows, recent hosts first', () => {
+        const hosts = Array.from({ length: 2000 }, (_, i) => `h${i}`);
+        const address = vi.fn((host: string) => `me@${host}.example.com`);
+        const items = buildConnectItems({ ...sources(['h1999'], hosts), address });
+        expect(address.mock.calls.length).toBeLessThanOrEqual(10);
+        expect(items.find(item => item.label === 'h1999')?.description).toBe('me@h1999.example.com');
+        expect(items.find(item => item.label === 'h1998')?.description).toBeUndefined();
+        expect(items.filter(item => item.action?.kind === 'connect')).toHaveLength(2000);
+    });
+
+    it('describes every host of an ordinary config', () => {
+        const hosts = Array.from({ length: 100 }, (_, i) => `h${i}`);
+        const items = buildConnectItems({ ...sources([], hosts), address: host => `me@${host}` });
+        expect(items.filter(item => item.description)).toHaveLength(100);
+    });
+
+    it('explains an unreadable config on the entry that opens it', () => {
+        const items = buildConnectItems({ ...sources(['dev'], []), configError: 'EACCES: permission denied' });
+        expect(items.find(item => item.label === CONFIGURE_HOSTS_LABEL)?.detail).toBe('Cannot read the SSH config: EACCES: permission denied');
+    });
+});
+
+describe('loadConnectPickSources', () => {
+    afterEach(() => vi.restoreAllMocks());
+    const recentHosts = { list: () => ['dev'], remove: vi.fn(async () => undefined) } as unknown as RecentHosts;
+    const history = { getHosts: () => ['old.example.com'] } as unknown as RemoteLocationHistory;
+
+    it('lists configured and remembered hosts, and never runs the config\'s commands', async () => {
+        const getHostConfiguration = vi.fn();
+        vi.spyOn(SSHConfiguration, 'loadFromFS').mockResolvedValue({
+            getAllConfiguredHosts: () => ['dev'],
+            getHostConfiguration,
+            getDisplayConfiguration: (host: string) => ({ HostName: `${host}.example.com` }) as unknown as HostConfiguration,
+        } as unknown as SSHConfiguration);
+        const loaded = await loadConnectPickSources(recentHosts, history);
+        expect(loaded).toMatchObject({ recent: ['dev'], hosts: ['dev', 'old.example.com'], configError: undefined });
+        expect(loaded.address('me@dev:22')).toBe('me@dev.example.com:22');
+        expect(getHostConfiguration).not.toHaveBeenCalled();
+    });
+
+    // It used to reject, so "Connect to Host..." showed nothing at all, not even a typed host.
+    it('still offers the known hosts when the config cannot be read', async () => {
+        vi.spyOn(SSHConfiguration, 'loadFromFS').mockRejectedValue(new Error('EACCES: permission denied'));
+        const loaded = await loadConnectPickSources(recentHosts, history);
+        expect(loaded).toMatchObject({ recent: ['dev'], hosts: ['old.example.com'], configError: 'EACCES: permission denied' });
+        expect(loaded.address('dev')).toBe('dev');
+        await loaded.forget('dev');
+        expect(recentHosts.remove).toHaveBeenCalledWith('dev');
+    });
+});
+
 describe('typedItem', () => {
     const items = buildConnectItems(sources([], ['dev']));
 
@@ -66,6 +146,7 @@ describe('typedItem', () => {
         expect(typedItem('dev', items)).toBeUndefined();
         expect(typedItem('   ', items)).toBeUndefined();
         expect(typedItem('@:22', items)).toBeUndefined();
+        expect(typedItem('ssh box', items)).toBeUndefined();
     });
 });
 
@@ -149,6 +230,25 @@ describe('pickConnectDestination', () => {
         pick.accept(pick.items.find(item => item.label === CONFIGURE_HOSTS_LABEL));
         await expect(result).resolves.toBeUndefined();
         expect(configured).toBe(1);
+    });
+
+    // A renamed or removed host stayed in the recent group until ten others pushed it out.
+    it('forgets a recent host by its button and keeps the pick open', async () => {
+        const forget = vi.fn(() => Promise.resolve());
+        const result = pickConnectDestination(() => Promise.resolve({ ...sources(['gone', 'dev'], ['dev']), forget }), actions);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        const pick = createdQuickPicks.at(-1) as MockQuickPick<ConnectPickItem>;
+        const gone = pick.items.find(item => item.label === 'gone');
+        expect(gone?.buttons).toMatchObject([{ iconPath: { id: 'close' }, tooltip: 'Remove from recently connected' }]);
+        expect(pick.items.find(item => item.label === ADD_HOST_LABEL)?.buttons).toBeUndefined();
+
+        pick.type('g');
+        buttons.press!({ item: gone });
+        expect(forget).toHaveBeenCalledWith('gone');
+        expect(labels(pick.items)).toEqual(['--recently connected', 'dev', 'g', '--', ADD_HOST_LABEL, CONFIGURE_HOSTS_LABEL]);
+        expect(pick.shown).toBe(true);
+        pick.hide();
+        await expect(result).resolves.toBeUndefined();
     });
 
     it('resolves undefined when dismissed', async () => {

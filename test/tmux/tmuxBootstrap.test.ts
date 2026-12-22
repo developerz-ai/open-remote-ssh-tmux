@@ -1,4 +1,8 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LIFETIME_PROBE_COMMAND, parseLifetimeFacts, PROBE_DEADLINE_MS, probeLifetimeRisk, probeTmux } from '../../src/tmux/tmuxBootstrap';
 
 // The capability probe is dependency-inverted: it takes an exec function (not an
@@ -9,20 +13,17 @@ import { LIFETIME_PROBE_COMMAND, parseLifetimeFacts, PROBE_DEADLINE_MS, probeLif
 // never break the base SSH connect), so the Windows and no-tmux paths are the ones
 // exercised most.
 
-/** Exact remote command the probe issues — pinned so a change is visible (it runs
- * on the remote via a shell; this is security-relevant surface). Wrapped in
- * `sh -c '…'` so it runs under POSIX sh even when the remote login shell is
- * csh/tcsh (which choke on `command -v` and POSIX `&&`). */
-const PROBE_COMMAND = 'sh -c \'d="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"; s="$d/default"; [ -S "$s" ] || { p=; r=; n=0; '
-    + 'for i in $(S="$s" awk "BEGIN { s = ENVIRON[\\"S\\"]; gsub(\\"/+\\", \\"/\\", s) } NF >= 8 { p = \\$0; sub(\\"^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ \\", \\"\\", p); gsub(\\"/+\\", \\"/\\", p) } NF >= 8 && \\$4 == \\"00010000\\" && p == s {print \\$7}" /proc/net/unix 2>/dev/null); do '
-    + 'for q in $(pgrep -U "$(id -u)" -x "tmux: server" 2>/dev/null); do '
-    + 'ls -l "/proc/$q/fd" 2>/dev/null | grep -q "socket:\\[$i\\]" && p=$q && n=$((n+1)); done; done; '
-    + '[ "$n" = 1 ] && { [ -d "$d" ] || mkdir -m 700 "$d" || [ -d "$d" ]; } && { [ -S "$s" ] || { kill -USR1 "$p" && r=1; }; } && k=0 '
-    + '&& until [ -S "$s" ] || [ $k -ge 20 ]; do sleep 0.1; k=$((k+1)); done; '
-    + '[ "$r" = 1 ] && [ -S "$s" ] && echo orst-socket-recovered; }; command -v tmux && tmux -V\'';
+/** The remote command the probe issues, captured from the probe itself. */
+let probeCommand = '';
+beforeAll(async () => {
+    await probeTmux(async command => {
+        probeCommand = command;
+        return { stdout: '', stderr: '' };
+    });
+});
 
-/** A canned exec that resolves with the given stdout (stderr empty). */
-const execWith = (stdout: string) => vi.fn(async () => ({ stdout, stderr: '' }));
+/** A remote whose probe printed `stdout`, between the marks that say it ran to its end. */
+const execWith = (stdout: string) => vi.fn(async () => ({ stdout: `\n__out\n${stdout}\n__rc=0\n`, stderr: '' }));
 
 describe('probeTmux — available', () => {
     it('parses a found tmux (command -v path + version line) as available with its path', async () => {
@@ -38,11 +39,81 @@ describe('probeTmux — available', () => {
         expect(await probeTmux(execWith('tmux 3.4'))).toEqual({ available: true, version: '3.4' });
     });
 
-    it('issues exactly the pinned probe command, once', async () => {
+    it('asks once, in one command line every login shell passes on to POSIX sh', async () => {
         const exec = execWith('tmux 3.2a');
         await probeTmux(exec);
         expect(exec).toHaveBeenCalledTimes(1);
-        expect(exec).toHaveBeenCalledWith(PROBE_COMMAND);
+        expect(probeCommand).toMatch(/^sh -c '/);
+        expect(probeCommand).not.toContain('\n');
+    });
+});
+
+// The probe as a real `sh` runs it, over a PATH and a HOME made for the test. TMUX_TMPDIR
+// points into the same directory, so no tmux server of this machine is ever looked at.
+describe.skipIf(process.platform === 'win32')('probeTmux: the command itself', () => {
+    let root: string;
+
+    beforeEach(() => {
+        root = mkdtempSync(join(tmpdir(), 'orst-probe-'));
+        mkdirSync(join(root, 'bin'));
+        for (const tool of ['sh', 'awk', 'id', 'readlink', 'grep', 'ls', 'pgrep', 'mkdir', 'sleep']) {
+            const found = (process.env.PATH ?? '').split(delimiter).map(dir => join(dir, tool)).find(existsSync);
+            if (found) {
+                symlinkSync(found, join(root, 'bin', tool));
+            }
+        }
+    });
+
+    afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+    function fakeTmux(dir: string, version: string): string {
+        mkdirSync(join(root, dir), { recursive: true });
+        const file = join(root, dir, 'tmux');
+        writeFileSync(file, `#!/bin/sh\necho 'tmux ${version}'\n`);
+        chmodSync(file, 0o755);
+        return file;
+    }
+
+    const probe = (env: Record<string, string> = {}, shellNoise = '') => probeTmux(async command => {
+        const { stdout, stderr } = spawnSync(join(root, 'bin/sh'), ['-c', `${shellNoise}${command}`], {
+            encoding: 'utf8',
+            env: { PATH: join(root, 'bin'), HOME: root, TMUX_TMPDIR: root, ...env },
+        });
+        return { stdout, stderr };
+    });
+
+    it('finds tmux on PATH', async () => {
+        const path = fakeTmux('bin', '3.4');
+        expect(await probe()).toEqual({ available: true, version: '3.4', path, tmpdir: root });
+    });
+
+    // A non-login ssh command gets a short PATH: on a Mac with Homebrew, or with tmux in
+    // ~/.local/bin or a nix profile, the feature was silently off ("not-installed").
+    it.each(['.local/bin', '.nix-profile/bin', '.linuxbrew/bin'])('finds tmux outside PATH, in ~/%s', async dir => {
+        fakeTmux(dir, '3.5a');
+        expect(await probe()).toMatchObject({ available: true, version: '3.5a', path: join(root, dir, 'tmux') });
+    });
+
+    it('prefers the tmux on PATH', async () => {
+        fakeTmux('.local/bin', '3.5a');
+        const path = fakeTmux('bin', '3.4');
+        expect(await probe()).toMatchObject({ version: '3.4', path });
+    });
+
+    // Where a terminal must look for the server: its environment comes from an interactive
+    // login shell, which may set another TMUX_TMPDIR than the one these commands run with.
+    it('reports the TMUX_TMPDIR the remote commands run with, and nothing when there is none', async () => {
+        fakeTmux('bin', '3.4');
+        const spaced = join(root, 'my  tmp');
+        mkdirSync(spaced);
+        expect(await probe({ TMUX_TMPDIR: spaced })).toMatchObject({ tmpdir: spaced });
+        expect(await probeTmux(execWith('/usr/bin/tmux\ntmux 3.4\n'))).not.toHaveProperty('tmpdir');
+    });
+
+    it('is not misled by what the login shell prints', async () => {
+        const path = fakeTmux('bin', '3.4');
+        const noise = `printf 'tmux is installed here, try it\\n/etc/motd\\nno newline'; `;
+        expect(await probe({}, noise)).toEqual({ available: true, version: '3.4', path, tmpdir: root });
     });
 });
 
@@ -54,19 +125,13 @@ describe('probeTmux — available', () => {
 // tmux's documented recovery is SIGUSR1: the server recreates its socket. The probe is the
 // first tmux command of every connect, so it does that before anything else asks tmux.
 describe('probeTmux — lost server socket', () => {
-    it('signals only the one server listening on the missing default socket, never chmod-ing a directory', () => {
-        expect(PROBE_COMMAND).toContain('[ -S "$s" ] ||');
-        expect(PROBE_COMMAND).toContain('/proc/net/unix');
-        expect(PROBE_COMMAND).toContain('[ "$n" = 1 ] &&');
-        expect(PROBE_COMMAND).toContain('kill -USR1 "$p"');
-        expect(PROBE_COMMAND).not.toContain('pkill');
-        expect(PROBE_COMMAND).not.toContain('chmod');
-        expect(PROBE_COMMAND).not.toContain('mkdir -p');
-    });
-
-    it('stays one line with no history-expansion character, so csh login shells accept it', () => {
-        expect(PROBE_COMMAND).not.toContain('\n');
-        expect(PROBE_COMMAND).not.toContain('!');
+    // What it does is proven on real servers (test/integration/probe.itest.ts); these are the
+    // guards a rewrite must not lose.
+    it('signals one server of this user and this mount namespace, never chmod-ing a directory', () => {
+        for (const guard of ['[ -S "$s" ] ||', '/proc/net/unix', '[ "$n" = 1 ] &&', 'kill -USR1 "$p"', 'pgrep -U "$(id -u)"', '/ns/mnt', '[ -O "$d" ]']) {
+            expect(probeCommand).toContain(guard);
+        }
+        expect(probeCommand).not.toMatch(/pkill|chmod|mkdir -p/);
     });
 
     it('reports a recovered socket alongside the capability', async () => {
@@ -76,6 +141,23 @@ describe('probeTmux — lost server socket', () => {
 
     it('does not report a recovery when no marker was printed', async () => {
         expect(await probeTmux(execWith('/usr/bin/tmux\ntmux 3.4\n'))).not.toHaveProperty('socketRecovered');
+    });
+});
+
+// Proven on real servers in test/integration/probe.itest.ts ("TMUX_TMPDIR set in the login
+// profile only"); here, what the answer means.
+describe('probeTmux — terminals on another server of this user', () => {
+    it('works there when the remote says so: its directory replaces the one the commands had', async () => {
+        const stdout = 'orst-tmpdir /run/a\n/usr/bin/tmux\ntmux 3.4\norst-follow /home/u/my tmp\n';
+        expect(await probeTmux(execWith(stdout))).toEqual({
+            available: true, version: '3.4', path: '/usr/bin/tmux', tmpdir: '/home/u/my tmp', otherServer: 'followed',
+        });
+    });
+
+    it('stays and says so when the remote could not decide', async () => {
+        expect(await probeTmux(execWith('/usr/bin/tmux\ntmux 3.4\norst-other-ignored\n'))).toEqual({
+            available: true, version: '3.4', path: '/usr/bin/tmux', otherServer: 'ignored',
+        });
     });
 });
 
@@ -90,16 +172,14 @@ describe('probeTmux — not installed', () => {
     });
 
 
-    it('degrades (no throw) on a csh-style failure — error on stderr, empty stdout', async () => {
-        // A csh/tcsh login shell that still choked on the probe: its complaint on
-        // stderr, nothing usable on stdout. Must resolve unavailable, never throw.
-        const exec = vi.fn(async () => ({ stdout: '', stderr: 'command: Command not found.' }));
-        await expect(probeTmux(exec)).resolves.toEqual({ available: false, reason: 'not-installed' });
-    });
-
-    it('degrades when csh writes its error to stdout (no path, no version line)', async () => {
-        const exec = execWith('command: Command not found.\ntmux: Command not found.');
-        expect(await probeTmux(exec)).toEqual({ available: false, reason: 'not-installed' });
+    // "Not installed" is an answer; this is the lack of one. It matters: after `not-installed`
+    // the layer stays off, after `unreachable` it is tried again on the next connect.
+    it.each([
+        ['a connection that dropped half-way', '\n__out\n/usr/bin/tmux\ntmux 3.'],
+        ['a login shell that cannot run it', 'sh: Command not found.\n'],
+        ['nothing at all', ''],
+    ])('does not take %s for "not installed"', async (_what, stdout) => {
+        await expect(probeTmux(async () => ({ stdout, stderr: '' }))).resolves.toEqual({ available: false, reason: 'unreachable' });
     });
 });
 
@@ -231,7 +311,7 @@ describe('probeTmux — unreachable (bounded, never breaks the connect)', () => 
 
         const result = probeTmux(exec);
         await vi.advanceTimersByTimeAsync(PROBE_DEADLINE_MS - 1);
-        answer({ stdout: 'tmux 3.4', stderr: '' });
+        answer(await execWith('tmux 3.4')());
 
         await expect(result).resolves.toEqual({ available: true, version: '3.4' });
     });

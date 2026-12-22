@@ -20,7 +20,7 @@ export interface RigTarget {
     readonly port: number;
 }
 
-/** Deadline per tmux round-trip — mirrors `TMUX_EXEC_DEADLINE_MS` (src/extension.ts),
+/** Deadline per tmux round-trip — mirrors `TMUX_EXEC_DEADLINE_MS` (src/tmux/tmuxExec.ts),
  * which is not imported because that module drags in the whole extension. */
 const TMUX_EXEC_DEADLINE_MS = 8000;
 
@@ -43,13 +43,14 @@ export const SHELL_USERS = ['u-bash', 'u-zsh', 'u-fish', 'u-dash', 'u-tcsh'] as 
  * Kept in one table so two files can never silently share a server. */
 export const WORKERS = {
     attachOrCreate: 'w1',
-    listParse: 'w2',
+    runningTerminals: 'w2',
     reaper: 'w3',
     handoff: 'w4',
     hardening: 'w5',
     deadlines: 'w6',
     lifecycle: 'w7',
     socketRecovery: 'w8',
+    closedTab: 'w9',
 } as const;
 
 /** Parse `RIG_TARGETS`; empty when the rig is not up. */
@@ -101,15 +102,17 @@ function privateKey(): Buffer {
  * builds over it, plus a test-side `run` that reports the exit status.
  */
 export class RigSession {
-    /** `lazyExec`'s shape (src/extension.ts): `SSHConnection#exec` — stdout + stderr, no
+    /** `lazyExec`'s shape (src/connectionExec.ts): `SSHConnection#exec` — stdout + stderr, no
      * exit code, no deadline. What `probeTmux` is handed. */
     readonly rawExec: RawExec;
-    /** `tmuxExec`'s shape (src/extension.ts): the raw exec behind the exit-code marker and
+    /** `tmuxExec`'s shape (src/tmux/tmuxExec.ts): the raw exec behind the exit-code marker and
      * the per-call deadline. What the terminal provider and the reaper are handed. */
     readonly exec: RemoteExec;
 
+    private beforeClose: () => Promise<unknown> = async () => undefined;
+
     private constructor(private readonly connection: SSHConnection) {
-        this.rawExec = (command: string) => this.connection.exec(command);
+        this.rawExec = (command, params, options) => this.connection.exec(command, params, options);
         this.exec = createRemoteExec(this.rawExec, TMUX_EXEC_DEADLINE_MS);
     }
 
@@ -125,13 +128,40 @@ export class RigSession {
         return new RigSession(connection);
     }
 
+    /**
+     * A connection to a server that runs at most `maxSessions` commands at a time (sshd's
+     * `MaxSessions`): a second sshd, run by the login user inside the container and reached
+     * through this connection, so no other spec notices. It ends with `close`.
+     */
+    async openLimited(user: string, maxSessions: number): Promise<RigSession> {
+        const port = 2200 + maxSessions;
+        await this.ok([
+            'mkdir -p ~/limited && cd ~/limited',
+            '[ -f key ] || ssh-keygen -q -t ed25519 -N "" -f key',
+            `printf 'Port ${port}\nListenAddress 127.0.0.1\nHostKey %s/key\nPidFile none\nUsePAM no\nStrictModes no\nMaxSessions ${maxSessions}\n' "$PWD" > sshd.${maxSessions}`,
+            `/usr/sbin/sshd -D -f "$PWD/sshd.${maxSessions}" > /dev/null 2>&1 < /dev/null & echo $! > pid.${maxSessions}`,
+            `timeout 5 bash -c 'until (: < /dev/tcp/127.0.0.1/${port}) 2>/dev/null; do sleep 0.1; done'`,
+        ].join('\n'));
+        const connection = new SSHConnection({
+            sock: await this.connection.forwardOut('127.0.0.1', 0, '127.0.0.1', port),
+            username: user,
+            privateKey: privateKey(),
+            readyTimeout: 20_000,
+        });
+        await connection.connect();
+        const session = new RigSession(connection);
+        session.beforeClose = () => this.run(`kill "$(cat ~/limited/pid.${maxSessions})"`);
+        return session;
+    }
+
     /** Run `script` under POSIX sh (whatever the login shell) and capture its status. The
      * script travels base64-encoded so no login shell (tcsh rejects a newline inside
      * quotes; fish quotes differently) ever parses a byte of it. */
     async run(script: string): Promise<RunResult> {
         const encoded = Buffer.from(`${script}\necho "__rc=$?"\n`, 'utf8').toString('base64');
         const { stdout, stderr } = await this.rawExec(`echo ${encoded} | base64 -d | sh`);
-        const match = /__rc=(\d+)\s*$/.exec(stdout);
+        // The last marker, not the last line: a login shell may print on its way out.
+        const match = /__rc=(\d+)\n(?![^]*__rc=\d)/.exec(stdout);
         if (!match) {
             throw new Error(`no exit status from remote; stdout=${JSON.stringify(stdout)} stderr=${JSON.stringify(stderr)}`);
         }
@@ -223,6 +253,7 @@ export class RigSession {
 
     /** Close the ssh connection cleanly. */
     async close(): Promise<void> {
+        await this.beforeClose();
         await this.connection.close();
     }
 }

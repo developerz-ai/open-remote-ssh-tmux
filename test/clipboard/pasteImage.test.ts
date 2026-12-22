@@ -67,6 +67,18 @@ describe('decideCapturePlan: try readers in order, fall back, never fail silentl
         expect(result.tried).toEqual([]);
     });
 
+    // A tool may exit 0 with something else on stdout, and a pasted file may be a BMP or an SVG.
+    it('skips a payload that is no image it can name, and says so in the list', async () => {
+        const result = await decideCapturePlan(attempts(new Uint8Array(Buffer.from('BM123456')), undefined));
+
+        expect(result.bytes).toBeUndefined();
+        expect(result.tried).toEqual(['tool0 (unsupported format)', 'tool1']);
+    });
+
+    it('names the format of what it found', async () => {
+        expect((await decideCapturePlan(attempts(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])))).extension).toBe('jpg');
+    });
+
     it('rejects an empty payload rather than uploading a zero-byte file', async () => {
         const result = await decideCapturePlan(attempts(new Uint8Array(0), PNG));
 

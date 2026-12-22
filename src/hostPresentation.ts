@@ -1,4 +1,6 @@
+import * as path from 'path';
 import { REMOTE_SSH_AUTHORITY } from './authResolver';
+import { resolveHostName } from './ssh/connectTarget';
 import SSHDestination from './ssh/sshDestination';
 
 /**
@@ -36,13 +38,14 @@ function stringValue(value: unknown): string | undefined {
 /**
  * `user@hostname:port` for a host, as the SSH config resolves it: what the destination
  * spells out wins, then the config's `User` / `HostName` / `Port`; unset parts are omitted.
+ * `%h` in `HostName` is expanded by the same rule the connection uses.
  * Display only — the connection itself resolves the config on its own.
  */
 export function hostAddress(host: string, config: Readonly<Record<string, unknown>>): string {
     const dest = SSHDestination.parse(host);
     const configPort = stringValue(config.Port);
     const port = dest.port ?? (configPort && /^\d+$/.test(configPort) ? parseInt(configPort, 10) : undefined);
-    return new SSHDestination(stringValue(config.HostName) ?? dest.hostname, dest.user ?? stringValue(config.User), port).toString();
+    return new SSHDestination(resolveHostName(stringValue(config.HostName), dest.hostname), dest.user ?? stringValue(config.User), port).toString();
 }
 
 /** Codicon id + description for a host row. */
@@ -53,4 +56,19 @@ export function hostItemLook(connected: boolean): { icon: string; description: s
 /** Codicon id + description for a remembered-folder row (`parent` is its directory). */
 export function folderItemLook(parent: string, connected: boolean): { icon: string; description: string } {
     return connected ? { icon: 'folder-opened', description: `${parent} · connected` } : { icon: 'folder', description: parent };
+}
+
+/** A remembered folder's name: its last segment, or the path itself for `/`. */
+export function folderLabel(folder: string): string {
+    return path.posix.basename(folder).replace(/\.code-workspace$/, ' (Workspace)') || folder;
+}
+
+/** What a screen reader says for a host row. */
+export function hostAccessibleName(host: string, connected: boolean): string {
+    return connected ? `${host}, connected` : host;
+}
+
+/** What a screen reader says for a remembered-folder row. */
+export function folderAccessibleName(label: string, parent: string, connected: boolean): string {
+    return `${label}, folder in ${parent}${connected ? ', connected' : ''}`;
 }
