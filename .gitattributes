@@ -1,0 +1,3 @@
+# LF everywhere, whatever core.autocrlf says: a CRLF checkout (the Windows default) would
+# package install scripts that break on the remote, and the tests compare LF text.
+* text=auto eol=lf

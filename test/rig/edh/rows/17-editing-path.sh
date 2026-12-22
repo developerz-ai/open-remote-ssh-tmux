@@ -1,3 +1,4 @@
+# edh: seconds=40
 # Row 17 (v1 matrix) + base pass "file edit/save, extension install on remote, port forward" —
 # the non-terminal path is unchanged with the tmux layer live (a tmux terminal is open
 # throughout):
@@ -18,11 +19,9 @@ wait_stable 3 30 || true
 
 # a) edit + save: File: Open File... — an in-workbench dialog over the REMOTE filesystem in a
 # remote window — the path typed in, then the edit at the end of the file and Ctrl+S.
-palette "${EDH_PC}" 'File: Open File'
-sleep 2 # stimulus timing: the open dialog lists the folder
-key "${EDH_PC}" ctrl+a
-type_line "${EDH_PC}" "${EDH_WS}/edh-edit-17.txt"
-sleep 3 # the editor opens and takes focus
+palette "${EDH_PC}" 'File: Open File' && file_dialog "${EDH_PC}" "${EDH_WS}/edh-edit-17.txt" || exit 1
+wait_dom "${EDH_PC}" "the file's editor" \
+  '.monaco-workbench:has(.tab.active[data-resource-name="edh-edit-17.txt"]) .monaco-editor.focused' || exit 1
 key "${EDH_PC}" ctrl+End
 cx "${EDH_PC}" xdotool type --delay 15 -- 'EDITED-R17'
 key "${EDH_PC}" ctrl+s
@@ -35,10 +34,7 @@ capture "${EDH_PC}" a-edited
 # from VSIX... (the same in-workbench dialog, on the remote filesystem) with its path typed in.
 timeout 30 docker cp "${EDH_PC}:/opt/edh/edh-probe-0.0.1.vsix" - | timeout 30 docker cp - "${EDH_REMOTE}:/tmp/" || exit 1
 rroot 'mv /tmp/edh-probe-0.0.1.vsix /tmp/edh-probe.vsix && chmod 0644 /tmp/edh-probe.vsix'
-palette "${EDH_PC}" 'Extensions: Install from VSIX'
-sleep 2
-key "${EDH_PC}" ctrl+a
-type_line "${EDH_PC}" /tmp/edh-probe.vsix
+palette "${EDH_PC}" 'Extensions: Install from VSIX' && file_dialog "${EDH_PC}" /tmp/edh-probe.vsix || exit 1
 expect "b) the extension is installed in the remote server's extensions" \
   'wait_until "remote extension dir" 60 "rsh \"ls -d /home/wedh/.vscodium-server/extensions/edh.edh-probe-0.0.1*\""'
 expect "b) it activated on the remote" 'wait_until "activated on remote" 60 "rsh \"test -s /tmp/edh-probe-ext.activated\""'
@@ -52,7 +48,7 @@ node=$(rsh 'ls -d /home/wedh/.vscodium-server/bin/*/node | head -1')
 rsh "setsid -f ${node} -e 'require(\"http\").createServer((q, s) => s.end(\"EDH-PORT-R17\\n\")).listen(8765, \"127.0.0.1\")' >/dev/null 2>&1"
 wait_until "remote http server" 20 "rsh \"${node} -e 'require(\\\"http\\\").get(\\\"http://127.0.0.1:8765\\\", r => process.exit(r.statusCode === 200 ? 0 : 1)).on(\\\"error\\\", () => process.exit(1))'\"" || exit 1
 key "${EDH_PC}" ctrl+alt+shift+F9
-sleep 1.5
+wait_input "${EDH_PC}" || exit 1
 type_line "${EDH_PC}" '8765'
 forwarded() {
   local port

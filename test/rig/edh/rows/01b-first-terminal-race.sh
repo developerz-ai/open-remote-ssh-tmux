@@ -1,3 +1,4 @@
+# edh: alone=yes
 # Row 1, strict variant — the user presses New Terminal the moment the window has connected
 # (the extension has logged "Tmux terminal layer wired", nothing else waited for). Pass =
 # that first terminal is already a tmux one. "wired" is logged only once the Workspace-scope

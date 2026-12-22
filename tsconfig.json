@@ -27,6 +27,11 @@
 		"strict": true,
 		"outDir": "./out",
 		"sourceMap": true,
+		// Next to the output it describes, so `clean` removes both or neither.
+		"incremental": true,
+		"tsBuildInfoFile": "./out/tsconfig.tsbuildinfo",
+		// The bundle (ts-loader, transpileOnly) and vitest translate one file at a time.
+		"isolatedModules": true,
 		"exactOptionalPropertyTypes": false,
 		"useUnknownInCatchVariables": true,
 		"alwaysStrict": true,
@@ -46,6 +51,6 @@
 		"node_modules",
 		".vscode-test",
 		"test",
-		"vitest.config.ts"
+		"vitest.config.mts"
 	]
 }

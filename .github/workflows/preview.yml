@@ -3,37 +3,32 @@ name: Preview
 on:
   workflow_dispatch: {}
 
-permissions:
-  contents: write   # Release
+permissions: {}
+
+# Two previews at once would both compute the same next version. Re-running one that failed
+# finishes it: until its commit has a complete preview it gets the same version again.
+concurrency:
+  group: preview
+  cancel-in-progress: false
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: publish
+    permissions:
+      contents: write # Release
     steps:
+      # The whole history, because the version comes from the tags.
       - name: Checkout code
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Get Version
-        run: |
-          # Get the latest tag
-          LATEST_TAG=$(git tag --sort=-v:refname | head -n1)
-
-          if [ -z "$LATEST_TAG" ]; then
-            echo "No tags found in the repository"
-            exit 1
-          fi
-
-          echo "VERSION=$LATEST_TAG" >> $GITHUB_ENV
-          echo "Using version: $LATEST_TAG"
-
-      # The toolchain Node from .nvmrc, as every other workflow. `npm ci` only *warns*
-      # about an unmet engine floor, so the guard below turns that into a hard failure
-      # before anything is packaged.
+      # The toolchain Node from .nvmrc, as every other workflow, and every dependency from the
+      # registry: a cache another run wrote must not reach a released vsix, so not the CI
+      # workflows' setup action, which restores one.
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -43,79 +38,35 @@ jobs:
       - name: Install dependencies
         run: |
           npm ci
+        env:
+          HUSKY: '0'
 
-      # After `npm ci`: the guard reads the lockfile with `semver`, which it requires
-      # from node_modules.
-      - name: Check packaging Node compatibility
-        run: node .github/scripts/check-packaging-node.js
+      # The same gate a pull request passes: nothing is released that did not package, test
+      # and lint. On the tree as committed, so before the version below is stamped into it:
+      # a preview has no release notes, which the tests rightly ask of package.json's version.
+      - name: Package, test and lint
+        run: .github/scripts/check.sh
 
-      # Next prerelease of the newest tag (v1.2.0 -> 1.2.1-beta.0 -> 1.2.1-beta.1), with the
-      # locked `semver` CLI: no registry fetch, and no version tool committing or tagging
-      # behind our back. A computed tag that already exists is refused rather than released
-      # over: that would re-point an existing (possibly stable) release at this build.
-      - name: Update package.json
+      - name: Package as the next preview version
+        id: package
         run: |
-          PREVIEW_VERSION="$(npx --no semver -i prerelease --preid beta "${VERSION#v}")"
-          RELEASE_TAG="v${PREVIEW_VERSION}"
-
-          if git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null; then
-            echo "::error::Tag ${RELEASE_TAG} already exists; refusing to release over it"
-            exit 1
-          fi
-
-          jq --arg version "${PREVIEW_VERSION}" '.version = $version | .preview = true' package.json > package.json.tmp
+          VERSION="$(node .github/scripts/next-preview.js)"
+          jq --arg version "${VERSION}" '.version = $version | .preview = true' package.json > package.json.tmp
           mv package.json.tmp package.json
 
-          jq -r '"version: \(.version)\npreview: \(.preview)"' package.json
-
-          echo "RELEASE_TAG=${RELEASE_TAG}" >> "$GITHUB_ENV"
-
-      # The same gates a pull request passes: nothing is released that did not build,
-      # test and lint.
-      - name: Build
-        run: |
-          npm run build
-
-      - name: Test
-        run: |
-          npm test
-
-      - name: Lint code
-        run: |
-          npm run lint
-
-      - name: Package
-        run: |
           npm run package
+          node .github/scripts/check-vsix-contents.js ./*.vsix
 
-          VSIX_NAME=$(ls *.vsix)
-          CHECKSUM=$(sha256sum $VSIX_NAME | cut -d ' ' -f 1)
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          jq -r '"vsix=\(.name)-\(.version).vsix"' package.json >> "$GITHUB_OUTPUT"
 
-          echo "VSIX_NAME=$VSIX_NAME" >> $GITHUB_ENV
-          echo "CHECKSUM=$CHECKSUM" >> $GITHUB_ENV
-          # sha256sum -c format (`<hash>  <file>`), as the README tells users to verify with.
-          sha256sum "$VSIX_NAME" > "$VSIX_NAME.sha256"
-
+      # The release creates its tag; without a target GitHub would put it on the default
+      # branch's head, which need not be the commit this run was started on.
       - name: Release
-        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2 # zizmor: ignore[superfluous-actions]
-        with:
-          files: |
-            ${{ env.VSIX_NAME }}
-            ${{ env.VSIX_NAME }}.sha256
-          name: ${{ env.RELEASE_TAG }}
-          tag_name: ${{ env.RELEASE_TAG }}
-          prerelease: true
-          body: |
-            Release ${{ env.RELEASE_TAG }}
-
-            ## What's Changed
-
-            ## Installation
-            1. [Download the .vsix file](${{ github.server_url }}/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/${{ env.VSIX_NAME }})
-            2. In your editor, open the Command Palette (<kbd>Meta</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd>)
-            3. Type `Install from VSIX` and select the downloaded file
-
-            ## Checksum (SHA-256)
-            ```
-            ${{ env.CHECKSUM }}
-            ```
+        run: |
+          .github/scripts/release.sh "${RELEASE_TAG}" "${VSIX}" /dev/null --prerelease --target "${GITHUB_SHA}"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.package.outputs.tag }}
+          VSIX: ${{ steps.package.outputs.vsix }}

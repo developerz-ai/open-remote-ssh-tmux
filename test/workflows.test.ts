@@ -1,7 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -52,6 +51,26 @@ function readWorkflow(name: string): string {
 
 const workflowNames = fs.readdirSync(workflowsDir).filter(name => /\.ya?ml$/.test(name));
 
+function read(relative: string): string {
+    return fs.readFileSync(path.join(root, relative), 'utf8');
+}
+
+/**
+ * Everything a runner executes for us, repo-relative: the workflows, the composite actions
+ * they share and the scripts both call. A rule that only read the workflows would stop
+ * holding for a step the moment it moved into an action.
+ */
+const ciFiles = [
+    ...workflowNames.map(name => `.github/workflows/${name}`),
+    ...fs.readdirSync(path.join(root, '.github', 'actions')).map(name => `.github/actions/${name}/action.yml`),
+    ...fs.readdirSync(path.join(root, '.github', 'scripts')).filter(name => name.endsWith('.sh')).map(name => `.github/scripts/${name}`),
+];
+
+/** The steps of a workflow job or composite action, each from its `- name:` line on. */
+function stepsOf(contents: string): string[] {
+    return contents.split(/^ +- (?=(?:name|uses): )/m).slice(1);
+}
+
 /** The bins `npm ci` puts on `node_modules/.bin` from the repo's own pinned (direct) dependencies. */
 function lockedDirectBins(): Set<string> {
     const pkg = readPackageJson();
@@ -101,34 +120,60 @@ function indexOrFail(contents: string, needle: string, file: string): number {
     return index;
 }
 
-describe('workflow hygiene (every workflow)', () => {
-    it.each(workflowNames)('pins every action in %s to a full commit SHA', (name) => {
-        const unpinned = readWorkflow(name)
+describe('workflow hygiene (every workflow, shared action and CI script)', () => {
+    // `$/` is this repository at the commit that is running: as pinned as a SHA. `./` is
+    // whatever is in the workspace by then, which an earlier step could have written.
+    it.each(ciFiles)('pins every action in %s to a full commit SHA, with its version beside it', (name) => {
+        const unpinned = read(name)
             .split('\n')
-            .map(line => /^\s*(?:-\s*)?uses:\s*(\S+)/.exec(line)?.[1])
-            .filter((ref): ref is string => ref !== undefined && !ref.startsWith('./'))
-            .filter(ref => !/@[0-9a-f]{40}$/.test(ref));
+            .map(line => /^\s*(?:-\s*)?uses:\s*(.+)/.exec(line)?.[1])
+            .filter((ref): ref is string => ref !== undefined && !ref.startsWith('$/'))
+            .filter(ref => !/^\S+@[0-9a-f]{40} # v\d+\.\d+\.\d+/.test(ref));
 
         expect(unpinned, `${name} uses actions not pinned to a 40-hex SHA`).toEqual([]);
     });
 
-    it.each(workflowNames)('never masks a failure with `|| true` in %s', (name) => {
-        expect(readWorkflow(name)).not.toMatch(/\|\|\s*true/);
+    it.each(ciFiles)('only calls shared actions that exist in %s', (name) => {
+        const missing = [...read(name).matchAll(/uses:\s*\$\/(\S+)/g)]
+            .map(match => match[1])
+            .filter(action => !fs.existsSync(path.join(root, action, 'action.yml')));
+
+        expect(missing).toEqual([]);
+    });
+
+    it.each(ciFiles)('never masks a failure with `|| true` in %s', (name) => {
+        expect(read(name)).not.toMatch(/\|\|\s*true/);
+    });
+
+    // A step's script can read the token checkout leaves in .git/config, tests and
+    // dependencies included.
+    it.each(workflowNames)('never leaves the token in the checkout in %s', (name) => {
+        const checkouts = stepsOf(readWorkflow(name)).filter(step => step.includes('actions/checkout@'));
+
+        checkouts.forEach(step => expect(step).toContain('persist-credentials: false'));
+    });
+
+    it.each(ciFiles.filter(name => name.endsWith('.sh')))('%s is executable and stops at the first error', (name) => {
+        expect(read(name)).toMatch(/^#!\/usr\/bin\/env bash\n/);
+        expect(read(name)).toMatch(/^set -euo pipefail$/m);
+        if (process.platform !== 'win32') {
+            expect(fs.statSync(path.join(root, name)).mode & 0o111, 'executable bit').not.toBe(0);
+        }
     });
 
     // `npx <bin>` only runs a locked version when that bin comes from one of
     // the repo's own pinned dependencies; anything else is fetched from the
     // registry at whatever version is current — unreviewed code in CI.
-    it.each(workflowNames)('only runs `npx` bins that the lockfile pins in %s', (name) => {
+    it.each(ciFiles)('only runs `npx` bins that the lockfile pins in %s', (name) => {
         const bins = lockedDirectBins();
-        const invocations = [...readWorkflow(name).matchAll(/\bnpx\s+((?:--?[\w-]+\s+)*)(\S+)/g)].map(match => match[2]);
+        const invocations = [...read(name).matchAll(/\bnpx\s+((?:--?[\w-]+\s+)*)(\S+)/g)].map(match => match[2]);
 
         const unpinned = invocations.filter(bin => !bins.has(bin));
         expect(unpinned, `${name} runs npx bins that are not pinned dependencies`).toEqual([]);
     });
 
-    it.each(workflowNames)('pins every pipx-run tool to an exact version in %s', (name) => {
-        const unpinned = [...readWorkflow(name).matchAll(/\bpipx\s+(?:run|install)\b[^\n]*/g)]
+    it.each(ciFiles)('pins every pipx-run tool to an exact version in %s', (name) => {
+        const unpinned = [...read(name).matchAll(/\bpipx\s+(?:run|install)\b[^\n]*/g)]
             .map(match => match[0])
             .filter(line => !/==\S+/.test(line) && !/\$\{?[A-Z_]+VERSION/.test(line));
 
@@ -167,7 +212,8 @@ describe('package.json scripts', () => {
         const { scripts } = readPackageJson();
 
         expect(scripts['lint:all']).toContain('npm run lint:package');
-        expect(scripts['lint:all']).toContain('npm audit');
+        expect(scripts['lint:all']).toContain('npm run audit:check');
+        expect(scripts['audit:check']).toBe('node .github/scripts/check-audit.js');
         expect(scripts['lint:all']).toContain('npm run ci:lint');
         expect(scripts['lint:all']).toContain('npm run lint');
     });
@@ -176,22 +222,30 @@ describe('package.json scripts', () => {
 describe('pull-request and main CI', () => {
     const ciWorkflows = ['ci-pr.yml', 'ci-main.yml'];
 
-    it.each(ciWorkflows)('packages the extension on the .nvmrc Node and checks the vsix in %s', (name) => {
-        const job = jobBlock(readWorkflow(name), 'package');
-        expect(job, `${name} has no \`package\` job`).toBeDefined();
-
-        expect(job).toContain('node-version-file: .nvmrc');
-        const guard = indexOrFail(job!, 'node .github/scripts/check-packaging-node.js', name);
-        const pack = indexOrFail(job!, 'npm run package', name);
-        const contents = indexOrFail(job!, 'node .github/scripts/check-vsix-contents.js', name);
-        expect(guard).toBeLessThan(pack);
-        expect(pack).toBeLessThan(contents);
-    });
-
-    it.each(ciWorkflows)('enforces the coverage ratchet on Linux in %s', (name) => {
+    // `check` is the required merge check (.dz/maintainer/maintainer.yml). A reusable workflow
+    // would report it as `<caller job> / check`, and the rule would wait for a check that
+    // never comes: the jobs share actions and scripts instead.
+    it.each(ciWorkflows)('runs the shared gate in a job called exactly `check` in %s', (name) => {
         const job = jobBlock(readWorkflow(name), 'check');
         expect(job, `${name} has no \`check\` job`).toBeDefined();
-        indexOrFail(job!, 'npm run test:coverage', name);
+        expect(job, 'a `name:` would rename the check').not.toMatch(/^ {4}name:/m);
+
+        const setup = indexOrFail(job!, 'uses: $/.github/actions/setup', name);
+        const gate = indexOrFail(job!, 'run: .github/scripts/check.sh', name);
+        indexOrFail(job!, 'run: .github/scripts/lint-commits.sh', name);
+        expect(setup).toBeLessThan(gate);
+        expect(read('.dz/maintainer/maintainer.yml')).toMatch(/^ {2}required_checks:\n {4}- "check"$/m);
+    });
+
+    // What the two workflows run is defined once. Only the events, the matrices and the
+    // commit range may differ between them.
+    it('keeps the jobs of both workflows free of logic of their own', () => {
+        const shared = /^(?:\.github\/scripts\/[\w-]+\.sh|npm test)$/;
+        for (const name of ciWorkflows) {
+            const commands = [...readWorkflow(name).matchAll(/^ +run: (.+(?:\n {10,}\S.*)*)/gm)].map(match => match[1]);
+            expect(commands.length, name).toBeGreaterThan(0);
+            expect(commands.filter(command => !shared.test(command)), `${name} runs something only it knows`).toEqual([]);
+        }
     });
 
     // Windows-only code (ProxyCommand splitting, the PowerShell install path, path
@@ -205,11 +259,21 @@ describe('pull-request and main CI', () => {
 
         expect(job).toContain('runs-on: ${{ matrix.os }}');
         expect(job).toMatch(/os:\s*\[windows-latest, macos-latest\]/);
-        expect(job).toContain('persist-credentials: false');
-        expect(job).toContain('core.autocrlf false');
-        const install = indexOrFail(job!, 'npm ci', name);
+        // The Windows runner converts to CRLF on checkout unless the repo says otherwise.
+        expect(read('.gitattributes')).toMatch(/^\* text=auto eol=lf$/m);
+        const checkout = indexOrFail(job!, 'actions/checkout@', name);
+        const setup = indexOrFail(job!, '$/.github/actions/setup', name);
         const test = indexOrFail(job!, 'npm test', name);
-        expect(install).toBeLessThan(test);
+        expect([checkout, setup, test]).toEqual([checkout, setup, test].sort((x, y) => x - y));
+    });
+
+    it('runs the rig on every version on main, and on the oldest and newest on pull requests', () => {
+        const matrix = (name: string) => [.../^ {8}tmux: \[(.+)\]$/m.exec(jobBlock(readWorkflow(name), 'tmux-rig')!)![1].matchAll(/"([^"]+)"/g)].map(match => match[1]);
+        const versions = [...read('test/rig/compose.yml').matchAll(/^ {2}tmux-(\S+):$/gm)].map(match => match[1]);
+
+        expect(versions.length).toBeGreaterThan(1);
+        expect(matrix('ci-main.yml')).toEqual(versions);
+        expect(matrix('ci-pr.yml')).toEqual([versions[0], versions[versions.length - 1]]);
     });
 
     // The docs are tested too (docs.test.ts, pr-batching.test.ts, the CHANGELOG checks),
@@ -241,90 +305,209 @@ describe('pull-request and main CI', () => {
         expect(declaresConcurrency(readWorkflow('ci-main.yml'))).toBe(false);
     });
 
-    // npm ci from the npm cache instead of the registry on every job. Safe here: these
-    // workflows release nothing (the release workflows below never read a cache).
-    it.each(ciWorkflows)('caches npm downloads in every setup-node step of %s', (name) => {
-        const steps = readWorkflow(name).split(/^\s+- name: /m).filter(step => step.includes('actions/setup-node@'));
-        expect(steps.length).toBeGreaterThan(0);
-        steps.forEach(step => expect(step).toMatch(/^\s+cache: npm$/m));
-    });
-
     // npm audit and zizmor judge the outside world (new advisories, new rules),
     // so they would red a PR that changed nothing. They run on a schedule instead.
-    it.each(ciWorkflows)('keeps registry- and rule-dependent audits out of %s', (name) => {
-        const contents = readWorkflow(name);
+    it.each([...ciWorkflows.map(name => `.github/workflows/${name}`), '.github/scripts/check.sh'])('keeps registry- and rule-dependent audits out of %s', (name) => {
+        const code = read(name).replace(/^\s*#.*$/gm, '');
 
-        expect(contents).not.toContain('lint:all');
-        expect(contents).not.toContain('npm audit');
-        expect(contents).not.toContain('zizmor');
-        indexOrFail(contents, 'npm run lint:package', name);
-        indexOrFail(contents, 'npm run lint', name);
-    });
-
-    it('runs npm audit and a pinned zizmor on a schedule that reports to an issue', () => {
-        const contents = readWorkflow('audit.yml');
-        const pinned = /ZIZMOR_VERSION:\s*'?(\d+\.\d+\.\d+)'?/.exec(contents)?.[1];
-
-        expect(contents).toMatch(/^on:\n(?:.*\n)*?\s+schedule:/m);
-        expect(contents).toContain('npm audit');
-        expect(pinned, 'audit.yml does not pin a zizmor version').toBeDefined();
-        expect(contents).toContain('issues: write');
-        expect(contents).toContain('gh issue');
+        expect(code).not.toContain('lint:all');
+        expect(code).not.toContain('audit');
+        expect(code).not.toContain('zizmor');
     });
 });
 
-// A cache written by a PR or main run must never flow into a released vsix (zizmor's
-// cache-poisoning class): the release workflows install from the registry, cold.
-describe('release workflows', () => {
-    it.each(['publish.yml', 'preview.yml'])('never restores a dependency cache in %s', (name) => {
-        const contents = readWorkflow(name);
+describe('shared CI actions', () => {
+    const setup = read('.github/actions/setup/action.yml');
+    const rig = read('.github/actions/tmux-rig/action.yml');
 
+    /** The value of a (possibly block-scalar) input in each step that uses `action`. */
+    function inputs(contents: string, action: string, input: string): string[] {
+        return stepsOf(contents)
+            .filter(step => step.includes(`uses: ${action}@`))
+            .map(step => new RegExp(`^ {8}${input}: (?:\\|\\n)?((?:.+\\n?)(?: {10}.+\\n?)*)`, 'm').exec(step)?.[1].trim() ?? '');
+    }
+
+    // A tree installed from another lockfile, by another Node, on another OS, or without the
+    // ssh2 patch is a different tree: everything that decides it is in the key, and a near
+    // miss is a miss.
+    it('reuses node_modules only for the exact install that made it', () => {
+        const [key] = inputs(setup, 'actions/cache/restore', 'key');
+
+        for (const input of ['runner.os', 'runner.arch', '.nvmrc', 'package.json', 'package-lock.json', 'scripts/patch-ssh2.js']) {
+            expect(key).toContain(input);
+        }
+        expect(setup + rig).not.toMatch(/^\s+restore-keys:/m);
+    });
+
+    it('rebuilds the rig image whenever a file it is made of changes', () => {
+        const [key] = inputs(rig, 'actions/cache/restore', 'key');
+        const copied = [...read('test/rig/Dockerfile').matchAll(/^COPY (?!--from)(\S+) /gm)].map(match => match[1]);
+
+        expect(copied.length).toBeGreaterThan(0);
+        for (const input of ['runner.arch', 'inputs.tmux', ...['Dockerfile', 'compose.yml', ...copied].map(file => `'test/rig/${file}'`)]) {
+            expect(key).toContain(input);
+        }
+    });
+
+    // actions/cache hashes `path` into the identity of an entry: saved under one spelling and
+    // looked up under another, it never hits, silently.
+    it.each([['setup', setup], ['tmux-rig', rig]])('saves and restores the same paths in %s', (_name, contents) => {
+        const [restored] = inputs(contents, 'actions/cache/restore', 'path');
+
+        expect(restored).not.toBe('');
+        expect(inputs(contents, 'actions/cache/save', 'path')).toEqual([restored]);
+        expect(inputs(contents, 'actions/cache/save', 'key')[0]).toMatch(/cache-primary-key/);
+    });
+
+    it('caches every file postinstall writes outside node_modules', () => {
+        const [paths] = inputs(setup, 'actions/cache/restore', 'path');
+        const ignored = read('.gitignore').split('\n').filter(line => line.startsWith('/vscode.')).map(line => line.slice(1));
+
+        expect(ignored.length).toBeGreaterThan(0);
+        expect(paths.split('\n').map(line => line.trim())).toEqual(['node_modules', ...ignored]);
+    });
+
+    it('installs with npm ci on a miss, saves that tree before anything uses it, and always checks the ssh2 patch', () => {
+        const install = indexOrFail(setup, 'run: npm ci', 'setup');
+        const save = indexOrFail(setup, 'uses: actions/cache/save@', 'setup');
+        const patch = indexOrFail(setup, 'run: node scripts/patch-ssh2.js', 'setup');
+
+        expect([install, save, patch]).toEqual([install, save, patch].sort((x, y) => x - y));
+        const patchStep = stepsOf(setup).find(step => step.includes('scripts/patch-ssh2.js') && step.includes('run:'));
+        expect(patchStep).not.toMatch(/^\s+if:/m);
+    });
+
+    it('hands the rig its version through the environment, never through the script text', () => {
+        expect(rig).toContain('TMUX_VERSION: ${{ inputs.tmux }}');
+        expect(rig).not.toMatch(/run:[^\n]*\$\{\{/);
+    });
+});
+
+describe('audit.yml', () => {
+    const contents = readWorkflow('audit.yml');
+
+    it('runs both audits on a schedule and judges both', () => {
+        expect(contents).toMatch(/^on:\n(?:.*\n)*?\s+schedule:/m);
+        indexOrFail(contents, 'node .github/scripts/check-audit.js', 'audit.yml');
+        const zizmor = indexOrFail(contents, 'zizmor==${ZIZMOR_VERSION}', 'audit.yml');
+        const report = indexOrFail(contents, 'run: .github/scripts/audit-report.sh', 'audit.yml');
+
+        expect(zizmor).toBeLessThan(report);
+        expect(contents).toContain('NPM_AUDIT_STATUS: ${{ steps.audit.outputs.npm_audit }}');
+        expect(contents).toContain('ZIZMOR_STATUS: ${{ steps.audit.outputs.zizmor }}');
+        expect(contents).toContain('issues: write');
+    });
+
+    // Two versions disagree about the same workflow: a commit the hook passed would turn the
+    // schedule red, or the other way round.
+    it('runs the zizmor every other place runs', () => {
+        const { scripts } = readPackageJson();
+        const pins = {
+            'audit.yml': /ZIZMOR_VERSION: '([^']+)'/.exec(contents)?.[1],
+            'ci:lint': /zizmor==(\S+)/.exec(scripts['ci:lint'])?.[1],
+            'ci:lint:fix': /zizmor==(\S+)/.exec(scripts['ci:lint:fix'])?.[1],
+            '.lintstagedrc.yml': /zizmor==(\S+)/.exec(read('.lintstagedrc.yml'))?.[1],
+        };
+
+        expect(pins['ci:lint']).toMatch(/^\d+\.\d+\.\d+$/);
+        expect(pins).toEqual(Object.fromEntries(Object.keys(pins).map(place => [place, pins['ci:lint']])));
+    });
+});
+
+// Dependabot looks for `uses:` in .github/workflows and in the action.yml of each directory it
+// is told about, not in subdirectories: an action it is not told about keeps its pins forever.
+describe('dependabot.yml', () => {
+    it('updates the actions the shared actions pin', () => {
+        expect(read('.github/dependabot.yml')).toMatch(/package-ecosystem: github-actions\n {4}directories:\n {6}- \/\n {6}- \/\.github\/actions\/\*\n/);
+    });
+});
+
+describe.each(['publish.yml', 'preview.yml'])('release workflow %s', (name) => {
+    const contents = readWorkflow(name);
+
+    // A cache written by a PR or main run must never flow into a released vsix (zizmor's
+    // cache-poisoning class): the release workflows install from the registry, cold.
+    it('never restores a dependency cache', () => {
         expect(contents).not.toMatch(/^\s+cache:/m);
         expect(contents).not.toContain('actions/cache');
+        expect(contents, 'the shared setup action restores one').not.toContain('uses: $/');
         expect(contents).toContain('package-manager-cache: false');
+        expect(contents).toContain('npm ci');
+    });
+
+    it('passes the pull-request gate before it releases, with nothing to skip it', () => {
+        const install = indexOrFail(contents, 'npm ci', name);
+        const gate = indexOrFail(contents, 'run: .github/scripts/check.sh', name);
+        const release = indexOrFail(contents, '.github/scripts/release.sh "', name);
+
+        expect(install).toBeLessThan(gate);
+        expect(gate).toBeLessThan(release);
+        expect(contents).not.toMatch(/continue-on-error|always\(\)|cancelled\(\)|failure\(\)/);
+        const gateStep = stepsOf(contents).find(step => step.includes('scripts/check.sh'));
+        expect(gateStep).not.toMatch(/^\s+if:/m);
+    });
+
+    it('gives the write token to the release step and no other', () => {
+        const holders = stepsOf(contents).filter(step => /github\.token|secrets\.GITHUB_TOKEN/.test(step));
+
+        expect(holders).toHaveLength(1);
+        expect(holders[0]).toContain('.github/scripts/release.sh');
+        expect(contents).toMatch(/^permissions: \{\}$/m);
+    });
+
+    // Two runs for one release would race on its assets, and half an upload is what
+    // release.sh then has to repair.
+    it('never runs twice at once, nor stops half-way', () => {
+        expect(contents).toMatch(/^concurrency:\n {2}group: \S.*\n {2}cancel-in-progress: false$/m);
+    });
+
+    // A `${{ }}` in a script is pasted into it before bash parses it.
+    it('expands no expression inside a script', () => {
+        const scripts = [...contents.matchAll(/^ {8}run: (?:\|\n((?: {10}.*\n|\n)+)|(.+))/gm)].map(match => match[1] ?? match[2]);
+
+        expect(scripts.length).toBeGreaterThan(3);
+        scripts.forEach(script => expect(script).not.toContain('${{'));
     });
 });
 
 describe('publish.yml', () => {
     const contents = readWorkflow('publish.yml');
 
-    it('runs build, unit tests and lint before packaging', () => {
-        const pack = indexOrFail(contents, 'npm run package', 'publish.yml');
-
-        expect(indexOrFail(contents, 'npm run build', 'publish.yml')).toBeLessThan(pack);
-        expect(indexOrFail(contents, 'npm test', 'publish.yml')).toBeLessThan(pack);
-        expect(indexOrFail(contents, 'npm run lint', 'publish.yml')).toBeLessThan(pack);
-    });
-
     it('releases the triggering tag and fails when it is not v + package.json version', () => {
-        expect(contents, 'the newest tag is not necessarily the one that triggered the run').not.toContain('git tag --sort');
-        expect(contents).toContain('GITHUB_REF_NAME');
+        expect(contents, 'the newest tag is not necessarily the one that triggered the run').not.toContain('git tag');
         expect(contents).toContain('GITHUB_REF_TYPE');
         expect(contents).toMatch(/jq -r \.version package\.json/);
 
         const check = indexOrFail(contents, 'GITHUB_REF_NAME', 'publish.yml');
-        expect(check).toBeLessThan(contents.indexOf('npm run package'));
+        expect(check).toBeLessThan(contents.indexOf('npm ci'));
+        expect(contents).toContain('release.sh "${GITHUB_REF_NAME}"');
+    });
+
+    it('hands Open VSX the file release.sh settled on', () => {
+        const vsix = '${{ steps.package.outputs.vsix }}';
+
+        expect(contents).toContain(`VSIX: ${vsix}`);
+        expect(contents).toContain(`extensionFile: ${vsix}`);
+        expect(contents.indexOf('release.sh "')).toBeLessThan(contents.indexOf('extensionFile:'));
     });
 });
 
 describe('preview.yml', () => {
     const contents = readWorkflow('preview.yml');
 
-    it('runs build, unit tests and lint before packaging', () => {
+    // The unit tests hold package.json's version to its release notes, which a preview does
+    // not have, and check.sh fails on an edited package.json.
+    it('stamps the preview version only after the gate, and checks the vsix it then packages', () => {
+        const gate = indexOrFail(contents, 'run: .github/scripts/check.sh', 'preview.yml');
+        const stamp = indexOrFail(contents, '.preview = true', 'preview.yml');
         const pack = indexOrFail(contents, 'npm run package', 'preview.yml');
+        const check = indexOrFail(contents, 'node .github/scripts/check-vsix-contents.js', 'preview.yml');
 
-        expect(indexOrFail(contents, 'npm run build', 'preview.yml')).toBeLessThan(pack);
-        expect(indexOrFail(contents, 'npm test', 'preview.yml')).toBeLessThan(pack);
-        expect(indexOrFail(contents, 'npm run lint', 'preview.yml')).toBeLessThan(pack);
+        expect([gate, stamp, pack, check]).toEqual([gate, stamp, pack, check].sort((x, y) => x - y));
     });
 
-    it('refuses to release over an existing tag', () => {
-        expect(contents).toMatch(/git rev-parse[^\n]*refs\/tags\//);
-    });
-
-    it('links the download to the tag the assets are released under', () => {
-        expect(contents).not.toContain('env.VERSION }}');
-        expect(contents).toContain('releases/download/${{ env.RELEASE_TAG }}/');
+    it('is a prerelease, tagged at the commit it was built from', () => {
+        expect(contents).toMatch(/release\.sh "\$\{RELEASE_TAG\}" .* --prerelease --target "\$\{GITHUB_SHA\}"/);
     });
 });
 
@@ -435,17 +618,6 @@ describe('check-vsix-contents.js', () => {
     });
 });
 
-// The README tells users to run `sha256sum -c <vsix>.sha256`. That only works when the file
-// is in sha256sum's own `<hash>  <file>` format — a bare hash ("no properly formatted checksum
-// lines found") shipped with v1.3.0 and v1.4.0.
-describe('release checksum file', () => {
-    it.each(['publish.yml', 'preview.yml'])('%s writes `<hash>  <file>` so sha256sum -c verifies it', (name) => {
-        const contents = readWorkflow(name);
-        expect(contents).toMatch(/sha256sum "?\$VSIX_NAME"? > "\$VSIX_NAME\.sha256"/);
-        expect(contents).not.toMatch(/echo "\$CHECKSUM" > "\$VSIX_NAME\.sha256"/);
-    });
-});
-
 // publish.yml builds the release body from `get-changelog.js v<version>`, which reads
 // docs/changelog/<version>.md: a `# <version>` title, an optional `_Released <date>_`
 // line, then the notes.
@@ -483,41 +655,5 @@ describe('get-changelog.js', () => {
 
         expect(result.status).not.toBe(0);
         expect(result.stderr).toContain('docs/changelog/9.9.9.md');
-    });
-});
-
-// bin/check is the local gate and release-it's `before:init`: a failed step must fail it.
-// `set -e` does not stop on a failure inside an `a && b && c` list (only on its last
-// command), so a stub npm on PATH proves each step's failure reaches the exit status.
-describe.runIf(process.platform !== 'win32')('bin/check', () => {
-    function runCheck(failing: string, args: string[] = []): { status: number | null; calls: string[] } {
-        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'bin-check-'));
-        try {
-            const calls = path.join(directory, 'calls');
-            fs.writeFileSync(path.join(directory, 'npm'),
-                '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n[ "$*" = "$FAILING" ] && exit 3\nexit 0\n', { mode: 0o755 });
-            const result = spawnSync('sh', [path.join(root, 'bin', 'check'), ...args], {
-                encoding: 'utf8',
-                env: { ...process.env, PATH: `${directory}${path.delimiter}${process.env.PATH}`, CALLS: calls, FAILING: failing },
-                timeout: 15000,
-            });
-            expect(result.error).toBeUndefined();
-            return { status: result.status, calls: fs.readFileSync(calls, 'utf8').trim().split('\n') };
-        } finally {
-            fs.rmSync(directory, { recursive: true, force: true });
-        }
-    }
-
-    it.each(['run compile:src', 'run lint', 'test'])('fails, and stops, when `npm %s` fails', (step) => {
-        const { status, calls } = runCheck(step, ['--full']);
-
-        expect(status).toBe(3);
-        expect(calls[calls.length - 1]).toBe(step);
-        expect(calls).not.toContain('run test:tmux');
-    });
-
-    it('runs compile, lint and the unit tests, then the rig with --full', () => {
-        expect(runCheck('none')).toEqual({ status: 0, calls: ['run compile:src', 'run lint', 'test'] });
-        expect(runCheck('none', ['--full']).calls).toEqual(['run compile:src', 'run lint', 'test', 'run test:tmux']);
     });
 });

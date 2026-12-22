@@ -227,25 +227,33 @@ describe('toolchain engine contract', () => {
     });
 
     describe('workflows', () => {
-        it.each(workflowFiles)('takes the toolchain Node from .nvmrc in every setup-node step of %s', (file) => {
-            const contents = fs.readFileSync(path.join(workflowsDir, file), 'utf8');
+        const files = [
+            ...workflowFiles.map(file => `workflows/${file}`),
+            ...fs.readdirSync(path.join(root, '.github', 'actions')).map(name => `actions/${name}/action.yml`),
+        ];
+
+        it.each(files)('takes the toolchain Node from .nvmrc in every setup-node step of %s', (file) => {
+            const contents = fs.readFileSync(path.join(root, '.github', file), 'utf8');
             const steps = contents.split(/^\s+- (?:name|uses): /m).filter(step => step.includes('actions/setup-node@'));
 
             expect(contents, `${file} pins a node-version instead of reading .nvmrc`).not.toMatch(/^\s+node-version:/m);
             steps.forEach(step => expect(step).toContain('node-version-file: .nvmrc'));
         });
 
-        const packagingWorkflows = ['publish.yml', 'preview.yml', 'ci-pr.yml', 'ci-main.yml'];
-
-        it.each(packagingWorkflows)('runs the guard after `npm ci` and before packaging in %s', (file) => {
+        // The guard `require`s semver from node_modules: before `npm ci` it dies with
+        // MODULE_NOT_FOUND, and after packaging it is too late to matter. check.sh runs it
+        // first (test/ci-scripts.test.ts), so what is left is that nothing packages before it.
+        it.each(['publish.yml', 'preview.yml', 'ci-pr.yml', 'ci-main.yml'])('installs, then runs the guard, before anything is packaged in %s', (file) => {
             const contents = fs.readFileSync(path.join(workflowsDir, file), 'utf8');
-            const guardIndex = contents.indexOf('node .github/scripts/check-packaging-node.js');
+            const installIndex = contents.search(/run: \|\n +npm ci\n|uses: \$\/\.github\/actions\/setup\n/);
+            const guardIndex = contents.indexOf('run: .github/scripts/check.sh');
+            const packageIndex = contents.indexOf('npm run package');
 
-            expect(guardIndex, `${file} does not run the packaging engine guard`).toBeGreaterThan(-1);
-            // The guard `require`s semver from node_modules: before `npm ci` it dies with
-            // MODULE_NOT_FOUND, and after packaging it is too late to matter.
-            expect(contents.lastIndexOf('npm ci', guardIndex), `${file} runs the guard before npm ci`).toBeGreaterThan(-1);
-            expect(guardIndex).toBeLessThan(contents.indexOf('npm run package'));
+            expect(installIndex, `${file} installs nothing`).toBeGreaterThan(-1);
+            expect(guardIndex, `${file} does not run the packaging engine guard`).toBeGreaterThan(installIndex);
+            if (packageIndex !== -1) {
+                expect(guardIndex).toBeLessThan(packageIndex);
+            }
         });
     });
 

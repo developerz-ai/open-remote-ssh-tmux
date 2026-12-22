@@ -1,8 +1,8 @@
-import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { run } from './support/run';
 
 const root = path.resolve(__dirname, '..');
 
@@ -210,36 +210,16 @@ interface Verdict {
     stdout: string;
 }
 
-function verdict(message: string): Promise<Verdict> {
-    return new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, [commitlintCli, '--no-color'], { cwd: root });
-        const stdin = child.stdin;
-        const stdout = child.stdout;
-        const stderr = child.stderr;
-        if (!stdin || !stdout || !stderr) {
-            reject(new Error('commitlint stdin/stdout/stderr pipes are unavailable'));
-            return;
-        }
-        let out = '';
-        let err = '';
-        stdout.setEncoding('utf8');
-        stderr.setEncoding('utf8');
-        stdout.on('data', (chunk: string) => { out += chunk; });
-        stderr.on('data', (chunk: string) => { err += chunk; });
-        child.on('error', reject);
-        child.on('close', (code) => {
-            const status = code ?? 0;
-            if (status !== 0 && status !== 1) {
-                reject(new Error(`commitlint exited with ${status}: ${err}`));
-                return;
-            }
-            resolve({ status, stdout: out });
-        });
-        stdin.end(message);
-    });
+async function verdict(message: string): Promise<Verdict> {
+    const { status, stdout, stderr } = await run(process.execPath, [commitlintCli, '--no-color'], { cwd: root, input: message });
+    if (status !== 0 && status !== 1) {
+        throw new Error(`commitlint exited with ${status}: ${stderr}`);
+    }
+    return { status, stdout };
 }
 
-describe('commit-message policy', () => {
+// Concurrent: every case is one start of the real CLI, which is nearly all of its time.
+describe.concurrent('commit-message policy', () => {
     it('accepts the squash-merge message that failed the Lint commit step of run 41298636684', async () => {
         const result = await verdict(PR_TITLE_MERGE_MESSAGE + '\n');
         expect(result.status).toBe(0);

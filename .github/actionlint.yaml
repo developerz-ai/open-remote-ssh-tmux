@@ -1,0 +1,6 @@
+paths:
+  .github/workflows/*.yml:
+    ignore:
+      # GitHub's self-repository syntax (`uses: $/...`), which actionlint does not know yet:
+      # https://github.com/rhysd/actionlint/issues/711. Delete this file once it does.
+      - 'specifying action "\$/[^"@]+" in invalid format because ref is missing'

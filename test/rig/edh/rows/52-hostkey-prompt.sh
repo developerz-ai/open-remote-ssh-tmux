@@ -8,7 +8,8 @@ remote_key=$(rroot 'cut -d" " -f2 /etc/ssh/ssh_host_ed25519_key.pub')
 codium_open "${EDH_PC}"
 wait_until "VSCodium window" 60 '[[ -n $(window_id "${EDH_PC}") ]]' || exit 1
 wait_until "resolving" 60 '[[ $(resolve_count "${EDH_PC}") -ge 1 ]]' || exit 1
-sleep 6 # stimulus timing: the host-key modal is up
+wait_dialog "${EDH_PC}" 60 || exit 1
+sleep 3 # were the connect not waiting on the prompt, it would be through by now
 capture "${EDH_PC}" hostkey-prompt
 expect "the connect waits on the prompt (not wired, nothing recorded yet)" \
   '[[ $(log_count "${EDH_PC}" "Tmux terminal layer wired") -eq 0 ]] && ! cx "${EDH_PC}" grep -q . /home/pc/.ssh/known_hosts'

@@ -1,4 +1,5 @@
 # edh: machines=2
+# edh: seconds=170
 # Row 23 (hardening sweep) — the PC's network is cut (no clean close, no detach), then the
 # laptop opens the workspace. Once the PC's client has been idle past the staleness
 # threshold (STALE_CLIENT_SECONDS = 120 s, slotState.ts) the laptop takes the session over

@@ -1,3 +1,4 @@
+# edh: seconds=40
 # Row 7 (v1 matrix, zombie) — open/close (Kill Terminal) 5×: the session count never
 # exceeds the open terminals, slot 0 is reused every time, and nothing is left behind.
 # Then 3 open, kill 1: sessions == tmux terminals == 2.

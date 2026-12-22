@@ -12,10 +12,13 @@ const nodeCommonJsGlobals = {
     __dirname: 'readonly',
     __filename: 'readonly',
     Buffer: 'readonly',
+    WebSocket: 'readonly',
     console: 'readonly',
+    fetch: 'readonly',
     module: 'writable',
     process: 'readonly',
     require: 'readonly',
+    setTimeout: 'readonly',
 };
 
 export default defineConfig(

@@ -1,3 +1,4 @@
+# edh: seconds=50
 # Row 8 (v1 matrix, zombie) — close and reopen the workspace 3× with one terminal open:
 # no session-count growth, one client, one tmux terminal each time.
 connect "${EDH_PC}" || exit 1

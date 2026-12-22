@@ -1,4 +1,5 @@
 # edh: machines=2
+# edh: seconds=45
 # Row 19 (v1 matrix) — two live clients on one workspace, no stealing. The PC has 2 tmux
 # terminals and is in use (input in the last minute); the laptop opens the same workspace and
 # a New Terminal. The laptop gets a FRESH session (a new slot), the PC's two terminals keep

@@ -1,4 +1,5 @@
 # edh: machines=2
+# edh: seconds=60
 # Row 22 (hardening sweep) — clean hand-off between two machines, then the first comes back:
 #   laptop opens a terminal (marker + sleep) and closes its window cleanly — the remote marks
 #   the laptop's sessions closed when its connection drops;

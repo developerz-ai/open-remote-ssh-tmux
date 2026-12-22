@@ -1,16 +1,34 @@
-#!/bin/sh
-# Compile, lint, and test. `--full` also runs the real-tmux rig (needs docker; slow).
-set -e
+#!/usr/bin/env bash
+# The local gate: compile, lint and unit tests, all at once. Any failing step fails it, with
+# that step's whole log.
+#   --full     then also run the real-tmux rig (needs docker; slow)
+#   --no-lint  leave eslint out: the pre-commit hook has just run it on the staged files
+set -euo pipefail
 cd "$(dirname "$0")/.."
 . bin/lib/preflight.sh
+. bin/lib/steps.sh
+
+lint=1
+rig=
+for option in "$@"; do
+  case "${option}" in
+    --full) rig=1 ;;
+    --no-lint) lint= ;;
+    *) echo "usage: bin/check [--full] [--no-lint]" >&2; exit 2 ;;
+  esac
+done
+
 preflight_node
 preflight_deps
+# Checked now, not after the other steps have run: `--full` asks for the rig by name.
+[[ -z ${rig} ]] || preflight_docker
 
-# One command per line: `set -e` ignores a failure anywhere but last in an `&&` list.
-npm run compile:src
-npm run lint
-npm test
+step_start compile npm run compile:src
+[[ -z ${lint} ]] || step_start lint npm run lint
+step_start unit npm test
+steps_finish
 
-if [ "${1:-}" = "--full" ]; then
-  npm run test:tmux
+if [[ -n ${rig} ]]; then
+  # Docker may have stopped since the preflight, and without it the rig would skip itself.
+  npm run test:tmux -- --require-docker
 fi

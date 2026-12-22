@@ -1,6 +1,8 @@
 import * as path from 'path';
 import { defineConfig } from 'vitest/config';
 
+// `.mts`, because Vite is moving to loading its config natively and this package is CommonJS.
+//
 // Two projects, one shared `vscode` alias (`extends: true` inherits it):
 //  - `unit` — the pure logic (session naming, ssh config/destination, server-config
 //    policy, ports, tmux command builders). Node environment only — no jsdom, no browser
@@ -12,7 +14,7 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
     resolve: {
         alias: {
-            vscode: path.resolve(__dirname, 'test/mocks/vscode.ts'),
+            vscode: path.resolve(import.meta.dirname, 'test/mocks/vscode.ts'),
         },
     },
     test: {

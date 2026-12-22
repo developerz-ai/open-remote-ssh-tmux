@@ -8,36 +8,78 @@ xdotool drives it through keybindings. Every assertion reads the **remote** — 
 `list-clients`, the children of the VS Code pty host, files — not pixels.
 
 ```bash
-test/rig/edh/run.sh <extension.vsix> [row …]
-test/rig/edh/run.sh ./open-remote-ssh-tmux-1.3.0.vsix                  # every row
-test/rig/edh/run.sh ./x.vsix 06-exit-closes 07-churn 08-reopen-3x 09-revive-no-dup   # zombie rows
-EDH_TMUX=2.6 EDH_OUT=/tmp/edh test/rig/edh/run.sh ./x.vsix 01-connect 09-revive-no-dup
+test/rig/edh/run.sh [--jobs N] [--shard I/N] <extension.vsix> [row …]
+test/rig/edh/run.sh ./open-remote-ssh-tmux-1.3.0.vsix        # every row
+test/rig/edh/run.sh ./x.vsix 06 07 08 09                     # the zombie rows (number or file stem)
+test/rig/edh/run.sh --jobs 1 ./x.vsix 24                     # one at a time, in the order given
+EDH_TMUX=2.6 EDH_OUT=/tmp/edh test/rig/edh/run.sh ./x.vsix 01 09
+test/rig/edh/run.sh --list                                   # the rows, without running any
 ```
 
-Needs docker only — nothing is installed on the host and the host display is never used.
+Needs docker on Linux only — nothing is installed on the host and the host display is never used.
 The first run builds three images (rig tmux, `orst-edh-remote`, `orst-edh-client`; a few
 minutes, then cached). Output: `EDH_OUT` (default a fresh `mktemp -d`) holds `results.tsv`
-(row, PASS/FAIL/NOT-AUTOMATED, duration, dir) and per row a `transcript.txt`, the
-`… .remote-ssh.log` ("Remote - SSH" output channel), screenshots (`*.png`) and
-`remote-state.txt`. Exit status 0 only when every selected row passed.
+(row, PASS/FAIL/NOT-AUTOMATED/NOT-RUN, duration, dir; one file whatever the number of jobs, in
+the order asked for) and per row a `transcript.txt`, the `… .remote-ssh.log` ("Remote - SSH"
+output channel), screenshots (`*.png`) and `remote-state.txt`. Exit status 0 only when every
+selected row passed.
+
+## Running rows in parallel
+
+`--jobs N` runs N rows at once. Each job has a private network, remote and clients and takes the
+next row from the shared list when it is done with one, long rows first. A row therefore meets
+the same machine it would meet alone, only a busier one, and its waits are for states, not for
+times (see "Waiting" below). Rows that do measure time, or have to press a key within an
+instant, say `# edh: alone=yes` (01b, 24, 35) and run one by one once the others are done.
+
+Without `--jobs` the driver takes as many as half of the machine's *available* memory and half
+of its *idle* cores hold, at least one (`plan.sh`), so it leaves room for whatever else runs
+there. One job is a remote plus one or two VSCodiums: 1 GB and 1.2 cores on average, up to
+2 GB and 3 cores while windows start. An explicit `--jobs` is obeyed, with a warning when it is more
+than that. Measured 2026-12-22 on a machine under heavy load: rows 01 06 08 09 12 14 took 347 s
+one at a time and 160 s with `--jobs 3`; the whole matrix takes 19 minutes with `--jobs 2`.
+
+## In CI
+
+`.github/workflows/edh.yml` runs every row weekly against main, on tmux 3.4, and by hand for
+chosen rows and a chosen tmux: *Actions → EDH acceptance → Run workflow*, or
+`gh workflow run edh.yml --ref <branch> -f rows='06 07 08 09' -f tmux=2.6`. It never runs on a
+pull request. The `.vsix` is built once and the rows are split over four runners with
+`run.sh --shard I/4` (`plan.sh`: longest first, each to the shard with the least work; the same
+split everywhere). A failed shard uploads its whole `EDH_OUT` as the artifact `edh-<shard>`.
 
 ## What runs where
 
 | Piece | What it is |
 |---|---|
+| `run.sh` | the command: options, image builds, the jobs, the merged result, and removing all of it again |
+| `plan.sh` | which rows, which shard, how many at once; no docker, so `test/edh-workflow.test.ts` covers it |
+| `job.sh` | one job: its own network, remote and clients, on which it runs the rows no other job has taken |
 | `remote.Dockerfile` | `orst-tmux-rig:<EDH_TMUX>` (default 3.4) + user `wedh` with the VSCodium REH pre-installed at `~/.vscodium-server/bin/<commit>` (no download at connect; the rig has no wget/curl); user `wpw` likewise, password-only in sshd (row 51 sets a random password per run) |
 | `remote-variants.Dockerfile` | the same remote with one change, per row header `# edh: remote=<target>`: `notmux` (row 12, no tmux binary), `logind` (row 36, a `loginctl` stub, `remote/loginctl-kill-user-processes`, answering `KillUserProcesses=yes`). Same host keys, so the clients' pinned entry holds |
 | `client.Dockerfile` | Debian + pinned VSCodium (`run.sh`: version + sha256) + Xvfb + xdotool + ImageMagick + `ss`; user `pc`; row 17's probe extension (`fixtures/edh-probe-ext`, `"extensionKind": ["workspace"]`) zipped into `/opt/edh/edh-probe-0.0.1.vsix` (row 17 copies it to the remote and installs it from there) |
 | `client/entrypoint.sh` | key + `~/.ssh/config` + pinned host key (`ssh-keyscan`; pristine copies kept for `reset_client`), `argv.json` `enable-proposed-api` (as README "Activation"), Xvfb `:99 -nolisten tcp`, installs the mounted `.vsix` |
 | `client/settings.json` | quiet start-up, no confirmations, in-workbench dialogs (`window.dialogStyle: custom`, so a modal takes Enter/Esc), `remote.SSH.remotePlatform`, driver commands in `commandsToSkipShell`, and `-workbench.action.toggleSidebarVisibility` so Ctrl+B reaches the terminal (stock VS Code eats it — upstream behaviour, not this extension) |
 | `client/keybindings.json` | Ctrl+Alt+Shift+F1 new terminal, F2 reload window, F3 close window, F4 kill terminal, F5 focus terminal, F6 Remote-SSH: Connect to Host..., F7 Remote Explorer, F8 clear notifications, F9 Forward a Port |
-| `lib.sh` | remote probes, client control (`palette`, `set_setting`, `EDH_CONNECT_HOST`/`EDH_CONNECT_WS` for another alias or folder), remote variants (`ensure_remote`), `wait_until`/`wait_stable`/`expect` |
-| `rows/*.sh` | one per row; `# edh: machines=2` in the header starts the second client ("laptop"), `# edh: remote=<target>` runs the row against a remote variant |
+| `client/dom.js` | asks VSCodium, over its DevTools port on the client's loopback, whether an element is on screen (`lib.sh` `dom`) — used to wait, never to assert |
+| `lib.sh` | remote probes, client control (`palette`, `file_dialog`, `set_setting`, `EDH_CONNECT_HOST`/`EDH_CONNECT_WS` for another alias or folder), remote variants (`ensure_remote`), `wait_until`/`wait_stable`/`wait_dom`/`expect` |
+| `rows/*.sh` | one per row; header settings, one per line: `# edh: machines=2` starts the second client ("laptop"), `# edh: remote=<target>` runs the row against a remote variant, `# edh: alone=yes` keeps other rows from running beside it, `# edh: seconds=<n>` is roughly how long it takes (30 when absent; only spreads the work) |
 
-Containers are `orst-edh-{remote,pc,laptop}-<pid>` on a private network `orst-edh-net-<pid>`
-(row 50 adds `orst-edh-jump-<pid>` and an internal `orst-edh-net2-<pid>`); no port is published. The ed25519 key is generated per run in a temp dir and deleted on exit,
-and the containers and network are removed on exit whatever happens. Every docker call is
-under `timeout`; nothing attaches a TTY.
+**Waiting.** A row never sleeps to give something time to appear: it waits, with a deadline,
+for the state itself. On the remote that is `wait_until` and its relatives. In the window it is
+`wait_dom`: `wait_input` before typing into an input box, `wait_dialog` before Enter or Esc
+answers a modal, `wait_terminal` before typing into a plain shell. The sleeps that are left are
+part of the stimulus (row 05's 30 s without a network) or a look at something that must *not*
+happen. A row stuck for 15 minutes in spite of that is stopped and fails.
+
+Containers are `orst-edh-{remote,pc,laptop}-<run>-<job>` on a private network
+`orst-edh-net-<run>-<job>` (row 50 adds `orst-edh-jump-…` and an internal `orst-edh-net2-…`),
+`<run>` being pid and start time; no port is published. The ed25519 key is generated per run in
+a temp dir. All of it is removed when the run ends, fails or is interrupted (Ctrl-C, `kill`):
+the containers and networks are found by the label `orst-edh-run=<run>` that each one carries,
+so nothing else on the machine can match. Only `kill -9` or a power cut leaves them behind; look with
+`docker ps -a --filter label=orst-edh-run` and `docker network ls --filter label=orst-edh-run`.
+Every docker call is under `timeout`; nothing attaches a TTY.
 
 Between rows: VSCodium is killed, its user-data and log dirs wiped and `~/.ssh` restored; on
 the remote every `wedh`/`wpw` process (vscode-server, pty host, tmux server, sshd sessions) is
@@ -73,7 +115,7 @@ killed and per-row files removed (remote-installed extensions, `~/.tmux.conf`, h
 | `24-exec-hang` | 24 | tmux server SIGSTOPped: new terminal is a plain shell within 13 s (one 8 s deadline + overhead) + info log line; reload completes while hung, and New Terminal after it is plain within 13 s too; SIGCONT → session intact |
 | `28-toggle-enabled` | 28 | setting `off` live → next terminal plain, existing tmux terminal stays; `auto` → tmux again (cleanup offer: screenshot) |
 | `30-reconnect-storm` | 30 | remote `sshd: wedh` killed 3× in ~10 s → same 2 sessions, one client each, 2 tmux / 0 plain ptys |
-| `32-listener-audit` | 32 | `ss -ltnp`/`-lunp` in the client: every VSCodium-owned listener is loopback |
+| `32-listener-audit` | 32 | `ss -ltnp`/`-lunp` in the client: every VSCodium-owned listener is loopback (VSCodium started without the driver's DevTools port) |
 | `35-keys-esc` | 35 | Ctrl-B → `0x02`, Esc → `0x1b`, each exactly once; worst Esc latency ≤ worst baseline + 100 ms (truecolor: screenshot) |
 | `36-logind-warning` | 36 | remote variant `logind` (`loginctl` stub: `KillUserProcesses=yes`): probe logs `-> at risk` and the warning shows (screenshot); a reconnect does not probe again; after the notification is closed a reload neither probes nor warns |
 | `36b-logind-absent` | 36 control | normal remote: probed once, `-> ok`, never "at risk" |

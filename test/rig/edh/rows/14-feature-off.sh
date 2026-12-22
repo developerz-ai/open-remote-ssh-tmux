@@ -5,12 +5,10 @@
 set_setting "${EDH_PC}" remote.SSH.tmux.enabled '"off"'
 codium_open "${EDH_PC}"
 wait_until "VSCodium window" 60 '[[ -n $(window_id "${EDH_PC}") ]]' || exit 1
-wait_until "resolved" 120 '[[ $(resolve_count "${EDH_PC}") -ge 1 ]]' || exit 1
-wait_until "remote extension host up" 90 'rsh "pgrep -u wedh -f -- \"[-]-type=extensionHost\""' || exit 1
-sleep 5 # stimulus timing: the extension has activated and decided (or skipped) wiring
+wait_connected "${EDH_PC}" || exit 1
 new_terminal "${EDH_PC}"
 wait_until "a plain shell in the pty host" 30 '[[ $(pty_plain_count) -eq 1 ]]' || true
-sleep 2
+wait_terminal "${EDH_PC}" || true
 type_line "${EDH_PC}" 'echo PLAIN-R14 > /tmp/edh-r14.out'
 new_terminal "${EDH_PC}"
 wait_until "a second plain shell" 30 '[[ $(pty_plain_count) -eq 2 ]]' || true
