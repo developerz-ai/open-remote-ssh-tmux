@@ -1,4 +1,5 @@
 # edh: machines=2
+# edh: seconds=45
 # Row 21 (v1 matrix) — hand-off = adoption. The PC fills a terminal's scrollback (200 numbered
 # lines) and closes its window; the laptop opens the workspace and the PC's session appears as
 # the laptop's terminal on its own: adopted or taken over (logged), never offered, no new slot,

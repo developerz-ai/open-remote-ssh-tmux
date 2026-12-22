@@ -7,7 +7,9 @@
 #
 # Rules every helper keeps: each docker call is wrapped in `timeout`, nothing attaches
 # interactively, and assertions read the REMOTE side (tmux state, the ptyHost's children,
-# files) — never pixels. Waits poll real state; the only fixed sleeps are stimulus timing.
+# files) — never pixels. Waits poll real state, the workbench's own included (`wait_dom`: a
+# dialog is up, an input has the focus); a fixed sleep is only ever part of the stimulus (a
+# link that is down for 30 s) or a look at something that must NOT happen.
 
 EDH_HOST=edh-remote
 EDH_WS=/home/wedh/ws
@@ -16,6 +18,9 @@ EDH_EXT=/home/pc/ext
 # VSCodium 1.14x writes its logs under XDG state, not under --user-data-dir.
 EDH_LOGS=/home/pc/.local/state/VSCodium
 EDH_DISPLAY=:99
+# Where `dom` asks VSCodium about its windows (loopback inside the client container). A row that
+# wants VSCodium started without it (32, the listener audit) empties this.
+EDH_DEVTOOLS_PORT=9222
 # What codium_open/connect open: ssh-remote+<EDH_CONNECT_HOST><EDH_CONNECT_WS>. A row that
 # connects elsewhere (another ssh config alias, a hostile folder name) overrides these.
 EDH_CONNECT_HOST=${EDH_HOST}
@@ -68,9 +73,11 @@ pty_plain_count() { pty_children | grep -vc '^tmux' || true; }
 # Also undone: the remote extensions a row installed, a user ~/.tmux.conf, hostile folders,
 # and the password user's processes and workspace state.
 reset_remote() {
-  rroot 'for u in wedh wpw; do pkill -CONT -u "$u"; pkill -KILL -u "$u"; done 2>/dev/null; sleep 0.5
+  rroot 'pkill -CONT -u wedh,wpw; pkill -KILL -u wedh,wpw
+    for i in $(seq 100); do pgrep -u wedh,wpw >/dev/null || break; sleep 0.1; done
+    if pgrep -u wedh,wpw -l; then echo "still running after SIGKILL" >&2; exit 1; fi
     rm -rf /home/wedh/ws/.vscode /home/wpw/ws/.vscode /home/wedh/.vscodium-server/extensions \
-      /home/wedh/.tmux.conf /home/wedh/ws/edh-* /home/wedh/hostile-* /tmp/edh-* /tmp/tmux-*; true'
+      /home/wedh/.tmux.conf /home/wedh/ws/edh-* /home/wedh/hostile-* /tmp/edh-* /tmp/tmux-*'
 }
 
 # The remote container for a variant (`base`, or a target of remote-variants.Dockerfile).
@@ -93,7 +100,7 @@ ensure_remote() {
   note "remote: starting variant ${variant}"
   timeout 60 docker rm -f "${EDH_REMOTE}" >/dev/null 2>&1 || true
   timeout 60 docker run -d --init --name "${EDH_REMOTE}" --network "${EDH_NET}" --network-alias "${EDH_HOST}" \
-    --label orst-edh-variant="${variant}" -e RIG_AUTHORIZED_KEY="$(cat "${EDH_KEY}.pub")" \
+    --label "orst-edh-run=${EDH_RUN}" --memory 2g --label orst-edh-variant="${variant}" -e RIG_AUTHORIZED_KEY="$(cat "${EDH_KEY}.pub")" \
     "$(remote_image "${variant}")" >/dev/null || return 1
   wait_until "remote sshd up" 30 "timeout 10 docker exec ${EDH_REMOTE} pgrep -x sshd"
 }
@@ -106,27 +113,27 @@ ensure_remote() {
 # "pc" / "laptop" from a container name like orst-edh-pc-1234.
 machine() {
   local m=${1#orst-edh-}
-  echo "${m%-*}"
+  echo "${m%%-*}"
 }
 
 start_client() {
   local c=$1
   timeout 30 docker rm -f "${c}" >/dev/null 2>&1 || true
   timeout 60 docker run -d --init --name "${c}" --hostname "$(machine "${c}")" --network "${EDH_NET}" \
-    --shm-size 1g -e EDH_REMOTE_HOST="${EDH_HOST}" \
+    --label "orst-edh-run=${EDH_RUN}" --memory 4g --shm-size 1g -e EDH_REMOTE_HOST="${EDH_HOST}" \
     -v "${EDH_KEY}:/run/edh/id_ed25519:ro" -v "${EDH_VSIX}:/run/edh/ext.vsix:ro" \
     orst-edh-client >/dev/null || return 1
-  wait_until "client ${c} ready" 120 "timeout 10 docker exec ${c} test -e /tmp/edh-client-ready" || {
+  # An entrypoint that failed (a broken .vsix, say) ends the container: no use waiting on.
+  wait_until "client ${c} ready" 120 "client_ready ${c} || ! container_running ${c}"
+  client_ready "${c}" || {
     timeout 30 docker logs "${c}" 2>&1 | tail -20 >&2
     return 1
   }
 }
+client_ready() { timeout 10 docker exec "$1" test -e /tmp/edh-client-ready 2>/dev/null; }
+container_running() { [[ "$(timeout 10 docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" == true ]]; }
 
-ensure_client() {
-  local running
-  running=$(timeout 10 docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || true)
-  [[ "${running}" == true ]] || start_client "$1"
-}
+ensure_client() { container_running "$1" || start_client "$1"; }
 
 # Run a command in a client container as the machine user, on its private display.
 cx() {
@@ -140,7 +147,7 @@ cx() {
 # ~/.ssh/config and known_hosts go back to what the entrypoint wrote (rows 50-52 edit them).
 reset_client() {
   local c=$1
-  timeout 20 docker exec "${c}" sh -c "pkill -KILL -f '[/]opt/vscodium/' 2>/dev/null; sleep 0.5; rm -rf ${EDH_UDD} ${EDH_LOGS}; install -d -o pc -g pc ${EDH_UDD} ${EDH_UDD}/User && install -o pc -g pc -m 0644 /etc/edh-client/settings.json /etc/edh-client/keybindings.json ${EDH_UDD}/User/ && install -o pc -g pc -m 0600 /etc/edh-client/ssh/config /etc/edh-client/ssh/known_hosts /home/pc/.ssh/" >/dev/null
+  timeout 20 docker exec "${c}" sh -c "pkill -KILL -f '[/]opt/vscodium/'; for i in \$(seq 100); do pgrep -f '[/]opt/vscodium/' >/dev/null || break; sleep 0.1; done; rm -rf ${EDH_UDD} ${EDH_LOGS}; install -d -o pc -g pc ${EDH_UDD} ${EDH_UDD}/User && install -o pc -g pc -m 0644 /etc/edh-client/settings.json /etc/edh-client/keybindings.json ${EDH_UDD}/User/ && install -o pc -g pc -m 0600 /etc/edh-client/ssh/config /etc/edh-client/ssh/known_hosts /home/pc/.ssh/" >/dev/null
 }
 
 codium_running() { timeout 10 docker exec "$1" pgrep -f '/opt/vscodium/codium' >/dev/null 2>&1; }
@@ -162,11 +169,7 @@ uri_path() {
 # Open the remote workspace (EDH_CONNECT_HOST, EDH_CONNECT_WS) in a new VSCodium on client $1
 # (returns at once).
 codium_open() {
-  local c=$1
-  timeout 30 docker exec -d -u pc -e DISPLAY="${EDH_DISPLAY}" "${c}" \
-    codium --user-data-dir "${EDH_UDD}" --extensions-dir "${EDH_EXT}" \
-    --no-sandbox --disable-gpu --password-store=basic --log trace \
-    --folder-uri "vscode-remote://ssh-remote+${EDH_CONNECT_HOST}$(uri_path "${EDH_CONNECT_WS}")"
+  codium_launch "$1" --folder-uri "vscode-remote://ssh-remote+${EDH_CONNECT_HOST}$(uri_path "${EDH_CONNECT_WS}")"
 }
 
 # Start VSCodium on client $1 with the driver's flags and any extra arguments (a local folder,
@@ -176,7 +179,8 @@ codium_launch() {
   shift
   timeout 30 docker exec -d -u pc -e DISPLAY="${EDH_DISPLAY}" "${c}" \
     codium --user-data-dir "${EDH_UDD}" --extensions-dir "${EDH_EXT}" \
-    --no-sandbox --disable-gpu --password-store=basic --log trace "$@"
+    --no-sandbox --disable-gpu --password-store=basic --log trace \
+    ${EDH_DEVTOOLS_PORT:+"--remote-debugging-port=${EDH_DEVTOOLS_PORT}"} "$@"
 }
 
 # The visible VSCodium window id (the newest when several map).
@@ -190,14 +194,32 @@ key() {
   cx "${c}" xdotool windowfocus --sync "${wid}" key --clearmodifiers "${chord}"
 }
 
-# Type literal text into the focused element, then Enter.
-type_line() {
+# Type literal text into the focused element; type_line: then Enter.
+type_text() {
   local c=$1 text=$2 wid
   wid=$(window_id "${c}")
   [[ -n "${wid}" ]] || { note "no VSCodium window on ${c}"; return 1; }
   cx "${c}" xdotool windowfocus --sync "${wid}" type --delay 15 -- "${text}"
-  cx "${c}" xdotool key Return
 }
+type_line() { type_text "$1" "$2" && cx "$1" xdotool key Return; }
+
+# Does a visible element in a VSCodium window of client $1 match CSS selector $2 (client/dom.js)?
+dom() { cx "$1" env ELECTRON_RUN_AS_NODE=1 /opt/vscodium/codium /opt/edh/dom.js "${EDH_DEVTOOLS_PORT}" "$2"; }
+# The opposite; a window that cannot be asked is neither.
+dom_gone() { dom "$1" "$2"; [[ $? -eq 1 ]]; }
+# wait_dom <client> <description> <selector> [seconds]: so that the next key goes to what it is
+# meant for, however slow the machine is.
+wait_dom() {
+  wait_until "$2 on $1" "${4:-30}" "dom $1 '$3'"
+}
+# An input box or quick pick (also "Open File" in a remote window) that has the focus.
+wait_input() { wait_dom "$1" "a focused input box" '.quick-input-widget input:focus'; }
+# A terminal that has the focus: typed text goes to its shell.
+wait_terminal() { wait_dom "$1" "a focused terminal" '.xterm-helper-textarea:focus'; }
+# The remote window is up and connected: "SSH: <host>" in the status bar.
+wait_connected() { wait_dom "$1" "a connected window" "[id=\"status.host\"][aria-label^=remote][aria-label\$=\"SSH: ${EDH_CONNECT_HOST}\"]" 120; }
+# A modal whose default button has the focus: Enter accepts, Esc cancels.
+wait_dialog() { wait_dom "$1" "a dialog" '.monaco-dialog-box .monaco-button:focus' "${2:-30}"; }
 
 # Visible VSCodium windows on client $1: how many, and their titles (one per line).
 window_count() { cx "$1" xdotool search --onlyvisible --name 'VSCodium' 2>/dev/null | grep -c . || true; }
@@ -229,12 +251,35 @@ set_setting() {
 	\"${name}\": ${value},' > \"\$f.new\" && mv \"\$f.new\" \"\$f\""
 }
 
-# Run a command by typing its title into the Command Palette of client $1's window.
+# Run a command by typing its title into the Command Palette of client $1's window. Enter only
+# once the command is the selected one. A window that is still restoring can hand the focus back
+# to a terminal in between, and the title is typed there: then it is typed again.
 palette() {
-  local c=$1 title=$2
-  key "${c}" ctrl+shift+p || return 1
-  sleep 1.5 # stimulus timing: the palette's input takes focus
-  type_line "${c}" "${title}"
+  local c=$1 title=$2 try
+  for try in 1 2 3; do
+    key "${c}" ctrl+shift+p && wait_input "${c}" && type_text "${c}" "${title}"
+    if wait_dom "${c}" "the command \"${title}\"" ".quick-input-list .monaco-list-row.focused[aria-label*=\"${title}\"]" 10; then
+      cx "${c}" xdotool key Return
+      return 0
+    fi
+    key "${c}" Escape
+  done
+  capture "${c}" "palette-failed"
+  return 1
+}
+
+# Give path $2 to the file dialog of client $1's remote window (File: Open File, Install from
+# VSIX: a quick pick over the remote's files). One Enter may only take the dialog into the
+# path's folder, depending on how far its listing has got, so Enter until it has closed.
+file_dialog() {
+  local c=$1 path=$2 try
+  wait_dom "${c}" "the file dialog's listing" '.quick-input-list .monaco-list-row[aria-label=".."]' || return 1
+  key "${c}" ctrl+a && type_text "${c}" "${path}" || return 1
+  for try in 1 2 3 4 5; do
+    cx "${c}" xdotool key Return
+    wait_until "the file dialog closed (Enter ${try})" 3 'dom_gone "${c}" .quick-input-widget' && return 0
+  done
+  return 1
 }
 
 # Every "Remote - SSH" output-channel log of client $1, oldest first, concatenated.

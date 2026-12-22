@@ -1,6 +1,8 @@
 {
 	"compilerOptions": {
 		"noEmit": true,
+		"incremental": true,
+		"tsBuildInfoFile": "./out/tsconfig.test.tsbuildinfo",
 		"target": "es2020",
 		"lib": [
 			"ES2016",
@@ -43,7 +45,7 @@
 	},
 	"include": [
 		"test",
-		"vitest.config.ts",
+		"vitest.config.mts",
 		"vscode.d.ts",
 		"vscode.proposed.*.d.ts"
 	],

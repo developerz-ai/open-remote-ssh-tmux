@@ -1,3 +1,4 @@
+# edh: seconds=50
 # Row 11 (v1 matrix) — the user's own tmux is left alone. The remote user has a ~/.tmux.conf
 # with distinctive settings and two sessions of their own (`dev`, started the way a user
 # does, and `edh-user-11`), running on the same default tmux server our sessions use. Then a

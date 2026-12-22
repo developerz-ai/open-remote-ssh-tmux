@@ -10,8 +10,8 @@ cleanup_jump() {
   timeout 30 docker network rm "${EDH_NET2}" >/dev/null 2>&1 || true
 }
 trap cleanup_jump EXIT
-timeout 30 docker network create --internal "${EDH_NET2}" >/dev/null || exit 1
-timeout 60 docker run -d --init --name "${EDH_JUMP}" --network "${EDH_NET}" --network-alias edh-jump \
+timeout 30 docker network create --internal --label "orst-edh-run=${EDH_RUN}" "${EDH_NET2}" >/dev/null || exit 1
+timeout 60 docker run -d --init --name "${EDH_JUMP}" --label "orst-edh-run=${EDH_RUN}" --network "${EDH_NET}" --network-alias edh-jump \
   -e RIG_AUTHORIZED_KEY="$(cat "${EDH_KEY}.pub")" "$(remote_image base)" >/dev/null || exit 1
 timeout 30 docker network connect "${EDH_NET2}" "${EDH_JUMP}" || exit 1
 timeout 30 docker network connect --alias edh-hidden "${EDH_NET2}" "${EDH_REMOTE}" || exit 1

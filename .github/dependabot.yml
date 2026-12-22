@@ -6,9 +6,12 @@
 # are unaffected.
 version: 2
 updates:
-  # Maintain dependencies for GitHub Actions
+  # Maintain dependencies for GitHub Actions. `/` covers .github/workflows only: the shared
+  # actions pin theirs in their own action.yml, which Dependabot reads only when told to.
   - package-ecosystem: github-actions
-    directory: /
+    directories:
+      - /
+      - /.github/actions/*
     schedule:
       interval: weekly
       day: monday

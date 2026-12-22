@@ -1,4 +1,6 @@
 ./package.json:
   - fixpack
 .github/workflows/*.yml: pipx run --spec zizmor==1.33.1 zizmor
-"*.ts": eslint
+# As strict as `npm run lint`, and the same files; `--no-warn-ignored` because lint-staged also
+# names files the config ignores (test/fixtures/lint/), and that warning would refuse the commit.
+"*.{ts,mts,js,mjs}": eslint --max-warnings 0 --no-warn-ignored

@@ -3,16 +3,24 @@
 # under test, connected over real SSH to a real-tmux rig container, driven by xdotool.
 # One script per automatable matrix row in rows/; assertions read the remote's tmux state.
 #
-#   test/rig/edh/run.sh <path/to/extension.vsix> [row …]
+#   test/rig/edh/run.sh [--jobs N] [--shard I/N] <path/to/extension.vsix> [row …]
 #   test/rig/edh/run.sh ./open-remote-ssh-tmux.vsix            every row in rows/
-#   test/rig/edh/run.sh ./x.vsix 06-exit-closes 07-churn      just these (file stems)
+#   test/rig/edh/run.sh ./x.vsix 06 07-churn                   just these (number or file stem)
+#   test/rig/edh/run.sh --list [--shard I/N] [row …]           print the rows, run nothing
+#
+#   --jobs N     rows run at once (default: what half of this machine's free memory and idle
+#                cores hold, see plan.sh). Each job has its own network and containers. Rows
+#                marked `# edh: alone=yes` then run one by one at the end. `--jobs 1`: all in order.
+#   --shard I/N  only the I-th of N even parts of the rows, for N machines (edh.yml).
 #
 # Env: EDH_OUT    artifact dir (default: a new mktemp dir; printed at the end)
 #      EDH_TMUX   rig tmux version for the remote (default 3.4; any service in compose.yml)
 #
-# Needs docker only. Nothing listens on the host: the containers share a private docker
-# network and publish no ports. The SSH key is generated per run and deleted on exit.
-# Exit status: 0 when every selected row passed, 1 otherwise.
+# Needs docker only. Nothing listens on the host: each job's containers share a private docker
+# network and publish no ports. The SSH key is generated per run. Every container and network
+# carries the label orst-edh-run=<run>; exactly those, and the key, are removed on exit, on
+# failure and on Ctrl-C.
+# Exit status: 0 when every selected row passed, 1 otherwise, 2 for a wrong call.
 set -euo pipefail
 
 readonly VSCODIUM_VERSION=1.143.17232
@@ -22,123 +30,219 @@ readonly REH_SHA256=7ac6cec1343f2734be8ccf34bc8dbf5176e315295cec78ad34712f254d7f
 edh_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 rig_dir=$(cd "${edh_dir}/.." && pwd)
 readonly edh_dir rig_dir
+# shellcheck source=plan.sh
+source "${edh_dir}/plan.sh"
+# shellcheck source=lib.sh
+source "${edh_dir}/lib.sh"
 
-if [[ $# -lt 1 || ! -f "$1" ]]; then
-  echo "usage: $0 <extension.vsix> [row …]   (rows: $(cd "${edh_dir}/rows" && ls -- *.sh | sed 's/\.sh$//' | tr '\n' ' '))" >&2
-  exit 2
-fi
-EDH_VSIX=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
-shift
-tmux_version=${EDH_TMUX:-3.4}
-EDH_TMUX_VERSION=${tmux_version}
-export EDH_TMUX_VERSION
+wrong_call() { echo "edh: $1" >&2; exit 2; }
 
-rows=("$@")
-if [[ ${#rows[@]} -eq 0 ]]; then
-  mapfile -t rows < <(cd "${edh_dir}/rows" && ls -- *.sh | sed 's/\.sh$//' | sort -V)
-fi
-for row in "${rows[@]}"; do
-  [[ -f "${edh_dir}/rows/${row}.sh" ]] || { echo "edh: no such row: ${row}" >&2; exit 2; }
+jobs=''
+shard=''
+list=no
+while [[ ${1:-} == --* ]]; do
+  case "$1" in
+    --jobs) jobs=${2:-}; [[ "${jobs}" =~ ^[1-9][0-9]*$ ]] || wrong_call "--jobs needs a number from 1"; shift 2 ;;
+    --shard) shard=${2:-}; [[ "${shard}" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]] || wrong_call "--shard needs I/N"; shift 2 ;;
+    --list) list=yes; shift ;;
+    *) wrong_call "unknown option $1" ;;
+  esac
 done
+if [[ "${list}" == no ]]; then
+  [[ $# -ge 1 && -f "$1" ]] || wrong_call "usage: $0 [--jobs N] [--shard I/N] <extension.vsix> [row …]   (rows: $(all_rows | tr '\n' ' '))"
+  EDH_VSIX=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+  shift
+fi
 
-command -v docker >/dev/null 2>&1 || { echo "edh: docker is not installed" >&2; exit 2; }
-timeout 20 docker info >/dev/null 2>&1 || { echo "edh: the docker daemon is not reachable" >&2; exit 2; }
+rows=()
+if [[ $# -eq 0 ]]; then
+  mapfile -t rows < <(all_rows)
+fi
+for name in "$@"; do
+  row=$(resolve_row "${name}") || exit 2
+  # A row named twice (`06 06-exit-closes`) runs once: its artifact dir can hold one result.
+  [[ " ${rows[*]} " == *" ${row} "* ]] || rows+=("${row}")
+done
+if [[ -n "${shard}" ]]; then
+  ((${shard%/*} <= ${shard#*/})) || wrong_call "--shard ${shard}: there is no such part"
+  mapfile -t rows < <(shard_rows "${shard%/*}" "${shard#*/}" "${rows[@]}")
+fi
+if [[ "${list}" == yes ]]; then
+  [[ ${#rows[@]} -eq 0 ]] || printf '%s\n' "${rows[@]}"
+  exit 0
+fi
+if [[ ${#rows[@]} -eq 0 ]]; then
+  note "shard ${shard} has no rows (fewer rows than shards)"
+  exit 0
+fi
+
+command -v docker >/dev/null 2>&1 || wrong_call "docker is not installed"
+timeout 20 docker info >/dev/null 2>&1 || wrong_call "the docker daemon is not reachable"
+
+room=$(default_jobs "${#rows[@]}" "$(available_mb)" "$(idle_cores)")
+if [[ -z "${jobs}" ]]; then
+  jobs=${room}
+elif ((jobs > room && jobs > 1)); then
+  note "--jobs ${jobs}: half of what is free now holds ${room}; expect slower, less reliable rows"
+fi
 
 EDH_OUT=${EDH_OUT:-$(mktemp -d -t orst-edh-XXXXXX)}
 mkdir -p "${EDH_OUT}"
 EDH_OUT=$(cd "${EDH_OUT}" && pwd)
+EDH_TMUX_VERSION=${EDH_TMUX:-3.4}
 work=$(mktemp -d)
-run_id=$$
-EDH_NET=orst-edh-net-${run_id}
-EDH_REMOTE=orst-edh-remote-${run_id}
-EDH_PC=orst-edh-pc-${run_id}
-EDH_LAPTOP=orst-edh-laptop-${run_id}
-# Row 50 (ProxyJump) only: the jump host, and the network only it and the remote are on.
-EDH_JUMP=orst-edh-jump-${run_id}
-EDH_NET2=orst-edh-net2-${run_id}
+EDH_RUN=$$.$(date +%s) # a pid alone comes round again, and a killed run may have left containers
 EDH_KEY=${work}/id_ed25519
-export EDH_OUT EDH_NET EDH_NET2 EDH_REMOTE EDH_PC EDH_LAPTOP EDH_JUMP EDH_KEY EDH_VSIX
+EDH_STATE=${work}/rows
+mkdir -p "${EDH_STATE}/claimed" "${EDH_STATE}/results"
+export EDH_OUT EDH_TMUX_VERSION EDH_RUN EDH_KEY EDH_VSIX EDH_STATE
 
+# Start a command in a session of its own, so cleanup can end all of it. Always waited for with
+# `wait`: a trapped signal interrupts that at once, while bash sits out a foreground command
+# (and `timeout` keeps the terminal's Ctrl-C from ever reaching docker).
+declare -A children=()
+spawn() {
+  setsid "$@" &
+  children[$!]=running
+}
+# Wait for a spawned command; its exit status. Forgotten once it has ended: its pid may come
+# round again, and cleanup must not kill a stranger's session.
+finish() {
+  local status=0
+  wait "$1" || status=$?
+  unset "children[$1]"
+  return "${status}"
+}
+
+# Remove everything labelled as this run's. After an interruption ($1 = 2) it takes two empty
+# looks: a docker CLI killed mid-`run` can leave the daemon still creating its container.
+remove_run() {
+  local looks=$1 empty=0 try mine="label=orst-edh-run=${EDH_RUN}"
+  local -a containers networks
+  for ((try = 0; try < 10; try++)); do
+    if mapfile -t containers < <(timeout 30 docker ps --all --quiet --filter "${mine}") && wait "$!" \
+      && mapfile -t networks < <(timeout 30 docker network ls --quiet --filter "${mine}") && wait "$!"; then
+      if ((${#containers[@]} + ${#networks[@]} == 0)); then
+        empty=$((empty + 1))
+        if ((empty >= looks)); then return 0; fi
+      else
+        empty=0
+      fi
+      # Containers first: a network with one still attached cannot go. A failed removal shows
+      # in the next look.
+      ((${#containers[@]} == 0)) || timeout 60 docker rm --force "${containers[@]}" >/dev/null || true
+      ((${#networks[@]} == 0)) || timeout 30 docker network rm "${networks[@]}" >/dev/null || true
+    fi
+    sleep 0.5
+  done
+  echo "edh: could not remove this run's containers and networks; look with: docker ps -a --filter ${mine}; docker network ls --filter ${mine}" >&2
+  return 1
+}
+
+# One results.tsv, in the order asked for, whichever job ran a row. A row nobody finished is
+# listed too, so a job that died cannot pass for a shorter matrix. Fails unless all passed.
+merge_results() {
+  local row status=0
+  for row in "${rows[@]}"; do
+    if [[ -s "${EDH_STATE}/results/${row}" ]]; then
+      cat "${EDH_STATE}/results/${row}"
+    else
+      printf '%s\tNOT-RUN\t-\t%s\n' "${row}" "${EDH_OUT}/${row}"
+    fi
+  done > "${EDH_OUT}/results.tsv"
+  awk -F'\t' '$2 != "PASS" && $2 != "NOT-AUTOMATED" { bad = 1 } END { exit bad }' "${EDH_OUT}/results.tsv" || status=1
+  note "results: ${EDH_OUT}/results.tsv"
+  column -t -s $'\t' "${EDH_OUT}/results.tsv" >&2 || cat "${EDH_OUT}/results.tsv" >&2
+  return "${status}"
+}
+
+started_rows=no
 cleanup() {
-  timeout 60 docker rm -f "${EDH_PC}" "${EDH_LAPTOP}" "${EDH_REMOTE}" "${EDH_JUMP}" >/dev/null 2>&1 || true
-  timeout 30 docker network rm "${EDH_NET}" "${EDH_NET2}" >/dev/null 2>&1 || true
+  local status=$? child looks=1
+  trap '' INT TERM HUP # a second Ctrl-C must not cut this short
+  if ((status > 128)); then
+    looks=2
+    echo "edh: interrupted, removing this run's containers" >&2
+  fi
+  for child in "${!children[@]}"; do
+    pkill -KILL -s "${child}" || true # no match: it has ended
+  done
+  wait
+  remove_run "${looks}" || status=1
+  if [[ "${started_rows}" == yes ]]; then
+    merge_results || ((status > 0)) || status=1
+  fi
   rm -rf "${work}"
+  exit "${status}"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
-# shellcheck source=lib.sh
-source "${edh_dir}/lib.sh"
-
-note "building rig image orst-tmux-rig:${tmux_version}"
-RIG_AUTHORIZED_KEY=build-only timeout 1800 docker compose --project-name orst-edh-rigbuild \
-  --file "${rig_dir}/compose.yml" build "tmux-${tmux_version}" >"${EDH_OUT}/build.log" 2>&1
-note "building orst-edh-remote:${tmux_version} and orst-edh-client (VSCodium ${VSCODIUM_VERSION})"
-timeout 1800 docker build --file "${edh_dir}/remote.Dockerfile" \
-  --build-arg RIG_IMAGE="orst-tmux-rig:${tmux_version}" \
+# One image build; its output goes to build.log, the end of which is shown when it fails.
+build() {
+  spawn timeout 1800 "$@" >>"${EDH_OUT}/build.log" 2>&1
+  finish "$!" || {
+    tail -30 "${EDH_OUT}/build.log" >&2
+    echo "edh: image build failed (${EDH_OUT}/build.log): $*" >&2
+    exit 1
+  }
+}
+: > "${EDH_OUT}/build.log"
+note "building rig image orst-tmux-rig:${EDH_TMUX_VERSION}"
+build env RIG_AUTHORIZED_KEY=build-only docker compose --project-name orst-edh-rigbuild \
+  --file "${rig_dir}/compose.yml" build "tmux-${EDH_TMUX_VERSION}"
+note "building orst-edh-remote:${EDH_TMUX_VERSION} and orst-edh-client (VSCodium ${VSCODIUM_VERSION})"
+build docker build --file "${edh_dir}/remote.Dockerfile" \
+  --build-arg RIG_IMAGE="orst-tmux-rig:${EDH_TMUX_VERSION}" \
   --build-arg VSCODIUM_VERSION="${VSCODIUM_VERSION}" --build-arg REH_SHA256="${REH_SHA256}" \
-  --tag "orst-edh-remote:${tmux_version}" "${edh_dir}" >>"${EDH_OUT}/build.log" 2>&1
+  --tag "$(remote_image base)" "${edh_dir}"
 for variant in notmux logind; do
-  timeout 600 docker build --file "${edh_dir}/remote-variants.Dockerfile" \
-    --build-arg BASE="orst-edh-remote:${tmux_version}" --target "${variant}" \
-    --tag "orst-edh-remote-${variant}:${tmux_version}" "${edh_dir}" >>"${EDH_OUT}/build.log" 2>&1
+  build docker build --file "${edh_dir}/remote-variants.Dockerfile" \
+    --build-arg BASE="$(remote_image base)" --target "${variant}" \
+    --tag "$(remote_image "${variant}")" "${edh_dir}"
 done
-timeout 1800 docker build --file "${edh_dir}/client.Dockerfile" \
+build docker build --file "${edh_dir}/client.Dockerfile" \
   --build-arg VSCODIUM_VERSION="${VSCODIUM_VERSION}" --build-arg VSCODIUM_SHA256="${VSCODIUM_SHA256}" \
-  --tag orst-edh-client "${edh_dir}" >>"${EDH_OUT}/build.log" 2>&1
+  --tag orst-edh-client "${edh_dir}"
 
 ssh-keygen -q -t ed25519 -N '' -C orst-edh -f "${EDH_KEY}"
-timeout 30 docker network create "${EDH_NET}" >/dev/null
-ensure_remote base
 
-results="${EDH_OUT}/results.tsv"
-: > "${results}"
-overall=0
-for row in "${rows[@]}"; do
-  EDH_ROW_DIR="${EDH_OUT}/${row}"
-  export EDH_ROW_DIR
-  mkdir -p "${EDH_ROW_DIR}"
-  note "=== row ${row}"
-  # A row that needs another kind of host says so in its header (remote-variants.Dockerfile).
-  variant=$(sed -n 's/^# edh: remote=\([a-z]*\)$/\1/p' "${edh_dir}/rows/${row}.sh")
-  ensure_remote "${variant:-base}"
-  # Two-machine rows say so in their header; everything else runs on the PC only.
-  ensure_client "${EDH_PC}"
-  if grep -q '^# edh: machines=2' "${edh_dir}/rows/${row}.sh"; then
-    ensure_client "${EDH_LAPTOP}"
+# Run these rows on $1 jobs: every job walks the same list and takes what no other has taken.
+job_number=0
+run_rows() {
+  local count=$1 n
+  local -a started=()
+  shift
+  for ((n = 0; n < count; n++)); do
+    job_number=$((job_number + 1))
+    spawn "${edh_dir}/job.sh" "${job_number}" "$@"
+    started+=("$!")
+  done
+  for n in "${started[@]}"; do
+    finish "${n}" || echo "edh: a job ended early (status $?); rows it left are NOT-RUN" >&2
+  done
+}
+
+# From here on the exit status is merge_results' (cleanup).
+started_rows=yes
+if ((jobs == 1)); then
+  note "${#rows[@]} row(s), one at a time"
+  run_rows 1 "${rows[@]}"
+else
+  alone=()
+  together=()
+  for row in "${rows[@]}"; do
+    if [[ "$(row_setting "${row}" alone no)" == yes ]]; then alone+=("${row}"); else together+=("${row}"); fi
+  done
+  ((jobs <= ${#together[@]})) || jobs=${#together[@]}
+  note "${#together[@]} row(s) on ${jobs} job(s), then ${#alone[@]} alone"
+  if ((jobs > 0)); then
+    mapfile -t together < <(longest_first "${together[@]}")
+    run_rows "${jobs}" "${together[@]}"
   fi
-  for c in "${EDH_PC}" "${EDH_LAPTOP}"; do
-    if timeout 10 docker inspect "${c}" >/dev/null 2>&1; then
-      reset_client "${c}"
-    fi
-  done
-  reset_remote
-  started=$SECONDS
-  set +e
-  (
-    set -uo pipefail
-    # shellcheck source=lib.sh
-    source "${edh_dir}/lib.sh"
-    # shellcheck disable=SC1090 # the row script is chosen at run time
-    source "${edh_dir}/rows/${row}.sh"
-    exit $((ROW_FAILURES > 0 ? 1 : 0))
-  ) 2>&1 | tee "${EDH_ROW_DIR}/transcript.txt" >&2
-  status=${PIPESTATUS[0]}
-  set -e
-  case "${status}" in
-    0) verdict=PASS ;;
-    3) verdict=NOT-AUTOMATED ;;
-    *) verdict=FAIL; overall=1 ;;
-  esac
-  # Final evidence for every row, whatever happened.
-  for c in "${EDH_PC}" "${EDH_LAPTOP}"; do
-    if codium_running "${c}" 2>/dev/null; then
-      capture "${c}" "end-$(machine "${c}")"
-    fi
-  done
-  dump_remote 2> "${EDH_ROW_DIR}/remote-state.txt" || true
-  printf '%s\t%s\t%ss\t%s\n' "${row}" "${verdict}" "$((SECONDS - started))" "${EDH_ROW_DIR}" | tee -a "${results}" >&2
-done
-
-note "results: ${results}"
-column -t -s $'\t' "${results}" >&2 || cat "${results}" >&2
-exit "${overall}"
+  if ((${#alone[@]} > 0)); then
+    run_rows 1 "${alone[@]}"
+  fi
+fi

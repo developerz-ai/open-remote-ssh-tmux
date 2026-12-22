@@ -2,6 +2,7 @@
 # by a VSCodium process in the client container (extension host included: the SOCKS
 # dynamic forward, local port forwards) binds loopback only. `ss` runs as the VSCodium user:
 # as root it cannot name the owning process (no CAP_SYS_PTRACE in the container).
+EDH_DEVTOOLS_PORT='' # the driver's own listener has no place in the audit
 connect "${EDH_PC}" || exit 1
 new_terminal "${EDH_PC}"
 wait_sessions_attached 1 || exit 1

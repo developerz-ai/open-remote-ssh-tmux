@@ -1,3 +1,4 @@
+# edh: seconds=50
 # Row 30 (hardening sweep) — reconnect storm: with 2 terminals open, kill the remote sshd
 # session serving the window 3× within ~10 s. After VS Code reconnects: the same 2 sessions,
 # one client each, the pty host runs exactly 2 tmux terminals (tabs == sessions), no plain

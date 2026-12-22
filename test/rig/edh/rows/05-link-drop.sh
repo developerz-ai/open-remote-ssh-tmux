@@ -1,3 +1,4 @@
+# edh: seconds=60
 # Row 5 (v1 matrix) + base pass "reconnect after link drop" — the PC's network goes away for
 # 30 s with no clean close (docker network disconnect: packets just stop, nothing is reset),
 # then comes back. VS Code reconnects by itself and nothing is lost: same session, the same

@@ -29,7 +29,10 @@ const config = {
             test: /\.ts$/,
             exclude: /node_modules/,
             use: [{
-                loader: 'ts-loader'
+                loader: 'ts-loader',
+                // Fork: translate only. `build` and `watch:src` both run tsc before the bundle,
+                // and `isolatedModules` keeps src/ to what a file-by-file translation gets right.
+                options: { transpileOnly: true }
             }]
         }]
     },

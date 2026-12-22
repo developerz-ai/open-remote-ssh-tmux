@@ -6,5 +6,5 @@ wait_sessions_attached 1 || exit 1
 expect "probed once, logged ok" \
   'wait_until "lifetime line" 30 "[[ \$(log_count ${EDH_PC} \"Terminal lifetime: KillUserProcesses=unknown Linger=unknown -> ok\") -eq 1 ]]"'
 expect "never at risk" '[[ $(log_count "${EDH_PC}" "at risk") -eq 0 ]]'
-sleep 2
+sleep 2 # a warning, were one coming, would be up by now (screenshot)
 capture "${EDH_PC}" no-warning

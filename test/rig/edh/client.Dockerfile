@@ -38,6 +38,7 @@ RUN cd /opt/edh/edh-probe-src \
   && cp package.json extension.js /tmp/vsix/extension/ \
   && cd /tmp/vsix && zip -qr /opt/edh/edh-probe-0.0.1.vsix . \
   && rm -rf /tmp/vsix
+COPY client/dom.js /opt/edh/dom.js
 COPY client/entrypoint.sh /usr/local/sbin/edh-client
 RUN chmod 0755 /usr/local/sbin/edh-client
 ENTRYPOINT ["/usr/local/sbin/edh-client"]

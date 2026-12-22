@@ -51,13 +51,13 @@ If any step needs tribal knowledge, that's a DX bug — fix it in the repo.
 | `/feature`, `/planx` commands | ✅ (`.claude/commands/`) | + `/verify` skill |
 | **Unit tests** | ✅ vitest, `npm test` — the pure modules, seconds, no docker | keep pace with new pure logic |
 | **Real-tmux tests** | ✅ `npm run test:tmux` — real `ssh2` against a docker sshd per tmux release (2.6, 3.0a, 3.4, 3.5a, 3.8), several login shells (`test/rig/`, `test/integration/`) | — |
-| **`bin/` DX scripts** | ✅ `bin/setup` = `npm install`, `bin/dev` = `npm run watch:src`, `bin/check` = compile + lint + unit tests, `bin/check --full` adds the rig | — |
-| **Pre-commit gate** | ✅ husky: lint-staged (fixpack, ESLint, zizmor), then `compile:src` + `npm test`; commitlint on the message | — |
+| **`bin/` DX scripts** | ✅ `bin/setup` = `npm install`, `bin/dev` = `npm run watch:src`, `bin/check` = compile, lint and unit tests at once, `bin/check --full` adds the rig | — |
+| **Pre-commit gate** | ✅ husky: lint-staged (fixpack, ESLint, zizmor), then `bin/check --no-lint`; commitlint on the message | — |
 | **Agent permissions** | ❌ no `.claude/settings.json` | broad allow for the read-only and test commands |
 | **CodeGraph index** | ❌ no `.codegraph/` | index `src/` for structural lookups |
-| **CI gate** | ✅ PR + `main`: build, unit tests, `lint:package`, `lint`, commitlint, `.vsix` package + contents check, the tmux rig per version; `npm audit` + zizmor daily (`audit.yml`) | — |
+| **CI gate** | ✅ PR + `main`: one `check` job (`lint:package`, package + contents check, unit tests under coverage, `lint`, commitlint) and the tmux rig per version; `npm audit` + zizmor weekly (`audit.yml`) | — |
 | **Release** | ✅ `npm run release` tags `v<version>`; `publish.yml` refuses a tag that differs from `package.json`, re-runs build/test/lint, packages, creates the GitHub Release; Open VSX behind the `PUBLISH_OPENVSX` variable (not enabled) | publish to Open VSX |
-| **Empirical F5/EDH proof** | ✅ run for v1.0.0 with a real VSCodium under Xvfb against docker remotes ([`results-2026-07-24.md`](../plans/2026/07/24/101-v1-tmux-release/results-2026-07-24.md), 19/21); re-run for the hardening sweep ([`101-bulletproof-hardening-sweep/09-verify.md`](../plans/2026/11/13/101-bulletproof-hardening-sweep/09-verify.md)) | re-run the zombie rows (6-9) for any terminal-layer change |
+| **Empirical F5/EDH proof** | ✅ scripted: `test/rig/edh/run.sh` drives a real VSCodium against docker remotes, rows in parallel; `edh.yml` runs it weekly and on demand. Newest record: [`results-2026-11-26.md`](../plans/2026/11/26/101-bug-sweep/results-2026-11-26.md) | re-run the zombie rows (6-9) for any terminal-layer change |
 
 ### What each layer of proof can and cannot show
 
@@ -82,9 +82,7 @@ In rough priority (each a `/planx` candidate):
 1. **Agent permissions** — `.claude/settings.json` allowing the read-only and
    test commands agents run on every turn.
 2. **CodeGraph index** — `codegraph init` so agents do structural lookups.
-3. **Scripted F5 matrix** — drive the acceptance matrix's VS Code-side rows from
-   a script instead of by hand, so they can run in CI next to the rig.
-4. **Deferred features** — session-manager tree view, Claude Code first-class
+3. **Deferred features** — session-manager tree view, Claude Code first-class
    attach, mosh-over-tmux — see [`roadmap.md`](roadmap.md) for why each waits.
 
 Reference the gold-standards docs when doing any of these — don't reinvent the

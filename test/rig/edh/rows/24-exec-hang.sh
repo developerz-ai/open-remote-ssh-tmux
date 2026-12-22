@@ -1,3 +1,5 @@
+# edh: alone=yes
+# edh: seconds=60
 # Row 24 (hardening sweep) — a remote exec hangs. The hang is produced by SIGSTOPping the
 # remote tmux SERVER: every tmux command the extension sends (`list-sessions`, `has-session`)
 # then blocks on the server socket, i.e. the exec channel never answers — the field failure

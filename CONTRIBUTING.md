@@ -136,9 +136,9 @@ See [pipx installation](https://pipx.pypa.io/stable/installation/) for other
 Unix distributions. Ensure `pipx` is on the PATH inherited by your editor's
 Git hooks, not just an interactive shell. `pipx run --spec zizmor==1.33.1 zizmor`
 acquires zizmor in an isolated cached environment; no global `zizmor` executable
-is needed. The hook and local scripts use zizmor 1.33.1, while the scheduled
-audit (`audit.yml`) currently uses 1.31.1. Their findings can differ until the
-audit pin is updated; future version bumps should update both together.
+is needed. The hook, the local scripts
+and the weekly audit (`audit.yml`) pin the same version, and
+`test/workflows.test.ts` keeps them equal: bump them together.
 First use (and cache refresh) requires network access to the Python package
 index and writable pipx/cache directories. An offline empty cache cannot run
 this check; acquisition errors fail the hook rather than skipping it.
@@ -187,104 +187,31 @@ files. Review the resulting diff before committing. `update:ci` preserves
 `PINACT_MIN_AGE=7 pinact run --update`: the seven-day release cooldown remains
 in force. Neither update target runs automatically during installation.
 
-### What the hook checks
-
-[`.lintstagedrc.yml`](.lintstagedrc.yml) runs fixpack on a staged `package.json`,
-ESLint on staged `*.ts`, and the pinned zizmor (`pipx run --spec zizmor==1.33.1
-zizmor`) on staged workflow YAML, with lint-staged appending the matched paths.
-`npm run ci:lint` checks all workflows with the same pinned zizmor; `npm run ci:lint:fix` uses the same
-command with `--fix=all` (and can modify workflows).
-[The pre-commit hook](.husky/pre-commit) runs lint-staged, then compilation and
-tests. Husky invokes it with `sh -e`: a failed staged check stops the hook.
-
-**The TypeScript glob is not root-only.** Installed lint-staged **17.6.1**
-enables `matchBase: !pattern.includes('/')` in
-[`lib/matchFiles.js:9–22`](https://github.com/lint-staged/lint-staged/blob/v17.6.1/lib/matchFiles.js#L9-L22).
-[`lib/generateTasks.js:18–45`](https://github.com/lint-staged/lint-staged/blob/v17.6.1/lib/generateTasks.js#L18-L45)
-matches relative paths and returns absolute task paths by default. Keep
-`"*.ts": eslint`: it already includes nested TypeScript files.
-
-### Reproduce the evidence
+### The gate, and what runs where
 
 ```sh
-npm test -- test/lint-staged.test.ts --maxWorkers=2
+bin/check           # compile, lint and unit tests, all at once
+bin/check --full    # then the real-tmux rig too (docker)
 ```
 
-Observed by editor[bot] in the focused run (`npm test -- test/lint-staged.test.ts
---maxWorkers=2`, Vitest **4.1.10**, Node **v24.21.0**): **8 passed, 1 skipped,
-0 failed (9 total)**, command exit **0** — on this box, which has no `pipx`.
-Real ESLint **10.5.0**, invoked through installed lint-staged's task runner on
-temporary nested TypeScript files, returned **0** for valid code and **1** for
-`@typescript-eslint/no-explicit-any`; the task runner propagated that failure.
-This is file-based execution, not stdin-only evidence. Matcher tests loaded the
-actual YAML and installed lint-staged internals through native ESM: root and
-nested TS reach ESLint, unrelated files do not, and workflow paths are retained.
-The matcher anchors above disprove the root-only premise; no glob correction was
-needed. On a box where `pipx` and `python3` are on PATH and PyPI is reachable,
-the same command runs every test — the gated acquisition test executes for
-real instead of skipping.
+`bin/check` prints one line per step with its time, and the whole log of a step that
+fails. Every step runs to the end, so one run names every failure.
 
-**Stub evidence, not real zizmor:** the regression test executes lint-staged's
-actual task runner with a temporary pipx stub, checks its exact appended
-arguments, and observes success/failure for stub exits **0/17**. Temporary
-npx/npm stubs run the real pre-commit script under `sh -e`: exits **0/23**
-propagate, and failure prevents compilation/tests from being invoked. No Git
-operations or real compilation are performed by these stub tests.
+[The pre-commit hook](.husky/pre-commit) runs lint-staged and then `bin/check --no-lint`.
+[`.lintstagedrc.yml`](.lintstagedrc.yml) runs fixpack on a staged `package.json`, ESLint
+(as strict as `npm run lint`) on staged TypeScript and JavaScript at any depth, and the
+pinned zizmor on staged workflows. A tool that is missing fails the hook; nothing is
+downloaded from npm by it. The commit message goes through commitlint.
 
-**Real zizmor integration is gated, not blocked:** where `pipx` and `python3`
-are on the parent PATH and `https://pypi.org/simple/` answers within its short
-timeout, the integration test acquires real zizmor through `pipx run` with a
-cold cache and requires an actual `template-injection` finding naming the unsafe
-workflow plus a propagated nonzero exit — there, a failed acquisition fails the
-test. Where a prerequisite is missing, Vitest reports the test as **skipped**
-with the reason logged (this run: `Skipped real zizmor acquisition —
-environment lacks: pipx on PATH`), so it is visible in the summary and never
-counts as passed. The previous hard-fail-on-missing-prerequisite behaviour made
-`npm test` require pipx and PyPI network access everywhere, contradicting
-[the prerequisite list above](#local-checks) that positions pipx as
-optional.
+Pull-request and `main` CI run [`.github/scripts/check.sh`](.github/scripts/check.sh):
+fixpack, then the package (built, and its contents checked), the unit tests under the
+coverage thresholds, and ESLint. A release runs the same script on the tagged commit.
 
-The real-acquisition path requires Unix, executable `pipx` and `python3` on the
-parent PATH, Python venv support, network access to the Python package index,
-and a writable temporary directory. It deliberately starts with fresh pipx home,
-application, man, XDG cache and pip cache directories on every run, so a warm
-user cache is insufficient for offline execution. Its child PATH exposes only
-the real pipx and Python prerequisites, not any global zizmor. The test logs
-Node/Python/pipx and acquired zizmor versions, checks real valid and unsafe
-workflow fixtures through lint-staged, and requires a `template-injection`
-finding naming the unsafe file plus a propagated nonzero exit. Acquisition and
-task subprocesses have bounded timeouts; temporary fixtures and caches are
-removed in `finally`. Missing pipx, python3, or PyPI reachability produce a
-logged skip, never a silent pass; where the prerequisites exist, a failed
-acquisition fails the test. The negative case that must never be skipped has
-its own unconditional test: it hands the staged workflow task a PATH containing
-only an empty `bin/` directory — no `pipx` anywhere — and requires the task to
-fail loudly (`Task failed to spawn`, nonzero exit; measured `exitCode=-2` in
-this run), so the hook can never silently pass the workflow check on a
-pipx-less box.
-
-**Harness-only evidence:** end-to-end staged Git/Husky execution on valid and
-invalid representative TS/workflows, standalone workflow lint, and the full
-repository gate were not run by the editor. Stub hook tests do not prove any
-of those checks. The harness must record their real statuses separately.
-Fixpack, ESLint and zizmor remain enabled and enforced in the hook. `npm audit`
-audits the whole resolved dependency tree, not the staged `package.json`, so it
-deliberately does not gate per-file commits. It is not silenced — `npm run
-lint:all` still runs it locally (`package.json` script `lint:all`), the weekly
-`audit.yml` workflow runs it together with zizmor and opens a tracking issue
-on findings, and `npm run audit:fix` is the remediation path. Pull-request and
-`main` CI run `lint:package` and `lint` instead, so a newly published advisory
-cannot red a change that touched nothing.
-
-**Measured audit result (2026-11-12, 23:55 UTC, `date -u`):** `npm audit`
-(the exact command in `lint:all`) against the current tree exited `0` and
-printed `found 0 vulnerabilities`. `npm audit --json` agrees: 0 advisories in
-total (info 0, low 0, moderate 0, high 0, critical 0), so there are no advisory
-ids to list, across 939 resolved dependencies (27 prod, 910 dev, 68 optional,
-1 peer). At this measurement the audit step neither refuses a commit nor reds
-CI. `package.json`, `package-lock.json`, the overrides and any audit
-configuration were not changed to get this result; the count is a point-in-time
-reading and moves as new advisories are published.
+`npm audit` and zizmor judge the outside world, so neither can red a change that touched
+nothing: they run weekly in `audit.yml`, and locally with `npm run lint:all`. An advisory
+with no usable fix can be excepted by name in `.github/audit-exceptions.json`, with a
+reason and an expiry date. An exception never covers a production dependency, and any
+advisory that is not listed fails the audit. `npm run audit:fix` is the usual remedy.
 
 ## Spread the word
 

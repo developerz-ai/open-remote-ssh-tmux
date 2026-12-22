@@ -2,5 +2,8 @@
 
 # `--no`: never fetch a tool from the registry when node_modules lacks it (npx otherwise
 # installs and runs whatever version is current, unprompted, outside a TTY).
+#
+# lint-staged goes first and alone: it hides the unstaged half of a partly staged file, and
+# resets the tree when a task fails, so nothing else may read the tree while it runs.
 npx --no lint-staged
-npm run compile:src && npm test
+bin/check --no-lint

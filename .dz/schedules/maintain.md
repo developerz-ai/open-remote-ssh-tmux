@@ -88,8 +88,8 @@ Dependabot covers npm, GitHub Actions and the rig's Docker base image weekly. Th
   `gh api repos/VSCodium/vscodium/releases/latest --jq .tag_name`. Bump it (and both sha256 pins in
   that file, from the release's own `.sha256` assets) only if docker is available and the bumped
   driver passes `01-connect` and the zombie rows `06-exit-closes 07-churn 08-reopen-3x 09-revive-no-dup`
-  (`npm run package`, then `test/rig/edh/run.sh <vsix> <rows…>`). No CI job runs this driver, so an
-  unrun bump is never shipped; say "not verified" in the reason instead.
+  (`npm run package`, then `test/rig/edh/run.sh <vsix> <rows…>`). `edh.yml` runs it weekly and
+  on demand, not on pull requests, so an unrun bump is never shipped; say "not verified" in the reason instead.
 - **Not here:** `engines.vscode` (`^1.90.0`) and `update:dts` (`1.90.0`) are a deliberate floor
   (VS Code 1.90 is the first Node 20 extension host; tests pin it). A newer VS Code is not drift.
   Raising the floor is a member's call. Any change to `dependencies` is also out: runtime dependencies

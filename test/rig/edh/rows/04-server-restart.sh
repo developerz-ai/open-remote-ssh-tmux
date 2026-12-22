@@ -26,9 +26,9 @@ expect "VS Code re-resolved the remote" \
   'wait_until "re-resolve" 120 "[[ \$(resolve_count ${EDH_PC}) -gt ${resolves} ]]"'
 expect "a new vscode-server is running" \
   'wait_until "new server" 120 "server_pids | grep -vqx ${old_server}"'
-sleep 5 # stimulus timing: the reconnect is rejected and the reload dialog appears
-capture "${EDH_PC}" reconnect-dialog
-if ! wait_until "re-wired without a reload" 5 '[[ $(log_count "${EDH_PC}" "Tmux terminal layer wired successfully") -ge 2 ]]'; then
+# Pressing Enter before the dialog is up would type it into the terminal and leave the row waiting.
+if wait_dialog "${EDH_PC}" 120; then
+  capture "${EDH_PC}" reconnect-dialog
   key "${EDH_PC}" Return # "Reload Window" in the "Cannot reconnect" dialog
 fi
 wait_wired "${EDH_PC}" 2 || { capture "${EDH_PC}" not-rewired; exit 1; }

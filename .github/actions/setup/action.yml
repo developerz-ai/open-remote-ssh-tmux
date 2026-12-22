@@ -1,0 +1,53 @@
+name: Set up the toolchain
+description: Node from .nvmrc and the locked node_modules, restored as a whole when this lockfile was installed before.
+
+# For the CI workflows only. The release workflows must not call it: what they ship is
+# installed cold from the registry, never from a cache (test/workflows.test.ts holds them to it).
+runs:
+  using: composite
+  steps:
+    # The npm download cache is off: with node_modules itself cached it would only be read on
+    # a miss, yet cost its own restore on every run.
+    - name: Setup Node.js environment
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      with:
+        node-version-file: .nvmrc
+        package-manager-cache: false
+
+    # node_modules plus what postinstall leaves outside it (the vscode typings). The key names
+    # every input of that install, and there is no restore-keys fallback on purpose: a tree
+    # installed from another lockfile is a different tree. On Windows `npm ci` takes minutes.
+    - name: Restore node_modules
+      id: modules
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          node_modules
+          vscode.d.ts
+          vscode.proposed.*.d.ts
+        key: node_modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.nvmrc', 'package.json', 'package-lock.json', 'scripts/patch-ssh2.js') }}
+
+    # No git hooks on a runner.
+    - name: Install dependencies
+      if: steps.modules.outputs.cache-hit != 'true'
+      shell: bash
+      run: npm ci
+      env:
+        HUSKY: '0'
+
+    # Saved now rather than by a post step at the end of the job: only a tree nothing but
+    # `npm ci` has touched is worth reusing, and a failing test must not cost the next run it.
+    - name: Save node_modules
+      if: steps.modules.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          node_modules
+          vscode.d.ts
+          vscode.proposed.*.d.ts
+        key: ${{ steps.modules.outputs.cache-primary-key }}
+
+    # Fails on a tree without the ssh2 fix, whichever way it got here.
+    - name: Check the ssh2 patch
+      shell: bash
+      run: node scripts/patch-ssh2.js

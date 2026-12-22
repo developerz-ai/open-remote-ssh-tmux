@@ -19,15 +19,21 @@ cx "${c}" sh -c "f=${EDH_UDD}/User/settings.json; sed '1a\\
 	\"window.title\": \"\${remoteName} | \${rootName} - \${appName}\",' \"\$f\" > \"\$f.new\" && mv \"\$f.new\" \"\$f\""
 
 remote_windows() { window_titles "${c}" | grep -c 'SSH: edh-remote' || true; }
+# The chord is only heard once the workbench is up; the pick only opens once the extension has
+# activated; Enter only means the host once it is the selected entry.
+open_pick() { wait_dom "${c}" "a ready workbench" '[id="status.notifications"]' 60 && connect_to_host "${c}" && wait_input "${c}"; }
+pick_host() {
+  type_text "${c}" "${EDH_HOST}" \
+    && wait_dom "${c}" "the host in the pick" ".quick-input-list .monaco-list-row.focused[aria-label^=\"${EDH_HOST}\"]" \
+    && cx "${c}" xdotool key Return
+}
 
 # --- a) empty local window → reused
 codium_launch "${c}"
 wait_until "empty VSCodium window" 60 "[[ \$(window_count ${c}) -eq 1 ]]" || { capture "${c}" a-no-window; exit 1; }
-sleep 2 # let the workbench settle before the first chord
-connect_to_host "${c}"
-sleep 3 # the extension activates on the command, then the pick opens
+open_pick || { capture "${c}" a-no-pick; exit 1; }
 capture "${c}" a-quick-pick
-type_line "${c}" "${EDH_HOST}"
+pick_host || exit 1
 wait_until "a remote window" 90 "[[ \$(remote_windows) -ge 1 ]]" || true
 sleep 5 # a second window, if one were opening, would map by now
 window_titles "${c}" >&2
@@ -35,7 +41,8 @@ expect "empty local window: still exactly one window" '[[ $(window_count "${c}")
 expect "empty local window: that window is now connected to the host" '[[ $(remote_windows) -eq 1 ]]'
 
 show_remote_explorer "${c}"
-sleep 3
+host_row='.pane-body .monaco-list-row[aria-label*="edh-remote"]'
+wait_dom "${c}" "the host in SSH Targets" "${host_row}" || exit 1
 capture "${c}" a-ssh-targets
 
 # SSH Targets, by mouse. Positions are the rig's fixed layout (1600x1000 Xvfb, side bar at its
@@ -43,10 +50,11 @@ capture "${c}" a-ssh-targets
 # at x=146, its label at x=218. The twistie only expands; hovering the label shows the address;
 # clicking the label connects — from this (remote) window, in a new one.
 cx "${c}" xdotool mousemove 146 152 click 1
-sleep 2
+wait_dom "${c}" "the expanded host" "${host_row}[aria-expanded=true]" || exit 1
+sleep 3 # a window, were the click opening one, would map by now
 expect "SSH Targets: the twistie expands without connecting" '[[ $(window_count "${c}") -eq 1 ]]'
 cx "${c}" xdotool mousemove 218 152
-sleep 2
+wait_dom "${c}" "the tooltip" .monaco-hover || true # the screenshot's subject
 capture "${c}" a-ssh-targets-expanded-hover
 cx "${c}" xdotool click 1
 wait_until "a second window" 60 "[[ \$(window_count ${c}) -eq 2 ]]" || true
@@ -59,12 +67,9 @@ wait_until "VSCodium exited" 30 "! codium_running ${c}" || exit 1
 cx "${c}" mkdir -p /home/pc/localproj
 codium_launch "${c}" /home/pc/localproj
 wait_until "local folder window" 60 "[[ \$(window_count ${c}) -eq 1 ]]" || { capture "${c}" b-no-window; exit 1; }
-sleep 2
-connect_to_host "${c}"
-sleep 3
-type_line "${c}" "${EDH_HOST}"
+{ open_pick && pick_host; } || { capture "${c}" b-no-pick; exit 1; }
 wait_until "a remote window" 90 "[[ \$(remote_windows) -ge 1 ]]" || true
-sleep 3
+sleep 3 # a third window, were one opening, would map by now
 window_titles "${c}" >&2
 expect "local folder window: a second window opened" '[[ $(window_count "${c}") -eq 2 ]]'
 expect "local folder window: the new one is connected to the host" '[[ $(remote_windows) -eq 1 ]]'

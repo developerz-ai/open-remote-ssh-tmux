@@ -1,3 +1,4 @@
+# edh: alone=yes
 # Row 35 (hardening sweep) — Ctrl-B and Esc typed into the integrated terminal reach the
 # program inside, once each, and Esc is not held back by tmux's escape-time. A small bash
 # key logger on the remote stamps every byte it reads (`date +%s%N`); the driver stamps

@@ -19,7 +19,7 @@ codium_open "${EDH_PC}"
 wait_until "VSCodium window" 60 '[[ -n $(window_id "${EDH_PC}") ]]' || exit 1
 expect "the extension asked for a password" \
   'wait_until "password prompt" 60 "[[ \$(log_count ${EDH_PC} \"Trying password authentication\") -ge 1 ]]"'
-sleep 2 # stimulus timing: the input box takes focus
+wait_input "${EDH_PC}" || exit 1
 capture "${EDH_PC}" password-prompt
 cx "${EDH_PC}" xdotool type --delay 15 -- "${pw}"
 cx "${EDH_PC}" xdotool key Return

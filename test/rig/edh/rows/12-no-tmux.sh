@@ -6,11 +6,10 @@ codium_open "${EDH_PC}"
 wait_until "VSCodium window" 60 '[[ -n $(window_id "${EDH_PC}") ]]' || exit 1
 expect "the capability check logged tmux as unavailable" \
   'wait_until "unavailable line" 120 "[[ \$(log_count ${EDH_PC} \"Persistent terminals unavailable\") -ge 1 ]]"'
-wait_until "remote extension host up" 60 'rsh "pgrep -u wedh -f -- \"[-]-type=extensionHost\""' || true
-sleep 3 # stimulus timing: the workbench finishes restoring before the first keypress
+wait_connected "${EDH_PC}" || exit 1
 new_terminal "${EDH_PC}"
 wait_until "a plain shell in the pty host" 30 '[[ $(pty_plain_count) -eq 1 ]]' || true
-sleep 2
+wait_terminal "${EDH_PC}" || true
 type_line "${EDH_PC}" 'echo PLAIN-R12 > /tmp/edh-r12.out'
 wait_stable 3 30 || true
 dump_remote

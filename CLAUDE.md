@@ -159,8 +159,8 @@ and [`../ai-task-master/`](../ai-task-master/CLAUDE.md).
 
 ```bash
 npm install            # postinstall pulls vscode dts (and runs scripts/patch-ssh2.js)
-npm run compile:src    # tsc -b (src only → out/), then compile:test: type-checks
-                       # test/ + vitest.config.ts via tsconfig.test.json (noEmit)
+npm run compile:src    # type-checks src/ (emits to out/), then test/ + vitest.config.mts
+                       # via tsconfig.test.json (noEmit). Not `tsc -b`: that misses a changed dependency
 npm run watch:src      # tsc-watch + dev bundle
 npm run bundle         # webpack production → lib/extension.js
 npm run build          # clean + compile + bundle (what vscode:prepublish runs)
@@ -174,24 +174,26 @@ npm run package        # produce the .vsix
 
 `npm run test:tmux` needs docker with the compose plugin; without it the run is
 skipped locally and **fails in CI**. `bin/setup` installs the dependencies; `bin/check`
-runs compile + lint + unit tests (`bin/check --full` adds the rig). Every `bin/` script
-first checks the environment (`bin/lib/preflight.sh`): it fails fast with "run bin/setup
-first" when `node_modules` is missing, and warns when the Node major is not `.nvmrc`'s
-or the lockfile is newer than the install.
+runs compile, lint and unit tests at once and shows the log of a failing step
+(`bin/check --full` adds the rig and does need docker). Every `bin/` script first checks
+the environment (`bin/lib/preflight.sh`): it fails fast with "run bin/setup first" when
+`node_modules` is missing, and warns when the Node major is not `.nvmrc`'s or the lockfile
+is newer than the install.
 
-**CI gates** (`.github/workflows/`): every PR and push to `main` — Markdown-only changes
-included, since the docs have drift tests — runs build,
-the unit tests under coverage thresholds (`npm run test:coverage`) plus the unit
-tests on Windows and macOS, `lint:package` (fixpack, must leave `package.json`
-unchanged), `npm run lint` (zero warnings, typed rules), commitlint, a `package` job that builds the `.vsix` and checks
-its contents against `.vscodeignore`, and the tmux rig as one job per tmux
-version. A new push to a PR cancels its superseded run; every job has a
-`timeout-minutes`; the PR/main jobs restore the npm cache, the release workflows never
-do. `publish.yml` runs on a `v*` tag only, refuses a tag that is not
-`v` + the `package.json` version, and re-runs build, test and lint before it
-packages and creates the GitHub Release (Open VSX only when the
-`PUBLISH_OPENVSX` variable is `yes`). `npm audit` and zizmor run daily in
-`audit.yml` rather than on PRs.
+**CI gates** (`.github/workflows/`; shared steps in `.github/actions/` and
+`.github/scripts/`): every PR and push to `main`, Markdown-only changes included since the
+docs have drift tests, runs the `check` job: `lint:package` (fixpack, must leave
+`package.json` unchanged), then at once the `.vsix` build with its contents checked against
+`.vscodeignore`, the unit tests under coverage thresholds (`npm run test:coverage`) and
+`npm run lint` (zero warnings, typed rules), then commitlint. The `tmux-rig` job runs once per
+tmux version: the oldest and newest on a PR, all of them on `main`, where `unit-os` also runs
+the unit tests on Windows and macOS. A new push to a PR cancels its superseded run; every
+job has a `timeout-minutes`; the PR/main jobs restore a cached `node_modules` and rig image,
+the release workflows never restore a cache. `publish.yml` runs on a `v*` tag only, refuses a
+tag that is not `v` + the `package.json` version, and passes the same `check.sh` gate before it
+creates the GitHub Release (Open VSX only when the `PUBLISH_OPENVSX` variable is `yes`); it
+is safe to re-run. `npm audit` and zizmor run weekly in `audit.yml` rather than on PRs.
+`edh.yml` runs the real-VSCodium acceptance rows (`test/rig/edh/`) weekly and on demand.
 
 **Unit TDD** is the workflow: write the failing unit test first, then the code to
 pass it. The pure logic (session naming, attach-or-create, slot and reap

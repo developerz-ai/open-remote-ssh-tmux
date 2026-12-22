@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { rcompare, satisfies } from 'semver';
 import { KILL_WORKSPACE_SESSIONS_COMMAND_ID } from '../src/commands';
 import { TMUX_PROFILE_ID, TMUX_PROFILE_TITLE } from '../src/extension';
+import { run } from './support/run';
 
 // Drift guard: package.json's `contributes` is hand-authored and easy to let go
 // stale (settings renamed/typo'd, a command's id changed in one place but not the
@@ -431,7 +432,7 @@ describe('package.json manifest drift guard', () => {
             expect(text).toContain('Neither update target runs automatically during installation');
         });
 
-        it.runIf(supportsMaintenanceTools).each([0, 23])('passes arguments and cooldown through npm to a pinact stub (exit %i, not real pinact)', (exitCode) => {
+        it.runIf(supportsMaintenanceTools).concurrent.each([0, 23])('passes arguments and cooldown through npm to a pinact stub (exit %i, not real pinact)', async (exitCode) => {
             const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'pinact-npm-'));
             try {
                 const binDir = path.join(fixture, 'bin');
@@ -451,15 +452,10 @@ describe('package.json manifest drift guard', () => {
                 ].join('\n'), { mode: 0o755 });
                 const npmCli = process.env.npm_execpath;
                 expect(npmCli, 'run this smoke test through npm test').toBeDefined();
-                const result = spawnSync(process.execPath, [npmCli!, '--silent', '--script-shell=/bin/sh', 'run', 'update:ci', '--', '--help'], {
+                const result = await run(process.execPath, [npmCli!, '--silent', '--script-shell=/bin/sh', 'run', 'update:ci', '--', '--help'], {
                     cwd: fixture,
                     env: { ...process.env, PATH: binDir, PINACT_MIN_AGE: '0', PINACT_TEST_CAPTURE: capture },
-                    encoding: 'utf8',
-                    timeout: 60000,
-                    killSignal: 'SIGKILL',
-                    maxBuffer: 1024 * 1024,
                 });
-                expect(result.error).toBeUndefined();
                 expect(result.status, result.stderr).toBe(exitCode);
                 expect(result.stdout.trim()).toBe('pinact stub, not real pinact');
                 expect(fs.readFileSync(capture, 'utf8')).toBe('7\nrun\n--update\n--help\n');
@@ -468,7 +464,7 @@ describe('package.json manifest drift guard', () => {
             }
         }, 70000);
 
-        it.runIf(supportsMaintenanceTools)('runs update:artifacts help using the installed local executable', () => {
+        it.runIf(supportsMaintenanceTools).concurrent('runs update:artifacts help using the installed local executable', async () => {
             const binDir = path.join(repoRoot, 'node_modules', '.bin');
             const artifact = path.join(binDir, 'artifact');
             const entry = path.join(repoRoot, 'node_modules', '@zokugun', 'artifact', 'bin', 'artifact');
@@ -477,15 +473,10 @@ describe('package.json manifest drift guard', () => {
             fs.accessSync(artifact, fs.constants.X_OK);
             const npmCli = process.env.npm_execpath;
             expect(npmCli, 'run this smoke test through npm test').toBeDefined();
-            const result = spawnSync(process.execPath, [npmCli!, '--silent', '--script-shell=/bin/sh', 'run', 'update:artifacts', '--', '--help'], {
+            const result = await run(process.execPath, [npmCli!, '--silent', '--script-shell=/bin/sh', 'run', 'update:artifacts', '--', '--help'], {
                 cwd: repoRoot,
                 env: { ...process.env, PATH: [binDir, path.dirname(process.execPath)].join(path.delimiter) },
-                encoding: 'utf8',
-                timeout: 60000,
-                killSignal: 'SIGKILL',
-                maxBuffer: 1024 * 1024,
             });
-            expect(result.error).toBeUndefined();
             expect(result.status, result.stderr).toBe(0);
             expect(result.stdout).toMatch(/Usage: artifact update\b/);
             expect(result.stdout).toContain('update the current project using the installed artifacts');
@@ -1107,16 +1098,16 @@ describe('CHANGELOG', () => {
     });
 });
 
-// `tsc -b` only compiles src/ (tsconfig.json excludes test/ and vitest.config.ts so the
+// `tsc -p .` only compiles src/ (tsconfig.json excludes test/ and vitest.config.mts so the
 // emitted out/ stays source-only), and vitest transpiles without type-checking — so a test
 // calling a removed export would stay green forever. tsconfig.test.json + `compile:test`
 // type-check the tests with noEmit, and `compile:src` (what `npm run build` and CI run)
 // chains it. These assertions pin that wiring so dropping any link fails here, not silently.
 describe('test type-check project', () => {
-    /** tsconfig files allow comments/trailing commas (tsconfig.test.json has one in `lib`); strip trailing commas so JSON.parse accepts them. */
+    /** tsconfig files allow comments and trailing commas; strip both so JSON.parse accepts them. */
     function readTsconfig(name: string): JsonObject {
         const raw = fs.readFileSync(path.resolve(repoRoot, name), 'utf8');
-        return JSON.parse(raw.replace(/,(\s*[\]}])/g, '$1')) as JsonObject;
+        return JSON.parse(raw.replace(/^\s*\/\/.*$/gm, '').replace(/,(\s*[\]}])/g, '$1')) as JsonObject;
     }
     const scripts = readPackageJson().scripts as Record<string, string>;
 
@@ -1124,15 +1115,17 @@ describe('test type-check project', () => {
         expect(scripts['compile:test']).toMatch(/\btsc\b.*(-p|--project)\s+tsconfig\.test\.json\b/);
     });
 
-    it('compile:src runs tsc -b and then compile:test', () => {
+    // Not `tsc -b`: it only compares the dates of src/ and out/, so after a dependency bump it
+    // calls the project up to date and never checks src/ against the new types.
+    it('compile:src runs tsc -p . and then compile:test', () => {
         const steps = scripts['compile:src'].split('&&').map(s => s.trim());
-        expect(steps[0]).toBe('tsc -b');
+        expect(steps[0]).toBe('tsc -p .');
         expect(steps).toContain('npm run compile:test');
     });
 
-    it('tsconfig.test.json includes test and vitest.config.ts and emits nothing', () => {
+    it('tsconfig.test.json includes test and vitest.config.mts and emits nothing', () => {
         const cfg = readTsconfig('tsconfig.test.json');
-        expect(cfg.include).toEqual(expect.arrayContaining(['test', 'vitest.config.ts']));
+        expect(cfg.include).toEqual(expect.arrayContaining(['test', 'vitest.config.mts']));
         expect((cfg.compilerOptions as JsonObject).noEmit).toBe(true);
     });
 
@@ -1144,19 +1137,36 @@ describe('test type-check project', () => {
         expect(steps).toContain('npm run compile:src');
     });
 
+    // Build info that outlives out/ makes tsc skip emitting files it believes are there.
+    it.each(['tsconfig.json', 'tsconfig.test.json'])('%s keeps its build info in out/, which `clean` removes', (name) => {
+        const opts = readTsconfig(name).compilerOptions as JsonObject;
+        expect(opts.incremental).toBe(true);
+        expect(opts.tsBuildInfoFile).toMatch(/^\.\/out\//);
+        expect(scripts['clean']).toMatch(/\bout\b/);
+    });
+
+    // The bundle does not type-check (webpack.config.js, transpileOnly): something else has to,
+    // before it, and src/ must stay within what a file-by-file translation gets right.
+    it('type-checks src/ before every bundle', () => {
+        const steps = scripts['build'].split('&&').map(s => s.trim());
+        expect(steps.indexOf('npm run bundle')).toBeGreaterThan(steps.indexOf('npm run compile:src'));
+        expect(scripts['watch:src']).toMatch(/^tsc-watch -p \. --onSuccess 'npm run bundle:dev'$/);
+        expect((readTsconfig('tsconfig.json').compilerOptions as JsonObject).isolatedModules).toBe(true);
+    });
+
     it('the test type-check project does not suppress errors to get green', () => {
         const cfg = readTsconfig('tsconfig.test.json');
         // `@ts-ignore` / `@ts-nocheck` only exist in TypeScript sources — a JSON config
         // cannot carry one, so scanning tsconfig.test.json alone is a guard that can
         // never fail. Scan the repo-owned sources this project type-checks instead:
-        // the test tree plus vitest.config.ts (the downloaded vscode *.d.ts files are
+        // the test tree plus vitest.config.mts (the downloaded vscode *.d.ts files are
         // upstream artifacts, not this repo's code). This file is skipped because the
         // pattern is spelled out here.
         const suppression = /@ts-ignore|@ts-nocheck/;
         const self = path.resolve(__filename);
         const ownedSources = [
             ...collectTsFiles(path.resolve(repoRoot, 'test')),
-            path.resolve(repoRoot, 'vitest.config.ts'),
+            path.resolve(repoRoot, 'vitest.config.mts'),
         ];
         for (const file of ownedSources) {
             if (path.resolve(file) === self) {
@@ -1170,12 +1180,12 @@ describe('test type-check project', () => {
         // trick as skipLibCheck — errors stop being reported rather than getting fixed.
         expect(opts.strict).toBe(true);
         expect(cfg.exclude).not.toEqual(expect.arrayContaining(['test']));
-        expect(cfg.exclude).not.toEqual(expect.arrayContaining(['vitest.config.ts']));
+        expect(cfg.exclude).not.toEqual(expect.arrayContaining(['vitest.config.mts']));
     });
 
-    it('tsconfig.json still keeps test and vitest.config.ts out of the src build', () => {
+    it('tsconfig.json still keeps test and vitest.config.mts out of the src build', () => {
         const cfg = readTsconfig('tsconfig.json');
-        expect(cfg.exclude).toEqual(expect.arrayContaining(['test', 'vitest.config.ts']));
+        expect(cfg.exclude).toEqual(expect.arrayContaining(['test', 'vitest.config.mts']));
         expect((cfg.compilerOptions as JsonObject).rootDir).toBe('./src');
     });
 });

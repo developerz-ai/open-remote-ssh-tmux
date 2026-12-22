@@ -13,7 +13,7 @@ new_terminal "${EDH_PC}"
 wait_sessions_attached 1 || exit 1
 expect "a) probed and logged at risk" \
   'wait_until "lifetime line" 30 "[[ \$(log_count ${EDH_PC} \"${lifetime_line}\") -eq 1 ]]"'
-sleep 2 # stimulus timing: the notification toast renders
+wait_dom "${EDH_PC}" "a notification" .notification-toast || true # the screenshot's subject
 capture "${EDH_PC}" a-warning-shown
 
 resolves=$(resolve_count "${EDH_PC}")
@@ -25,7 +25,7 @@ expect "b) no second probe on the reconnect" '[[ $(log_count "${EDH_PC}" "Termin
 capture "${EDH_PC}" b-after-reconnect
 
 key "${EDH_PC}" ctrl+alt+shift+F8 # Clear All Notifications: the user closes the warning
-sleep 2
+wait_until "the warning closed" 20 'dom_gone "${EDH_PC}" .notification-toast' || exit 1
 reload_window "${EDH_PC}"
 wait_wired "${EDH_PC}" 2 || exit 1
 sleep 10 # the advisory probe runs right after "wired"; give it ample time to (not) happen

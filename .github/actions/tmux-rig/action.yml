@@ -1,0 +1,36 @@
+name: Real-tmux integration tests
+description: The integration suite against one tmux release, over real SSH (test/rig/run.sh).
+
+inputs:
+  tmux:
+    description: The tmux release, one of the versions in test/rig/compose.yml.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Set up the toolchain
+      uses: $/.github/actions/setup
+
+    # The rig image holds a tmux compiled from source and never changes unless these files do.
+    - name: Restore the rig image
+      id: image
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/rig-images
+        key: tmux-rig-${{ runner.arch }}-${{ inputs.tmux }}-${{ hashFiles('test/rig/Dockerfile', 'test/rig/compose.yml', 'test/rig/entrypoint.sh', 'test/rig/sshd_config') }}
+
+    - name: Real-tmux integration tests
+      shell: bash
+      run: npm run test:tmux -- --image-dir "${IMAGE_DIR}" "${TMUX_VERSION}"
+      env:
+        IMAGE_DIR: ${{ runner.temp }}/rig-images
+        TMUX_VERSION: ${{ inputs.tmux }}
+
+    # run.sh saved the image before the first test, so a failing test does not cost it.
+    - name: Save the rig image
+      if: ${{ !cancelled() && steps.image.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/rig-images
+        key: ${{ steps.image.outputs.cache-primary-key }}

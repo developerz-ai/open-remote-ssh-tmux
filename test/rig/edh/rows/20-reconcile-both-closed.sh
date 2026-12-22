@@ -1,4 +1,5 @@
 # edh: machines=2
+# edh: seconds=60
 # Row 20 (v1 matrix) — reconciliation after both machines close. Runs row 19 first (PC with 2
 # terminals, laptop with a fresh third), then: close the laptop, close the PC, reopen the PC.
 # The PC comes back with its own 2 terminals PLUS the laptop's, adopted: still exactly the same
