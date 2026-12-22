@@ -181,7 +181,8 @@ function main() {
 
     const exceptions = parseExceptions(fs.readFileSync(file ?? DEFAULT_EXCEPTIONS, 'utf8'));
     const { failures, warnings, accepted } = evaluate({
-        all: npmAudit(),
+        // Asked for by name: under NODE_ENV=production npm leaves the dev dependencies out.
+        all: npmAudit('--include=dev'),
         production: npmAudit('--omit=dev'),
         exceptions,
         today: new Date().toISOString().slice(0, 10),

@@ -101,7 +101,8 @@ interface Task {
 // Concurrent: nearly all of the time is the real tools', and every case has its own directory.
 describe.runIf(process.platform === 'linux').concurrent('staged tooling', { timeout: 60_000 }, () => {
     const zizmorVersion = '1.33.1';
-    const eslintPattern = '*.{ts,mts,js,mjs}';
+    const eslintPattern = '*.{ts,mts,js,mjs,cjs}';
+    const workflowPattern = '.github/{workflows/*.yml,actions/**/action.yml}';
     const zizmor = `pipx run --spec zizmor==${zizmorVersion} zizmor`;
 
     // First, because it takes longest and only so many cases run at once.
@@ -162,7 +163,7 @@ describe.runIf(process.platform === 'linux').concurrent('staged tooling', { time
             ] as const).map(async ([name, command, valid]) => {
                 const file = `.github/workflows/${name}.yml`;
                 writeFileSync(path.join(directory, file), workflow(command));
-                const result = await runTask('.github/workflows/*.yml', [file], directory, env, 120000);
+                const result = await runTask(workflowPattern, [file], directory, env, 120000);
                 expect(result.files).toEqual([path.join(directory, file)]);
                 expect(result.failed, result.output).toBe(!valid);
                 if (valid) {
@@ -181,13 +182,13 @@ describe.runIf(process.platform === 'linux').concurrent('staged tooling', { time
 
     it('sends root and nested sources, but not unrelated files, to ESLint, as strictly as `npm run lint`', async () => {
         const tasks: Task[] = JSON.parse(await native('console.log(JSON.stringify(tasks));', [
-            'root.ts', 'src/tmux/nested.ts', 'vitest.config.mts', 'webpack.config.js', 'eslint.config.mjs',
+            'root.ts', 'src/tmux/nested.ts', 'vitest.config.mts', 'webpack.config.js', 'eslint.config.mjs', 'scripts/tool.cjs',
             'src/notes.md', 'README.md', '.github/workflows/check.yml',
         ]));
         const eslint = tasks.find(task => task.pattern === eslintPattern);
         expect(eslint?.commands).toBe('eslint --max-warnings 0 --no-warn-ignored');
         expect(eslint?.fileList.map(file => path.relative(root, file.filepath))).toEqual([
-            'root.ts', 'src/tmux/nested.ts', 'vitest.config.mts', 'webpack.config.js', 'eslint.config.mjs',
+            'root.ts', 'src/tmux/nested.ts', 'vitest.config.mts', 'webpack.config.js', 'eslint.config.mjs', 'scripts/tool.cjs',
         ]);
         expect(tasks.find(task => task.pattern === './package.json')?.commands).toEqual(['fixpack']);
     });
@@ -215,13 +216,13 @@ describe.runIf(process.platform === 'linux').concurrent('staged tooling', { time
     // The stubs below are `#!/bin/sh` scripts found on PATH, which Windows cannot execute.
     const posixStubs = process.platform !== 'win32';
 
-    it.runIf(posixStubs).each([0, 17])('appends workflow paths and propagates stubbed pipx status %i', async (status) => {
+    it.runIf(posixStubs).each([0, 17])('appends workflow and shared-action paths and propagates stubbed pipx status %i', async (status) => {
         const directory = mkdtempSync(path.join(tmpdir(), 'staged-workflow-'));
         try {
             const argumentsFile = path.join(directory, 'arguments');
             writeFileSync(path.join(directory, 'pipx'), '#!/bin/sh\nprintf "%s\\n" "$@" > "$ARGUMENTS_FILE"\nexit "$CHECKER_STATUS"\n', { mode: 0o755 });
             const output = await native(`
-const task = tasks.find((task) => task.pattern === '.github/workflows/*.yml');
+const task = tasks.find((task) => task.pattern === ${JSON.stringify(workflowPattern)});
 const { getSpawnedTask } = await internal('getSpawnedTask.js');
 let failed = false;
 try {
@@ -234,7 +235,7 @@ try {
     failed = true;
 }
 console.log(JSON.stringify({ command: task.commands, failed }));
-`, ['.github/workflows/ci-pr.yml', '.github/workflows/ci-main.yml', 'docs/unrelated.yml'], {
+`, ['.github/workflows/ci-pr.yml', '.github/actions/setup/action.yml', '.github/dependabot.yml', 'docs/unrelated.yml'], {
                 PATH: `${directory}${path.delimiter}${process.env.PATH}`,
                 ARGUMENTS_FILE: argumentsFile,
                 CHECKER_STATUS: String(status),
@@ -242,7 +243,7 @@ console.log(JSON.stringify({ command: task.commands, failed }));
             expect(JSON.parse(output)).toEqual({ command: zizmor, failed: status !== 0 });
             expect(readFileSync(argumentsFile, 'utf8').trim().split('\n')).toEqual([
                 'run', '--spec', `zizmor==${zizmorVersion}`, 'zizmor', path.resolve(root, '.github/workflows/ci-pr.yml'),
-                path.resolve(root, '.github/workflows/ci-main.yml'),
+                path.resolve(root, '.github/actions/setup/action.yml'),
             ]);
         } finally {
             rmSync(directory, { recursive: true, force: true });
@@ -286,7 +287,7 @@ console.log(JSON.stringify({ command: task.commands, failed }));
             const file = '.github/workflows/probe.yml';
             writeFileSync(path.join(directory, file),
                 'name: probe\non: issues\npermissions: {}\njobs:\n  probe:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo safe\n');
-            const result = await runTask('.github/workflows/*.yml', [file], directory, { PATH: bin });
+            const result = await runTask(workflowPattern, [file], directory, { PATH: bin });
             expect(result.files).toEqual([path.join(directory, file)]);
             expect(result.failed, result.output).toBe(true);
             expect(result.exitCode, result.output).not.toBe(0);

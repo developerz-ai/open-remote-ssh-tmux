@@ -5,7 +5,8 @@ on:
 
 permissions: {}
 
-# Two previews at once would both compute the same next version.
+# Two previews at once would both compute the same next version. Re-running one that failed
+# finishes it: until its commit has a complete preview it gets the same version again.
 concurrency:
   group: preview
   cancel-in-progress: false

@@ -6,7 +6,8 @@
 # Safe to re-run at any point. A published vsix is never replaced, because users may already
 # have it and builds are not byte-identical: the released file is downloaded over <file.vsix>
 # instead, so that whatever is done with it next (Open VSX) uses the same bytes. What a
-# half-finished release lacks is added. Needs GH_TOKEN, GITHUB_REPOSITORY and GITHUB_SERVER_URL.
+# half-finished release lacks is added, and notes of ours that state another checksum are
+# corrected. Needs GH_TOKEN, GITHUB_REPOSITORY and GITHUB_SERVER_URL.
 set -euo pipefail
 
 tag=$1
@@ -71,6 +72,14 @@ has_asset() {
 }
 is_draft=$(jq .isDraft <<<"${release}")
 
+# Our notes state a checksum, so they follow the vsix; notes someone wrote by hand are left alone.
+notes_are_ours() {
+  jq --exit-status --arg heading "${CHECKSUM_HEADING}" '.body == "" or (.body | contains($heading))' <<<"${release}" >/dev/null
+}
+notes_state_checksum() {
+  jq --exit-status --arg checksum "$(checksum_in "${vsix}.sha256")" '.body | contains($checksum)' <<<"${release}" >/dev/null
+}
+
 if [[ "${is_draft}" == false ]] && has_asset "${asset}"; then
   echo "Release ${tag} already has ${asset}: keeping it"
   gh release download "${tag}" --pattern "${asset}" --output "${vsix}" --clobber
@@ -85,6 +94,12 @@ if [[ "${is_draft}" == false ]] && has_asset "${asset}"; then
     echo "Adding the missing ${asset}.sha256"
     gh release upload "${tag}" "${vsix}.sha256" --clobber
   fi
+  # A run that uploaded its files and then failed to edit the notes left an older checksum there.
+  if notes_are_ours && ! notes_state_checksum; then
+    echo "Correcting the checksum in the notes"
+    write_notes
+    gh release edit "${tag}" --notes-file "${work}/notes.md"
+  fi
   exit
 fi
 
@@ -92,8 +107,7 @@ echo "Completing release ${tag} with this build"
 write_checksum
 gh release upload "${tag}" "${vsix}" "${vsix}.sha256" --clobber
 edits=()
-# Our notes state a checksum, now this build's; notes someone wrote by hand are left alone.
-if jq --exit-status --arg heading "${CHECKSUM_HEADING}" '.body == "" or (.body | contains($heading))' <<<"${release}" >/dev/null; then
+if notes_are_ours; then
   write_notes
   edits+=(--notes-file "${work}/notes.md")
 fi

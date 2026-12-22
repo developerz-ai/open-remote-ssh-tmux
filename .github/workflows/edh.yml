@@ -43,7 +43,7 @@ jobs:
       # A mistyped row fails here, not in every shard ten minutes from now.
       - name: Check the requested rows
         run: |
-          read -r -a rows <<< "${ROWS}"
+          read -r -a rows <<< "${ROWS//[$'\r\n']/ }" # `read` stops at the first newline
           test/rig/edh/run.sh --list "${rows[@]}"
         env:
           ROWS: ${{ inputs.rows }}
@@ -94,7 +94,7 @@ jobs:
       - name: Run the rows
         timeout-minutes: 40
         run: |
-          read -r -a rows <<< "${ROWS}"
+          read -r -a rows <<< "${ROWS//[$'\r\n']/ }" # `read` stops at the first newline
           test/rig/edh/run.sh --shard "${SHARD}" vsix/*.vsix "${rows[@]}"
         env:
           EDH_OUT: ${{ runner.temp }}/edh

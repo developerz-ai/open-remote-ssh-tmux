@@ -29,5 +29,6 @@ step_start unit npm test
 steps_finish
 
 if [[ -n ${rig} ]]; then
-  npm run test:tmux
+  # Docker may have stopped since the preflight, and without it the rig would skip itself.
+  npm run test:tmux -- --require-docker
 fi

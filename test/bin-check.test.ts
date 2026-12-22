@@ -83,7 +83,7 @@ describe.runIf(process.platform !== 'win32')('bin/check', { timeout: 20_000 }, (
         expect(status).toBe(3);
         expect(output).toMatch(new RegExp(`^FAILED +${label} \\(exit 3, \\d+s\\)$`, 'm'));
         expect(output).toContain(`output of ${command}`);
-        expect(calls).not.toContain('run test:tmux');
+        expect(calls.filter(call => call.startsWith('run test:tmux'))).toEqual([]);
     });
 
     it('reports every failing step in one run, and exits with the first one\'s status', async () => {
@@ -139,11 +139,13 @@ describe.runIf(process.platform !== 'win32')('bin/check', { timeout: 20_000 }, (
         await expect.poll(isAlive, { timeout: 5_000 }).toBe(false);
     });
 
-    it('--full runs the rig after the other steps', async () => {
+    // The rig skips itself, exit 0, where docker is missing. Docker can also stop after the
+    // check below, while the other steps run, so the rig is told that skipping is not an option.
+    it('--full runs the rig after the other steps, and does not let it skip itself', async () => {
         const { status, calls } = await run(['--full']);
 
         expect(status).toBe(0);
-        expect(calls[calls.length - 1]).toBe('run test:tmux');
+        expect(calls[calls.length - 1]).toBe('run test:tmux -- --require-docker');
         expect(calls).toHaveLength(4);
     });
 
