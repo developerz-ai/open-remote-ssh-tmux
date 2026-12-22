@@ -29,7 +29,7 @@ export class ForeignTabs {
         if (!isOurSession(session) || this.guests.has(terminal)) {
             return; // the user's own tmux is none of our business
         }
-        const guest = this.lookUp(session);
+        const guest = this.identify(terminal, session);
         this.guests.set(terminal, guest);
         if (await guest === undefined) {
             this.guests.delete(terminal);
@@ -49,6 +49,14 @@ export class ForeignTabs {
             log.trace(`tmux terminal: closed by the user — killing ${target.name} of another folder`);
             await sessions.kill(target);
         }
+    }
+
+    /** Whose `session` is, unless another machine took it over before that could be read: a take-over
+     * evicts the client, so one that is still there afterwards vouches for the owner. */
+    private async identify(terminal: vscode.Terminal, session: string): Promise<EndTarget | undefined> {
+        const target = await this.lookUp(session);
+        const [pid, clients] = await Promise.all([terminal.processId, this.deps.sessions.clientSessions()]);
+        return pid !== undefined && clients?.get(pid) === session ? target : undefined;
     }
 
     private async lookUp(session: string): Promise<EndTarget | undefined> {

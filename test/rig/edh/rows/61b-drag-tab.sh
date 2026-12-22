@@ -29,12 +29,11 @@ to=$(window_id "${EDH_PC}")
 # panel's title bar, and 1348,823 is inside the second one's terminal.
 cx "${EDH_PC}" sh -c "xdotool windowmove ${from} 0 0 windowsize ${from} 800 1000 windowmove ${to} 800 0 windowsize ${to} 800 1000"
 has_tab() { dom_text "${EDH_PC}" .single-terminal-tab | grep -qx ws; }
-# Both windows are there and could be asked (dom.js: 0 or 1), and neither has it.
+# Read together with the windows' titles: the first window has answered, and without that tab.
 no_tab() {
-  local tabs status=0
-  [[ $(window_count "${EDH_PC}") -eq 2 ]] || return 1
-  tabs=$(dom_text "${EDH_PC}" .single-terminal-tab) || status=$?
-  ((status < 2)) && ! grep -qx ws <<<"${tabs}"
+  local seen
+  seen=$(dom_text "${EDH_PC}" '.single-terminal-tab, .command-center .search-label') || return 1
+  grep -q '^ws \[SSH: ' <<<"${seen}" && ! grep -qx ws <<<"${seen}"
 }
 wait_until "the tab to drag" 30 has_tab || exit 1
 sleep 2 # the layout follows the new size

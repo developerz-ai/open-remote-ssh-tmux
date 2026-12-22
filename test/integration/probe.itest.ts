@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { escapeShellArg } from '../../src/common/shellQuote';
 import { listRunningTerminals } from '../../src/tmux/runningTerminals';
+import { SLOT_MAPPING_STATE_KEY } from '../../src/tmux/terminalProvider';
 import { probeTmux } from '../../src/tmux/tmuxBootstrap';
 import { createRemoteExec, wrapWithExitCode } from '../../src/tmux/remoteExec';
 import {
@@ -150,6 +151,8 @@ describeRig('probeTmux restores a deleted server socket (real tmux)', target => 
         const [first, second] = [0, 1].map(slot => sessionName('rig-host', '/home/w8', slot));
         expect((await rig.tmux('new-session', '-d', '-s', first)).code).toBe(0);
         const server = await serverPids();
+        const machine = new MachineState();
+        await machine.update(SLOT_MAPPING_STATE_KEY, { 0: first });
         await rig.ok(`kill -STOP ${server}`);
         await rig.ok('rm -rf "/tmp/tmux-$(id -u)"');
         try {
@@ -157,6 +160,10 @@ describeRig('probeTmux restores a deleted server socket (real tmux)', target => 
             expect(claim.code).toBeUndefined();
             expect(readListSessionsResult(await rig.exec(buildListSessions(RIG_TMUX)))).toBeUndefined();
             expect(await listRunningTerminals(rig.exec, RIG_TMUX)).toBeUndefined();
+            const window = new RigWindow(rig, machine, { hostKey: 'rig-host', workspaceKey: '/home/w8', cwd: '/home/w8' });
+            await window.connect();
+            expect(window.provider.mappedSlots(), 'the window still knows its terminal').toEqual([0]);
+            window.provider.dispose();
             expect(await serverPids()).toBe(server);
         } finally {
             await rig.ok(`kill -CONT ${server}`);

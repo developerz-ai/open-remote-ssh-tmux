@@ -154,7 +154,7 @@ const ERROR_KINDS = [
 const ERROR_TEXTS = [
     /^SSH connection is closed$/,
     /^SSH connection is not available$/,
-    /^(tmux command|tmux probe|the look at what changed|the default terminal profile write|the remote command) did not finish within \d{1,7}ms$/,
+    /^(tmux command|tmux probe|reading the workspace settings|the look at what changed|the default terminal profile write|the remote command) did not finish within \d{1,7}ms$/,
 ];
 
 /** What may be said of an error's text: one of our own messages, else the known code in it. */

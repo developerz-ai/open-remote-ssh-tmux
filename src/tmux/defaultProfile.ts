@@ -94,6 +94,10 @@ export function decideDefaultProfile(inspected: DefaultProfileScopes | undefined
  * before tmux was the default terminal. */
 export const DEFAULT_PROFILE_WRITE_DEADLINE_MS = 15000;
 
+/** How long the look may take before it is given up, and the next attempt gets its turn. Longer than
+ * the wait above: a slow remote answers after it, and the default is then still set. */
+const SETTINGS_LOOK_DEADLINE_MS = 60_000;
+
 /**
  * Sole writer of `terminal.integrated.defaultProfile.<platform>`, one per window. Workspace
  * scope only; see {@link decideDefaultProfile} for the rule. When wiring, makes the tmux profile
@@ -102,7 +106,7 @@ export const DEFAULT_PROFILE_WRITE_DEADLINE_MS = 15000;
  * removes a stale prior write of ours so the default never points at an unregistered profile.
  * Never touches User/Global or the remote's own ~/.tmux.conf.
  *
- * Reconciles run strictly one after another, however long one takes; only its caller stops
+ * Reconciles run strictly one after another, however long a write takes; only its caller stops
  * waiting. A write takes seconds to land, and one decided while another is under way still reads
  * the old value: off and on again in quick succession found our profile "already set", and then
  * the removal landed. Of several waiting only the latest does anything.
@@ -158,7 +162,7 @@ export class DefaultProfileWriter {
                 this.log.trace('Skipping default terminal profile write (remote.SSH.tmux.setDefaultProfile is false)');
                 return;
             }
-            if (await workspaceFileSets(`terminal.integrated.${key}`)) {
+            if (await withDeadline(workspaceFileSets(`terminal.integrated.${key}`), SETTINGS_LOOK_DEADLINE_MS, 'reading the workspace settings')) {
                 return;
             }
         }

@@ -513,6 +513,17 @@ describe('install script templates', () => {
         expect(ps1).toMatch(/RandomNumberGenerator\]::Create\(\)\.GetBytes\(\$TOKEN_BYTES\)\n\s*\$SERVER_CONNECTION_TOKEN = -join \(\$TOKEN_BYTES/);
     });
 
+    // No Windows here to try it on, so what counts is that a host where it fails still connects.
+    it('closes the Windows token file to other users before the token is in it, and installs if it cannot', () => {
+        const block = ps1.slice(ps1.indexOf('$SERVER_CONNECTION_TOKEN = -join'), ps1.indexOf('$SCRIPT_ARGUMENTS='));
+        const steps = ['WriteAllText($SERVER_TOKENFILE, "")', 'icacls $SERVER_TOKENFILE /inheritance:r /grant:r', 'WriteAllLines($SERVER_TOKENFILE, $SERVER_CONNECTION_TOKEN)', '} catch {', '"Warning'];
+        const positions = steps.map(step => block.indexOf(step));
+        expect(positions).not.toContain(-1);
+        expect(positions).toEqual([...positions].sort((a, b) => a - b));
+        expect(block.slice(block.indexOf('} catch {'))).toContain('WriteAllLines($SERVER_TOKENFILE, $SERVER_CONNECTION_TOKEN)');
+        expect(block).not.toMatch(/failInstall|^\s*exit/m);
+    });
+
     it('print the download address nowhere', () => {
         for (const script of [sh, ps1]) {
             const printed = script.split('\n').filter(l => l.includes('$SERVER_DOWNLOAD_URL') && /echo|fail_?install|"Error/i.test(l));

@@ -2,6 +2,7 @@ import { escapeShellArg, loginShellCommand } from '../common/shellQuote';
 import { onTmuxServer, WATCH_STOPPED_MARKER } from './remoteExec';
 import { isOurSession } from './sessionName';
 import { checkedOwner, CLOSED_CLEARED, CLOSED_OPTION, OWNER_OPTION, RUNNING_OPTION } from './sessionOptions';
+import { REACH_SERVER } from './socketRecovery';
 import { classifyTmuxFailure } from './tmuxAnswers';
 import { TMUX_BIN } from './tmuxSyntax';
 
@@ -145,11 +146,15 @@ const HAS_TAG = '__has';
  * never depends on echoing a name back. Joined with `; ` rather than newlines: the whole
  * line travels inside a single-quoted `sh -c` argument, and a csh login shell rejects a
  * newline inside quotes. Parse with {@link parseHasSessions}.
+ *
+ * It starts like the lists do ({@link REACH_SERVER}): "no server" from one that has only lost its
+ * socket would let the window forget terminals that run.
  */
 export function buildHasSessionsCommand(names: readonly string[], tmuxPath = TMUX_BIN): string {
-    return names
-        .map((name, index) => `r=$(${buildHasSession(name, tmuxPath)} 2>&1); printf '${HAS_TAG} %s %s %s\\n' ${index} "$?" "$r"`)
-        .join('; ');
+    return [
+        REACH_SERVER,
+        ...names.map((name, index) => `r=$(${buildHasSession(name, tmuxPath)} 2>&1); printf '${HAS_TAG} %s %s %s\\n' ${index} "$?" "$r"`),
+    ].join('; ');
 }
 
 /** One name's answer from {@link buildHasSessionsCommand}: tmux's exit status (`undefined`

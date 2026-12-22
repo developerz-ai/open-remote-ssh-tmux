@@ -245,7 +245,20 @@ else {
   $TOKEN_BYTES = New-Object byte[] 16
   [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($TOKEN_BYTES)
   $SERVER_CONNECTION_TOKEN = -join ($TOKEN_BYTES | ForEach-Object { $_.ToString("x2") })
-  [System.IO.File]::WriteAllLines($SERVER_TOKENFILE, $SERVER_CONNECTION_TOKEN)
+  # Fork: for this user only, as with the .sh: a custom install path may be open to others. Where
+  # that cannot be done (no ACLs on FAT), the server still has to start, as it always did.
+  try {
+    [System.IO.File]::WriteAllText($SERVER_TOKENFILE, "")
+    icacls $SERVER_TOKENFILE /inheritance:r /grant:r "*$([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value):F" > $null
+    if($LASTEXITCODE -ne 0) {
+      throw "icacls exit code $LASTEXITCODE"
+    }
+    [System.IO.File]::WriteAllLines($SERVER_TOKENFILE, $SERVER_CONNECTION_TOKEN)
+  } catch {
+    "Warning: other users may be able to read $SERVER_TOKENFILE - $($_.ToString())"
+    Remove-Item -Force -ea si $SERVER_TOKENFILE
+    [System.IO.File]::WriteAllLines($SERVER_TOKENFILE, $SERVER_CONNECTION_TOKEN)
+  }
 
   # psQuote (not a bare '…') on the two paths: they are built from
   # $SERVER_DATA_DIR, so a `'` in the configured install path would otherwise

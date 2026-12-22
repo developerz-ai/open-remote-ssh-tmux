@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { CLOSED_TABS_ENTRY, SLOT_MAPPING_STATE_KEY } from '../../src/tmux/slotMapping';
 import {
-    FakeRemote, fakeState, flush, ME, name, optionsOf, OTHER, targetSession, terminalOn, USER_CLOSE, useVirtualTime, wait,
+    FakeRemote, fakeState, flush, isKill, ME, name, optionsOf, OTHER, targetSession, terminalOn, USER_CLOSE, useVirtualTime, wait,
     windowOn,
 } from './providerHarness';
 
@@ -88,6 +88,22 @@ describe('a tab detached, or dragged to another window', () => {
         await wait(SETTLED_MS);
         expect([...remote.sessions.keys()]).toEqual([]);
         expect(provider.mappedSlots()).toEqual([]);
+    });
+
+    it('is this window\'s again also when it comes back while the remote is asked which session it was', async () => {
+        const remote = new FakeRemote();
+        remote.claimAnswer = ''; // did not say what it created
+        const { provider, state, show, newTerminal, moveAway } = windowOn(remote);
+        const tab = await newTerminal();
+        remote.intercept = command => command.includes('list-sessions') ? wait(500) : undefined;
+        moveAway(tab);
+        await wait(100);
+        show(terminalOn(name(0)));
+        await wait(SETTLED_MS);
+
+        expect(remote.commands.filter(isKill)).toEqual([]);
+        expect(provider.mappedSlots()).toEqual([0]);
+        expect(state.get(SLOT_MAPPING_STATE_KEY)).toEqual({ 0: name(0) }); // and no note that it was closed
     });
 
     it('has its session ended when it comes back and is closed while the first close is still followed', async () => {
@@ -184,7 +200,7 @@ describe('the window the tab was dragged to', () => {
         remote.add(name(0), { owner: FIRST_WINDOW, clients: [remote.now] });
         remote.pids.set(42, name(0));
         const { show, close } = windowOn(remote, [], elsewhere);
-        remote.intercept = command => command.includes('list-sessions') ? wait(500) : undefined;
+        remote.intercept = command => command.includes('list-sessions') ? wait(200) : undefined;
         const guest = show(handedOver(42));
         await wait(100);
         expect(remote.commands.at(-1)).toContain('list-sessions');
@@ -204,6 +220,26 @@ describe('the window the tab was dragged to', () => {
         await wait(SETTLED_MS);
 
         expect([...remote.sessions.keys()]).toEqual([name(0)]);
+    });
+
+    it('leaves it alone when another machine takes it over before the remote has said whose it is', async () => {
+        const remote = new FakeRemote();
+        const session = remote.add(name(0), { owner: FIRST_WINDOW, clients: [remote.now] });
+        remote.pids.set(42, name(0));
+        const { show, close } = windowOn(remote, [], elsewhere);
+        remote.intercept = command => command.includes('list-sessions') ? wait(200) : undefined;
+        const guest = show(handedOver(42));
+        await wait(100);
+        remote.pids.delete(42); // its client was evicted, which VS Code is slow to notice
+        Object.assign(session, { owner: OTHER, clients: [remote.now] });
+        await wait(1000);
+
+        close(guest, USER_CLOSE);
+        await wait(3000);
+        remote.detach(name(0)); // the other machine's window closes
+        await wait(SETTLED_MS);
+
+        expect(remote.killed).toEqual([]);
     });
 
     it('leaves it alone when another machine has taken it over since', async () => {

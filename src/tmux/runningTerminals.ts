@@ -112,7 +112,9 @@ export function parseRunningTerminals(stdout: string, context?: FolderContext): 
         const directory = DIRECTORY_RE.exec(line);
         if (directory) {
             const key = `${directory[1]} ${directory[2]}`;
-            directories.set(key, [...directories.get(key) ?? [], directory[3]]);
+            const known = directories.get(key) ?? [];
+            known.push(directory[3]);
+            directories.set(key, known);
         }
         const match = PANE_RE.exec(line);
         if (!match || !isOurSession(match[1])) {

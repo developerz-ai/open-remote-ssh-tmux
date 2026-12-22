@@ -2,6 +2,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { WATCH_STOPPED_MARKER } from '../../src/tmux/remoteExec';
+import { REACH_SERVER } from '../../src/tmux/socketRecovery';
 import {
     buildAttachOrCreateArgv,
     buildCloseWatchCommand,
@@ -123,7 +124,7 @@ describe('buildHasSessionsCommand', () => {
 
     it('probes every name with an exact-match target and tags each answer by index', () => {
         expect(buildHasSessionsCommand([A, B])).toBe(
-            `r=$('tmux' has-session -t ='${A}' 2>&1); printf '__has %s %s %s\\n' 0 "$?" "$r"; `
+            `${REACH_SERVER}; r=$('tmux' has-session -t ='${A}' 2>&1); printf '__has %s %s %s\\n' 0 "$?" "$r"; `
             + `r=$('tmux' has-session -t ='${B}' 2>&1); printf '__has %s %s %s\\n' 1 "$?" "$r"`,
         );
     });

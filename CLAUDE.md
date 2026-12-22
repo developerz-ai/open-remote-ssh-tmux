@@ -62,7 +62,7 @@ explicitly rather than shipping a leaky abstraction.
 
 ## Architecture — one responsibility per module (SRP)
 
-The codebase is roughly 17k lines of TypeScript (`src/`, plus ~0.9k lines of
+The codebase is roughly 17k lines of TypeScript (`src/`, plus ~1.0k lines of
 remote install scripts) and is organised by responsibility. Preserve that; each file below owns exactly one concern.
 
 | File | Single responsibility |
@@ -238,7 +238,9 @@ matrix in
 superseded by the hardening sweep's run
 ([`101-bulletproof-hardening-sweep/09-verify.md`](docs/plans/2026/11/13/101-bulletproof-hardening-sweep/09-verify.md)),
 itself superseded row by row by the bug sweep's
-([`results-2026-11-26.md`](docs/plans/2026/11/26/101-bug-sweep/results-2026-11-26.md));
+([`results-2026-11-26.md`](docs/plans/2026/11/26/101-bug-sweep/results-2026-11-26.md))
+and by v1.6.0's
+([`results-2026-12-22.md`](docs/plans/2026/12/22/101-v1.6.0/results-2026-12-22.md));
 read the newest results file before trusting a row. Re-run the zombie rows (6-9)
 for any change to the tmux terminal layer.
 

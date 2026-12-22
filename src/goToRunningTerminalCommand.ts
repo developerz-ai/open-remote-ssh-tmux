@@ -12,7 +12,7 @@ import { listRunningTerminals } from './tmux/runningTerminals';
 import { canonicalWorkspaceKey } from './tmux/tmuxSession';
 import { tmuxExec } from './tmux/tmuxExec';
 import { readTmuxSettings } from './tmux/tmuxSettings';
-import { currentHostKeys } from './tmux/workspaceIdentity';
+import { currentHostKeys, workspaceIdentities } from './tmux/workspaceIdentity';
 
 /** How long the look at whether a folder still exists may take. */
 const FOLDER_CHECK_DEADLINE_MS = 15000;
@@ -37,7 +37,11 @@ export function runningTerminalsDeps(window: {
         clientId: resolveClientId(vscode.env.machineId, context.workspaceState),
         currentFolder: folder?.authority.startsWith(`${REMOTE_SSH_AUTHORITY}+`) ? canonicalWorkspaceKey(folder.path) : undefined,
         list: async () => listRunningTerminals(tmuxExec(resolver), capability?.path, {
-            hostKeys: await currentHostKeys(authority, logger, resolver.getTarget()),
+            // The layer keeps the names it was wired with, also when a reconnect finds the host
+            // under another address.
+            hostKeys: terminals.layer
+                ? workspaceIdentities(terminals.layer.identity).map(({ hostKey }) => hostKey)
+                : await currentHostKeys(authority, logger, resolver.getTarget()),
             knownFolders: history.getHistory(host),
         }),
         openSessionNames: () => terminals.layer?.openSessions() ?? new Set(),

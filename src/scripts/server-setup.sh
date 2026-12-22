@@ -189,12 +189,19 @@ commit_matches() {
   [[ -z $commit || $commit == "$DISTRO_COMMIT" ]]
 }
 
+server_is_installed() {
+  [[ -f $SERVER_SCRIPT && ! -e $FAILED_MARK ]] && commit_matches "$SERVER_DIR"
+}
+
 # Fork: the file that is missing in the server tree $1, if any: the launcher, or one it starts.
 # A full disk leaves them empty.
 missing_file() {
   local file
   if [[ ! -s "$1/bin/$SERVER_APP_NAME" ]]; then
     echo "bin/$SERVER_APP_NAME"
+    return
+  elif [[ ! -x "$1/bin/$SERVER_APP_NAME" ]]; then
+    echo "executable bin/$SERVER_APP_NAME"
     return
   fi
   grep -oE '\$ROOT/(node|out/[A-Za-z0-9._/-]+\.js)' "$1/bin/$SERVER_APP_NAME" | while read -r file; do
@@ -243,12 +250,14 @@ is_server_process() {
   fi
 }
 
-# Fork: the pid of a running server, for when there is no usable pid file.
+# Fork: the pid of a running server, for when the pid file does not have it. With /proc, only the
+# one that writes the log: the address is read from there, and an older server, whose files were
+# deleted under it, has the same arguments.
 find_server_process() {
   local pid args
   if [[ -r /proc/self/cmdline ]]; then
     for pid in /proc/[0-9]*; do
-      if is_server_process "${pid#/proc/}"; then
+      if is_server_process "${pid#/proc/}" && [[ $pid/fd/1 -ef $SERVER_LOGFILE ]]; then
         echo "${pid#/proc/}"
         return
       fi
@@ -280,13 +289,15 @@ server_is_reusable() {
 # Sets SERVER_PID, to nothing when no server runs.
 find_running_server() {
   SERVER_PID="$(cat -- "$SERVER_PIDFILE" 2>/dev/null)"
-  if [[ $SERVER_PID =~ ^[0-9]+$ ]]; then
-    is_server_process "$SERVER_PID" || SERVER_PID=
-  else
+  if ! [[ $SERVER_PID =~ ^[0-9]+$ ]]; then
     # No pid file, or garbage in it: that must not be trusted to mean "not
     # running" - that false negative would spawn a duplicate server and
     # delete the token file out from under the still-live instance.
     SERVER_PID="$(find_server_process)"
+  elif ! is_server_process "$SERVER_PID"; then
+    # Perhaps a launcher that has left the server in the background. Not looked for with ps: it
+    # may find an older server, and the address in the log is that of the one that is gone.
+    SERVER_PID="$([[ ! -r /proc/self/cmdline ]] || find_server_process)"
   fi
   [[ -n $SERVER_PID ]]
 }
@@ -341,13 +352,16 @@ try_install_lock() {
 # failed every other window. But a lock without a living holder is not waited for any longer
 # than that: up to 1.5.1 the server inherited it, and kept it for its whole life when the
 # installer was killed. The file is then replaced, and with it the lock.
+lock_holder() {
+  head -n 1 -- "$LOCKFILE" 2>/dev/null
+}
+
 lock_holder_lives() {
   local holder
-  holder="$(cat -- "$LOCKFILE" 2>/dev/null)"
+  holder="$(lock_holder)"
   [[ $holder =~ ^[0-9]+$ ]] && kill -0 "$holder" 2>/dev/null
 }
 
-LOCKED=
 while true; do
   finish_if_server_is_up
   if ! exec 9<>"$LOCKFILE"; then
@@ -355,8 +369,14 @@ while true; do
     break
   fi
   if try_install_lock; then
-    echo $$ > "$LOCKFILE"
-    break
+    # The pid goes in through fd 9: when it cannot be read back, the file was replaced (below)
+    # since fd 9 was opened, and the lock on it is worth nothing. A directory has no such doubt.
+    if [[ -n $LOCK_DIR ]]; then
+      echo $$ > "$LOCKFILE"
+      break
+    elif ! echo $$ >&9 || [[ $(lock_holder) == "$$" ]]; then
+      break
+    fi
   fi
 
   if (( SECONDS >= 300 )); then
@@ -369,15 +389,9 @@ while true; do
     if ! lock_holder_lives; then
       echo "Warning: $LOCKFILE is held by no installer, replacing it" >&2
       rm -rf -- "$LOCKFILE" "$LOCKFILE.d"
-      if exec 9<>"$LOCKFILE" && try_install_lock; then
-        echo $$ > "$LOCKFILE"
-        LOCKED=yes
-      fi
     fi
     rmdir -- "$LOCKFILE.stale"
-    if [[ -n $LOCKED ]]; then
-      break
-    fi
+    continue
   fi
   if (( SECONDS < 10 )); then
     sleep 0.2 || sleep 1
@@ -392,7 +406,7 @@ if [[ ! -e $SERVER_DIR && -d $OLD_DIR ]]; then
 fi
 
 # Check if server script is already installed
-if [[ ! -f "$SERVER_SCRIPT" || -e $FAILED_MARK ]] || ! commit_matches "$SERVER_DIR"; then
+if ! server_is_installed; then
   case "$PLATFORM" in
     darwin | linux | alpine | freebsd )
       ;;
@@ -454,13 +468,16 @@ if [[ ! -f "$SERVER_SCRIPT" || -e $FAILED_MARK ]] || ! commit_matches "$SERVER_D
     fail_install 1 "the downloaded server is not the one for commit $DISTRO_COMMIT, which this client needs (see remote.SSH.serverDownloadUrlTemplate and remote.SSH.serverValidation)"
   fi
 
-  # The old tree is set aside, and only deleted when the new one is in its place.
-  rm -rf -- "$OLD_DIR"
-  if ! MOVE_ERROR="$({ [[ ! -e $SERVER_DIR ]] || mv -- "$SERVER_DIR" "$OLD_DIR"; } 2>&1 && mv -- "$STAGING_DIR/server" "$SERVER_DIR" 2>&1)"; then
-    [[ -e $SERVER_DIR || ! -e $OLD_DIR ]] || mv -- "$OLD_DIR" "$SERVER_DIR"
-    fail_install 1 "moving the server to $SERVER_DIR: $MOVE_ERROR"
+  # Where the lock file cannot be opened, another installer may have finished first.
+  if ! server_is_installed; then
+    # The old tree is set aside, and only deleted when the new one is in its place.
+    rm -rf -- "$OLD_DIR"
+    if ! MOVE_ERROR="$({ [[ ! -e $SERVER_DIR ]] || mv -- "$SERVER_DIR" "$OLD_DIR"; } 2>&1 && mv -- "$STAGING_DIR/server" "$SERVER_DIR" 2>&1)"; then
+      [[ -e $SERVER_DIR || ! -e $OLD_DIR ]] || mv -- "$OLD_DIR" "$SERVER_DIR"
+      fail_install 1 "moving the server to $SERVER_DIR: $MOVE_ERROR"
+    fi
+    SERVER_REPLACED=yes
   fi
-  SERVER_REPLACED=yes
   rm -rf -- "$OLD_DIR" "$STAGING_DIR"
   STAGING_DIR=
 else
@@ -560,7 +577,7 @@ while true; do
 done
 
 # Fork: the launcher has left the server in the background: that is the one to look for.
-if [[ -z $SERVER_ALIVE ]]; then
+if ! is_server_process "$SERVER_PID"; then
   find_server_process > "$SERVER_PIDFILE"
 fi
 

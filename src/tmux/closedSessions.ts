@@ -183,8 +183,11 @@ export class ClosedSessions {
         if (pursuit.created === undefined) {
             const remote = await sessions.read();
             const session = remote?.find(candidate => candidate.slot === slot);
+            if (remote === undefined || !this.isCurrent(slot, pursuit)) {
+                return 'unconfirmed'; // or its tab came back meanwhile: nothing to note, nothing to kill
+            }
             if (session?.owner !== 'me') {
-                return remote === undefined ? 'unconfirmed' : 'settled';
+                return 'settled';
             }
             // No other session of ours can have the name: this window holds the slot.
             pursuit.created = session.created;

@@ -37,6 +37,22 @@ const DAEMON_LAUNCHER = `#!/usr/bin/env sh
 "$(dirname "$(readlink -f "$0")")/server" "$@" &
 exit 0
 `;
+/** One that does so when the server listens. */
+const LINGERING_LAUNCHER = DAEMON_LAUNCHER.replace('exit 0', 'sleep 3');
+
+/** The lock is replaced, and the new one taken for 3 seconds, while the first window to try for
+ * it already has the old file open. */
+const SWAPPING_FLOCK = `#!/bin/sh
+case "$(readlink /proc/self/fd/9)" in */swapped/*)
+  if mkdir "$HOME/orst-server/swapped" 2>/dev/null; then
+    lock="$HOME/orst install/swapped/.server_install.lock"
+    rm "$lock"
+    setsid sh -c 'exec 8<>"$0"; /usr/bin/flock 8; echo $$ > "$0"; sleep 3; echo released >> "$1"' "$lock" "$HOME/orst-server/swapped/log" >/dev/null 2>&1 </dev/null 9>&- &
+    sleep 0.5
+  fi ;;
+esac
+exec /usr/bin/flock "$@"
+`;
 
 // The last segment of the URL picks what it delivers. It takes its time, so that installers
 // started together do overlap.
@@ -44,10 +60,11 @@ const FAKE_WGET = `#!/bin/sh
 while [ $# -gt 0 ]; do case "$1" in -O) out=$2; shift ;; esac; url=$1; shift; done
 sleep 1
 echo "$out" >> "$HOME/orst-server/downloads"
+case "$out" in */swapped/*) echo download >> "$HOME/orst-server/swapped/log" ;; esac
 case "$url" in
   */good) cat "$HOME/orst-server/good.tgz" > "$out" ;;
-  */daemon) cat "$HOME/orst-server/daemon.tgz" > "$out" ;;
-  */incomplete) cat "$HOME/orst-server/incomplete.tgz" > "$out" ;;
+  */slow) sleep 5; cat "$HOME/orst-server/good.tgz" > "$out" ;;
+  */daemon | */lingering | */incomplete | */locked) cat "$HOME/orst-server/\${url##*/}.tgz" > "$out" ;;
   */truncated) head -c 5000 "$HOME/orst-server/good.tgz" > "$out" ;;
   */page) echo '<!DOCTYPE html><title>Log in</title>' > "$out" ;;
   *) echo "wget: server returned error: HTTP/1.1 404 Not Found" >&2; exit 1 ;;
@@ -72,9 +89,12 @@ tar -czf good.tgz ./src/bin/fake-server ./src/node ./src/product.json ./src/out/
 # "./src" is two components, and the installer strips one.
 mkdir r && tar -xzf good.tgz -C r --strip-components 2 && tar -czf good.tgz -C r ./bin/fake-server ./node ./product.json ./out/main.js
 tar -czf incomplete.tgz -C r ./bin/fake-server ./node ./product.json
+chmod -x r/bin/fake-server; tar -czf locked.tgz -C r .; chmod +x r/bin/fake-server
 mv r/bin/fake-server r/bin/server
 echo ${encoded(DAEMON_LAUNCHER)} | base64 -d > r/bin/fake-server; chmod +x r/bin/fake-server
 tar -czf daemon.tgz -C r .
+echo ${encoded(LINGERING_LAUNCHER)} | base64 -d > r/bin/fake-server
+tar -czf lingering.tgz -C r .
 `;
 
 const CLEAN = `
@@ -145,6 +165,7 @@ describeRig('server install', (target: RigTarget) => {
         ['page', /it is a web page/],
         ['missing', /404 Not Found/],
         ['incomplete', /no out\/main\.js/],
+        ['locked', /no executable bin\/fake-server/],
     ])('keeps nothing of a %s download, says why, and installs on the next connect', async (what, reason) => {
         const failure = await connect('u-bash', `bad-${what}`, what).catch((err: Error) => err);
 
@@ -190,11 +211,30 @@ describeRig('server install', (target: RigTarget) => {
         expect(await serverCount('u-bash', 'leaked')).toBe('1');
     }, 90_000);
 
-    it.concurrent('waits for the address of a server whose launcher has exited, and finds that server again', async () => {
-        const first = await connect('u-zsh', 'daemon', 'daemon');
-        const again = await connect('u-zsh', 'daemon', 'daemon');
+    it.concurrent.each(['daemon', 'lingering'])('waits for the address of a server that a launcher (%s) leaves in the background, and finds it again', async (what) => {
+        const rig = sessions.get('u-zsh')!;
+        const first = await connect('u-zsh', what, what);
+        await rig.waitUntil('the launcher to exit', async () => await serverCount('u-zsh', what) === '0');
+        const again = await connect('u-zsh', what, what);
 
         expect(again).toMatchObject({ listeningOn: first.listeningOn, connectionToken: first.connectionToken });
+    });
+
+    it.concurrent('does not take a lock on a file that has been replaced for the lock', async () => {
+        await sessions.get('u-dash')!.ok(`echo ${encoded(SWAPPING_FLOCK)} | base64 -d > "$HOME/bin/flock"; chmod +x "$HOME/bin/flock"`);
+
+        await expect(connect('u-dash', 'swapped')).resolves.toMatchObject({ exitCode: 0 });
+
+        expect(await sessions.get('u-dash')!.ok('cat "$HOME/orst-server/swapped/log"')).toBe('released\ndownload');
+    });
+
+    it.concurrent('uses what another window has installed meanwhile, on a host where the lock cannot be opened', async () => {
+        await sessions.get('u-zsh')!.ok('mkdir -p "$HOME/orst install/nolock" && cd "$HOME/orst install/nolock" && : > .server_install.lock && chmod 000 .server_install.lock');
+
+        const [first, second] = await Promise.all([connect('u-zsh', 'nolock'), connect('u-zsh', 'nolock', 'slow')]);
+
+        expect(second).toMatchObject({ listeningOn: first.listeningOn, connectionToken: first.connectionToken });
+        expect(await sessions.get('u-zsh')!.ok(`ls -A "$HOME/orst install/nolock/bin"`)).toBe(COMMIT);
     });
 
     it.concurrent('installs again what an interrupted 1.5.1 left half-extracted, once it has failed to start', async () => {
@@ -216,6 +256,11 @@ describeRig('server install', (target: RigTarget) => {
 
         const second = await connect('u-dash', 'deleted');
         expect(second.listeningOn).not.toBe(first.listeningOn);
+
+        // The first one still runs, with the same arguments, but the address in the log is not its own.
+        await sessions.get('u-dash')!.ok(`kill -KILL "$(cat "$HOME/orst install/deleted/.${COMMIT}.pid")"`);
+        const third = await connect('u-dash', 'deleted');
+        expect([first.listeningOn, second.listeningOn]).not.toContain(third.listeningOn);
     });
 
     it.concurrent('replaces an installed server of another commit, and never leaves the host without one', async () => {

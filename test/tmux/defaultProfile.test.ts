@@ -384,6 +384,20 @@ describe('DefaultProfileWriter: applies the decision to Workspace scope only', (
             expect(updateCalls).toHaveLength(1);
         });
 
+        it('an answer that never comes does not keep a reconnect from setting the default', async () => {
+            vi.useFakeTimers();
+            remoteFsControl.before = () => new Promise(() => { /* half-dead link */ });
+            const writer = new DefaultProfileWriter(noopLog, () => 'linux');
+            void writer.reconcile(true);
+            await vi.advanceTimersByTimeAsync(DEFAULT_PROFILE_WRITE_DEADLINE_MS);
+            remoteFsControl.before = undefined;
+
+            void writer.retryMissed();
+            await vi.advanceTimersByTimeAsync(120_000);
+
+            expect(updateCalls).toEqual([{ id: DEFAULT_PROFILE_ID, value: TMUX_PROFILE_TITLE, target: ConfigurationTarget.Workspace }]);
+        });
+
         it('a late answer does not call off the retry of a newer attempt that failed', async () => {
             vi.useFakeTimers();
             const answers = [

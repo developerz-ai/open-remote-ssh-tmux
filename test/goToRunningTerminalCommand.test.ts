@@ -103,6 +103,17 @@ describe('runningTerminalsDeps: with a folder open', () => {
         expect(deps.openSessionNames()).toEqual(new Set(['code-0123456789-0']));
         expect(await deps.goTo('code-0123456789-0')).toBe('shown');
     });
+
+    // The address may have changed under an open window: it goes on under the name it has.
+    it('looks for terminals under the names the layer gives them', async () => {
+        openFolder(AUTHORITY, '/w');
+        const read = vi.spyOn(runningTerminals, 'listRunningTerminals').mockResolvedValue({ terminals: [] });
+        const { deps } = harness({ layer: fakeLayer({ hostKey: 'me@10.0.0.5:22', workspaceKey: '/w', cwd: '/w', legacy: [{ hostKey: 'box', workspaceKey: '/w' }] }) });
+
+        await deps.list();
+
+        expect(read).toHaveBeenCalledWith(expect.anything(), '/opt/tmux', expect.objectContaining({ hostKeys: ['me@10.0.0.5:22', 'box'] }));
+    });
 });
 
 describe('runningTerminalsDeps: whether this host has any', () => {

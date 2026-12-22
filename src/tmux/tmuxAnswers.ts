@@ -11,7 +11,7 @@ export type TmuxTargetVerdict = 'present' | 'absent' | 'unreachable' | 'incompat
  * nothing to find — and `Connection refused` a dead server's stale socket. Any other
  * `error connecting` (e.g. `Permission denied`) is a reachability problem, not absence, whatever
  * the path in it reads like. */
-const ABSENT_RE = /can't find session|session not found|^no server running|^error connecting to .*\((?:No such file or directory|Connection refused)\)$/m;
+const ABSENT_RE = /^(?:can't find session|session not found|no server running|error connecting to .*\((?:No such file or directory|Connection refused)\)$)/m;
 
 /** A client/server protocol skew (the tmux binary was upgraded under a running server). */
 const INCOMPATIBLE_RE = /protocol version mismatch/;
