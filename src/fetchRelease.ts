@@ -3,7 +3,9 @@ import * as semver from 'semver';
 import { ServerVersion } from './serverConfig';
 
 type githubReleasesData = {
-    name: string;
+    // Fork: Github leaves the title of a release null when its author gave none.
+    name: string | null;
+    tag_name: string;
 };
 
 export type IRelease = {
@@ -33,6 +35,12 @@ export function splitRelease(release: string): IRelease {
     return {version: `${major}.${minor}.${patchFused}`, build: buildFused ?? ''};
 }
 
+/**
+ * Fork: what was found this session, per question asked. A reconnect then neither waits for
+ * Github nor depends on it, and does not spend one of the 60 requests an hour it allows.
+ */
+export const foundReleases = new Map<string, IRelease>();
+
 export async function fetchRelease(serverDownloadUrlTemplate: string, version: string, build: string, objective: ServerVersion, logger: Log): Promise<IRelease> {
     // Just match the given version/build
     if (objective === 'match') {
@@ -49,6 +57,12 @@ export async function fetchRelease(serverDownloadUrlTemplate: string, version: s
         logger.info('Cannot parse remote.SSH.serverDownloadUrlTemplate as an absolute URL');
         return {version, build};
     }
+    const cacheKey = JSON.stringify([serverDownloadUrlTemplate, version, build, objective]);
+    const known = foundReleases.get(cacheKey);
+    if (known) {
+        return known;
+    }
+
     const hostname = downloadUrl.hostname;
     if (hostname !== 'github.com') {
         logger.info('Can only fetch releases on github repositories');
@@ -82,7 +96,7 @@ export async function fetchRelease(serverDownloadUrlTemplate: string, version: s
         });
 
         if (!response.ok) {
-            if (response.status === 403) {
+            if (response.status === 403 || response.status === 429) {
                 logger.info(`Github API rate limit exceeded while fetching releases from ${apiUrl}`);
             } else {
                 logger.info(`Failed to fetch releases from ${apiUrl}: ${response.status} ${response.statusText}`);
@@ -98,7 +112,7 @@ export async function fetchRelease(serverDownloadUrlTemplate: string, version: s
         // leading zeros (e.g. build "03593"), silently dropping otherwise
         // legit releases. Validate/sort the version and build separately.
         const releases = data
-            .map(releaseInfo => splitRelease(releaseInfo.name))
+            .map(releaseInfo => splitRelease(releaseInfo.name || releaseInfo.tag_name))
             .filter(r => semver.valid(r.version))
             .sort((a, b) => {
                 const versionCompare = semver.rcompare(a.version, b.version);
@@ -130,7 +144,7 @@ export async function fetchRelease(serverDownloadUrlTemplate: string, version: s
 
         // Add error message to help debugging
         if (!found) {
-            logger.info(`Cannot find the ${objective} release from the list of existing releases: ${releases}`);
+            logger.info(`Cannot find the ${objective} release from the list of existing releases: ${releases.map(r => `${r.version}-${r.build}`).join(', ')}`);
         }
 
     } catch (error) {
@@ -139,6 +153,7 @@ export async function fetchRelease(serverDownloadUrlTemplate: string, version: s
 
     if (found) {
         logger.info(`Found release for "${objective}": ${found.version}-${found.build}`);
+        foundReleases.set(cacheKey, found);
         return found;
     }
 

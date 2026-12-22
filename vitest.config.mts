@@ -19,7 +19,7 @@ export default defineConfig({
     },
     test: {
         // `npm run test:coverage` (unit project only). Every `src/` file is reported so
-        // untested upstream code shows up as such; only the fork's own modules are gated.
+        // untested code shows up as such, and every directory is gated.
         coverage: {
             provider: 'v8',
             include: ['src/**/*.ts'],
@@ -28,9 +28,11 @@ export default defineConfig({
             // A ratchet: each is the measured baseline rounded down. Raise them as tests
             // land; never lower one to make a change pass.
             thresholds: {
-                'src/tmux/**': { statements: 96, branches: 94, functions: 94, lines: 97 },
-                'src/clipboard/**': { statements: 34, branches: 33, functions: 39, lines: 35 },
-                'src/common/**': { statements: 92, branches: 76, functions: 93, lines: 92 },
+                'src/tmux/**': { statements: 98, branches: 97, functions: 96, lines: 98 },
+                'src/clipboard/**': { statements: 100, branches: 95, functions: 98, lines: 100 },
+                'src/common/**': { statements: 99, branches: 97, functions: 100, lines: 99 },
+                'src/ssh/**': { statements: 95, branches: 91, functions: 95, lines: 95 },
+                'src/*.ts': { statements: 95, branches: 91, functions: 90, lines: 96 },
             },
         },
         projects: [

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { SessionReaper } from '../../src/tmux/sessionReaper';
 import type { RemoteExec } from '../../src/tmux/remoteExec';
-import { buildAttachOrCreateArgv, buildListSessions, parseListSessions, sessionName } from '../../src/tmux/tmuxSession';
+import { buildAttachOrCreateArgv, buildKillSessions, buildListSessions, parseKillSessions, parseListSessions, sessionName } from '../../src/tmux/tmuxSession';
 import { describeRig, RIG_TMUX, RigSession, WORKERS } from './rig';
 
 // `SessionReaper` against a real server holding every kind of session it can meet. Its
@@ -60,6 +60,60 @@ describeRig('SessionReaper (real tmux)', target => {
             ['dev', 'main', 'dead-but-foreign', LIVE_DETACHED, ATTACHED, SIBLING].sort(),
         );
         expect(await rig.clientCount(ATTACHED)).toBe(1);
+    });
+
+    // Real tmux, one real race and one real configuration, both of which used to end live work.
+    it('a dead window beside a live one does not make the session a corpse', async () => {
+        const name = sessionName(HOST, WS, 7);
+        expect((await rig.tmux('new-session', '-d', '-s', name)).code).toBe(0);
+        expect((await rig.tmux('set-option', '-g', 'remain-on-exit', 'on')).code).toBe(0); // the user's config
+        expect((await rig.tmux('new-window', '-t', `=${name}:`, 'exit 0')).code).toBe(0); // a program's own window
+        await rig.waitUntil('the second window to die', async () =>
+            (await rig.tmux('display-message', '-p', '-t', `=${name}:`, '#{pane_dead}')).stdout.trim() === '1');
+        const reaper = new SessionReaper({ exec: rig.exec, now: () => 0, log: silentLog, minAgeSeconds: 0 });
+
+        await reaper.reap();
+
+        expect(await rig.sessionNames()).toContain(name);
+        expect(await rig.sessionNames()).not.toContain(CORPSE);
+    });
+
+    it('a session somebody attaches to between the list and the kill is spared; one that vanished is no error', async () => {
+        const vanished = sessionName(HOST, WS, 8);
+        expect((await rig.tmux('new-session', '-d', '-s', vanished)).code).toBe(0);
+        const racing: RemoteExec = async command => {
+            const result = await rig.exec(command);
+            if (command.includes('list-sessions')) {
+                await rig.spawnHeldClient(RIG_TMUX, ['attach-session', '-t', `=${LIVE_DETACHED}`]);
+                await rig.waitUntil('the other machine', async () => (await rig.clientCount(LIVE_DETACHED)) === 1);
+                await rig.tmux('kill-session', '-t', `=${vanished}`);
+            }
+            return { ...result, stdout: result.stdout.replace(/^__now (\d+)$/m, (_line, now: string) => `__now ${Number(now) + 15 * 86400}`) };
+        };
+        const reaper = new SessionReaper({ exec: racing, now: () => 0, log: silentLog, orphanMaxAgeDays: 14 });
+
+        // Listed as detached and old: LIVE_DETACHED, SIBLING, the vanished one, and a corpse.
+        expect(await reaper.reap()).toEqual({ killed: 3, orphansKept: 1, orphansTotal: 3 });
+        expect((await rig.sessionNames()).sort()).toEqual(['dev', 'main', 'dead-but-foreign', ATTACHED, LIVE_DETACHED].sort());
+    });
+
+    it('a kill can be limited to what its caller still owns, and to the very sessions it means', async () => {
+        const [mine, theirs] = ['0123abcd-89ef4567', '99999999-88888888'];
+        for (const [name, owner] of [[LIVE_DETACHED, mine], [ATTACHED, mine], [SIBLING, theirs]]) {
+            expect((await rig.tmux('set-option', '-t', `=${name}:`, '@orst_owner', owner)).code).toBe(0);
+        }
+        const names = [LIVE_DETACHED, ATTACHED, SIBLING, CORPSE, sessionName(HOST, WS, 9)];
+        const listed = new Map(parseListSessions((await rig.exec(buildListSessions())).stdout).map(session => [session.name, session.createdEpoch]));
+        const kill = async (opts: Parameters<typeof buildKillSessions>[1], age = 0) => {
+            const targets = names.map(name => ({ name, created: (listed.get(name) ?? 1) - age }));
+            return parseKillSessions((await rig.exec(buildKillSessions(targets, opts))).stdout, names.length);
+        };
+
+        // A newer session by each of these names is not the one that was meant.
+        expect(await kill({}, 1)).toEqual(['spared', 'spared', 'spared', 'spared', 'gone']);
+        expect(await kill({ onlyOwner: mine, spareAttached: true })).toEqual(['gone', 'spared', 'spared', 'spared', 'gone']);
+        expect(await kill({ onlyOwner: mine })).toEqual(['gone', 'gone', 'spared', 'spared', 'gone']);
+        expect((await rig.sessionNames()).sort()).toEqual(['dev', 'main', 'dead-but-foreign', SIBLING, CORPSE].sort());
     });
 
     it('reap() inside the grace window kills nothing', async () => {

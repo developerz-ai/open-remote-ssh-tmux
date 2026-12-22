@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fetchRelease, splitRelease } from '../src/fetchRelease';
+import { fetchRelease, foundReleases, splitRelease } from '../src/fetchRelease';
 import Log from '../src/common/logger';
 
 // splitRelease normalizes every VSCodium release-name scheme into a common
@@ -48,6 +48,41 @@ describe('fetchRelease', () => {
 
     afterEach(() => {
         vi.unstubAllGlobals();
+        foundReleases.clear();
+    });
+
+    it('answers a repeated question without the network, so a reconnect does not depend on Github', async () => {
+        const fetchMock = mockFetchOnce({ ok: true, json: () => Promise.resolve(githubReleases(['1.112.02593'])) });
+        const first = await fetchRelease(template, '1.0.0', '0', 'latest', logger);
+        fetchMock.mockRejectedValue(new TypeError('fetch failed'));
+
+        expect(await fetchRelease(template, '1.0.0', '0', 'latest', logger)).toEqual(first);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+
+        await fetchRelease(template, '1.0.0', '0', '1.111.0', logger);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+        ['a rate limit', { ok: false, status: 429 }],
+        ['a server error', { ok: false, status: 500 }],
+        ['a body that is not JSON', { ok: true, json: () => Promise.reject(new SyntaxError('Unexpected token <')) }],
+        ['a JSON body that is not a list', { ok: true, json: () => Promise.resolve({ message: 'Not Found' }) }],
+    ])('falls back to the local version on %s, and asks again next time', async (_name, response) => {
+        const fetchMock = mockFetchOnce(response);
+
+        expect(await fetchRelease(template, '1.96.4', '25026', 'latest', logger)).toEqual({ version: '1.96.4', build: '25026' });
+        await fetchRelease(template, '1.96.4', '25026', 'latest', logger);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('reads the tag of a release without a title instead of giving up on the whole list', async () => {
+        mockFetchOnce({
+            ok: true,
+            json: () => Promise.resolve([{ name: null, tag_name: '1.113.04567' }, { name: '1.112.02593', tag_name: '1.112.02593' }]),
+        });
+
+        expect(await fetchRelease(template, '1.0.0', '0', 'latest', logger)).toEqual({ version: '1.113.0', build: '4567' });
     });
 
     it('falls back to the local version when the template is not an absolute URL', async () => {

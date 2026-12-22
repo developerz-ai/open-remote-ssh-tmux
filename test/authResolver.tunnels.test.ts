@@ -1,5 +1,6 @@
 import * as net from 'net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SocksClient } from 'socks';
 import type * as vscode from 'vscode';
 import Log from '../src/common/logger';
 import { DeadlineError } from '../src/common/deadline';
@@ -55,6 +56,31 @@ describe('RemoteSSHResolver forwarding server', () => {
             expect(socksLines[0]).toMatch(/^\[Info/);
             expect(socksLines[0]).toContain('127.0.0.1:4321');
             expect(lines(log).some(l => l.startsWith('[Error') || l.includes('    at '))).toBe(false);
+        } finally {
+            tunnel.dispose();
+        }
+    });
+
+    // VS Code gives up on a connection and resets it while the SOCKS handshake still waits on
+    // a slow link. Nobody listened for that 'error' yet, and an uncaught one ends the host.
+    it('survives a client that resets during the SOCKS handshake, and drops the remote end', async () => {
+        const log = new Log('test');
+        const { tunnel, server } = await forwardingServer(log);
+        const remote = new net.Socket();
+        let handshake: (info: { socket: net.Socket }) => void = () => { /* set below */ };
+        const createConnection = vi.spyOn(SocksClient, 'createConnection')
+            .mockReturnValue(new Promise((done) => { handshake = done as typeof handshake; }) as ReturnType<typeof SocksClient.createConnection>);
+        try {
+            const accepted = new Promise<net.Socket>((done) => server.once('connection', done));
+            const client = net.connect(tunnel.localPort, '127.0.0.1').on('error', () => undefined);
+            const socket = await accepted;
+            await vi.waitFor(() => expect(createConnection).toHaveBeenCalled());
+
+            expect(() => socket.destroy(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }))).not.toThrow();
+            await new Promise((done) => client.on('close', done));
+            handshake({ socket: remote });
+
+            await vi.waitFor(() => expect(remote.destroyed).toBe(true));
         } finally {
             tunnel.dispose();
         }

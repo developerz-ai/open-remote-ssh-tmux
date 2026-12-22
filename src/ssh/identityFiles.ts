@@ -4,7 +4,7 @@ import * as path from 'path';
 import * as crypto from 'crypto';
 import * as ssh2 from 'ssh2';
 import type { ParsedKey } from 'ssh2';
-import { untildify, exists as fileExists } from '../common/files';
+import { untildify } from '../common/files';
 import Log from '../common/logger';
 import { withDeadline } from '../common/deadline';
 
@@ -49,20 +49,74 @@ export function isPassphraseRequired(parseResult: unknown): boolean {
     return parseResult instanceof Error && /^Encrypted .* detected, but no passphrase given$/.test(parseResult.message);
 }
 
+/** Fork: OpenSSH's fingerprint of a public key blob, without its `SHA256:` prefix. */
+function fingerprintOf(publicKey: Buffer): string {
+    return crypto.createHash('sha256').update(publicKey).digest('base64');
+}
+
+/**
+ * Fork: the content of `<keyPath>.pub`, or `undefined` when there is none we can use. Port of
+ * upstream #268: an empty `.pub`, or one that holds something else (a PGP key of the same
+ * name), dropped the identity, though the private key next to it was fine.
+ */
+async function readPublicKeyFile(keyPath: string): Promise<Buffer | undefined> {
+    try {
+        const contents = await fs.promises.readFile(`${keyPath}.pub`);
+        return ssh2.utils.parseKey(contents) instanceof Error ? undefined : contents;
+    } catch {
+        return undefined;
+    }
+}
+
+/**
+ * Fork: the fingerprint of an OpenSSH private key whose passphrase we do not have. The file
+ * carries its public key unencrypted (openssh-portable PROTOCOL.key): "openssh-key-v1\0",
+ * strings ciphername, kdfname and kdfoptions, uint32 number of keys, string public key.
+ */
+function encryptedKeyFingerprint(contents: Buffer): string | undefined {
+    const armoured = /-----BEGIN OPENSSH PRIVATE KEY-----([\w+/=\s]+)-----END OPENSSH PRIVATE KEY-----/.exec(contents.toString('latin1'));
+    const blob = Buffer.from(armoured?.[1] ?? '', 'base64');
+    let offset = 'openssh-key-v1\0'.length;
+    const readString = (): Buffer | undefined => {
+        if (blob.length < offset + 4) {
+            return undefined;
+        }
+        const end = offset + 4 + blob.readUInt32BE(offset);
+        const value = blob.subarray(offset + 4, end);
+        offset = end;
+        return end <= blob.length ? value : undefined;
+    };
+    if (!readString() || !readString() || !readString()) {
+        return undefined;
+    }
+    offset += 4;
+    const publicKey = readString();
+    return publicKey && fingerprintOf(publicKey);
+}
+
 // From https://github.com/openssh/openssh-portable/blob/acb2059febaddd71ee06c2ebf63dcf211d9ab9f2/sshconnect2.c#L1689-L1690
 export async function gatherIdentityFiles(identityFiles: string[], sshAgentSock: string | undefined, identitiesOnly: boolean, logger: Log, agentDeadlineMs: number = AGENT_LOOKUP_DEADLINE_MS) {
-    identityFiles = identityFiles.map(untildify).map(i => i.replace(/\.pub$/, ''));
-    if (identityFiles.length === 0) {
+    const configured = identityFiles.length > 0;
+    // Fork: `none` is no file, and not the defaults either. A file named twice is one identity:
+    // each offer counts against the server's MaxAuthTries.
+    identityFiles = [...new Set(identityFiles.filter(i => i.toLowerCase() !== 'none').map(untildify).map(i => i.replace(/\.pub$/, '')))];
+    if (!configured) {
         identityFiles.push(...DEFAULT_IDENTITY_FILES);
     }
 
     const identityFileContentsResult = await Promise.allSettled(identityFiles.map(async keyPath => {
-        const usingPublicKey = await fileExists(keyPath + '.pub');
-        const contents = await fs.promises.readFile(usingPublicKey ? keyPath + '.pub' : keyPath);
-        return { contents, usingPublicKey };
+        // Fork: see readPublicKeyFile().
+        const publicKey = await readPublicKeyFile(keyPath);
+        return { contents: publicKey ?? await fs.promises.readFile(keyPath), usingPublicKey: !!publicKey };
     }));
+    // Fork: fingerprints of the encrypted keys below, to find them in the agent.
+    const encryptedFingerprints = new Map<SSHKey, string | undefined>();
     const fileKeys: SSHKey[] = identityFileContentsResult.map((result, i) => {
         if (result.status === 'rejected') {
+            // Fork: the defaults are only candidates; a file the config names should be there.
+            if (configured) {
+                logger.info(`Skipping identity file ${identityFiles[i]}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);
+            }
             return undefined;
         }
 
@@ -75,10 +129,12 @@ export async function gatherIdentityFiles(identityFiles: string[], sshAgentSock:
             // fingerprint yet) instead of silently dropping the identity, so the
             // SSH auth handler gets a chance to prompt for the passphrase.
             if (!usingPublicKey && isPassphraseRequired(parsedResult)) {
-                return {
+                const encryptedKey: SSHKey = {
                     filename: identityFiles[i],
                     isPrivate: true
                 };
+                encryptedFingerprints.set(encryptedKey, encryptedKeyFingerprint(contents));
+                return encryptedKey;
             }
 
             logger.error(`Error while parsing SSH public key ${identityFiles[i]}:`, parsedResult);
@@ -86,7 +142,7 @@ export async function gatherIdentityFiles(identityFiles: string[], sshAgentSock:
         }
 
         const parsedKey = Array.isArray(parsedResult) ? parsedResult[0] : parsedResult;
-        const fingerprint = crypto.createHash('sha256').update(parsedKey.getPublicSSH()).digest('base64');
+        const fingerprint = fingerprintOf(parsedKey.getPublicSSH());
 
         return {
             filename: identityFiles[i],
@@ -120,7 +176,7 @@ export async function gatherIdentityFiles(identityFiles: string[], sshAgentSock:
     }
 
     const sshAgentKeys: SSHKey[] = sshAgentParsedKeys.map(parsedKey => {
-        const fingerprint = crypto.createHash('sha256').update(parsedKey.getPublicSSH()).digest('base64');
+        const fingerprint = fingerprintOf(parsedKey.getPublicSSH());
         return {
             filename: parsedKey.comment,
             parsedKey,
@@ -132,6 +188,13 @@ export async function gatherIdentityFiles(identityFiles: string[], sshAgentSock:
     const agentKeys: SSHKey[] = [];
     const preferredIdentityKeys: SSHKey[] = [];
     for (const agentKey of sshAgentKeys) {
+        // Fork: an encrypted key the agent holds needs no passphrase.
+        const encryptedIdx = fileKeys.findIndex(k => encryptedFingerprints.get(k) === agentKey.fingerprint);
+        if (encryptedIdx >= 0) {
+            const [{ filename }] = fileKeys.splice(encryptedIdx, 1);
+            preferredIdentityKeys.push({ ...agentKey, filename });
+            continue;
+        }
         const foundIdx = fileKeys.findIndex(k => agentKey.parsedKey && k.parsedKey && agentKey.parsedKey.type === k.parsedKey.type && agentKey.fingerprint === k.fingerprint);
         if (foundIdx >= 0) {
             preferredIdentityKeys.push({ ...fileKeys[foundIdx], agentSupport: true });

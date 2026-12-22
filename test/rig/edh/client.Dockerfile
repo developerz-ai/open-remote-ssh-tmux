@@ -9,7 +9,7 @@ FROM ${DEBIAN_IMAGE}
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     ca-certificates curl fonts-dejavu-core imagemagick iproute2 openssh-client procps \
-    x11-utils xauth xdotool xvfb zip \
+    x11-utils xauth xclip xdotool xvfb zip \
     libasound2 libatk-bridge2.0-0 libatk1.0-0 libcups2 libdrm2 libgbm1 libgtk-3-0 \
     libnss3 libsecret-1-0 libx11-xcb1 libxcomposite1 libxdamage1 libxkbfile1 libxrandr2 \
     libxss1 libxshmfence1 \
@@ -39,6 +39,12 @@ RUN cd /opt/edh/edh-probe-src \
   && cd /tmp/vsix && zip -qr /opt/edh/edh-probe-0.0.1.vsix . \
   && rm -rf /tmp/vsix
 COPY client/dom.js /opt/edh/dom.js
+# The previous release, for the rows that upgrade from it (62, 65b).
+ARG RELEASED_VERSION
+ARG RELEASED_SHA256
+RUN test -n "${RELEASED_VERSION}" && test -n "${RELEASED_SHA256}" \
+  && curl -fsSL -o /opt/edh/released.vsix "https://github.com/developerz-ai/open-remote-ssh-tmux/releases/download/v${RELEASED_VERSION}/open-remote-ssh-tmux-${RELEASED_VERSION}.vsix" \
+  && echo "${RELEASED_SHA256}  /opt/edh/released.vsix" | sha256sum -c -
 COPY client/entrypoint.sh /usr/local/sbin/edh-client
 RUN chmod 0755 /usr/local/sbin/edh-client
 ENTRYPOINT ["/usr/local/sbin/edh-client"]

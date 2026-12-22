@@ -4,6 +4,7 @@ One file per release in [`docs/changelog/`](docs/changelog/), newest first. Rele
 1.0.0 are upstream [open-remote-ssh](https://github.com/jeanp413/open-remote-ssh)'s, from
 before the fork.
 
+- [1.6.0](docs/changelog/1.6.0.md) — **Go to Running Terminal**, a while-you-were-away notice, and running work that could be lost no longer is
 - [1.5.1](docs/changelog/1.5.1.md) — fix: restoring several remotes at once — a deleted tmux socket no longer orphans live terminals; a first connect retries a cold network
 - [1.5.0](docs/changelog/1.5.0.md) — Bug sweep: eight adversarial reviewers, fixes test-first, proven on real tmux 2.6 to 3.8 and in real VSCodium
 - [1.4.2](docs/changelog/1.4.2.md) — fix: the first New Terminal on a first connect over a real-latency link could still be a plain shell

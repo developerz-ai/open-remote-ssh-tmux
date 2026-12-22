@@ -82,8 +82,8 @@ In rough priority (each a `/planx` candidate):
 1. **Agent permissions** — `.claude/settings.json` allowing the read-only and
    test commands agents run on every turn.
 2. **CodeGraph index** — `codegraph init` so agents do structural lookups.
-3. **Deferred features** — session-manager tree view, Claude Code first-class
-   attach, mosh-over-tmux — see [`roadmap.md`](roadmap.md) for why each waits.
+3. **Deferred features** — terminals tree view, local server download,
+   mosh-over-tmux — see [`roadmap.md`](roadmap.md) for why each waits.
 
 Reference the gold-standards docs when doing any of these — don't reinvent the
 conventions.

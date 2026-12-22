@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest';
-import { hostKeyRejectionNotice } from '../src/authResolver';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { describe, expect, it, onTestFinished } from 'vitest';
+import Log from '../src/common/logger';
+import { hostKeyAlgorithms, hostKeyRejectionNotice, HostKeyVerifier } from '../src/hostKeyVerifier';
 
 // `buildHostVerifier` refuses a bad host key by handing ssh2 `callback(false)` —
 // correct but silent, so the user just sees an opaque "Could not establish
@@ -61,5 +65,26 @@ describe('hostKeyRejectionNotice', () => {
     it('gives mismatch and revoked genuinely different wording', () => {
         expect(hostKeyRejectionNotice('revoked', 'example.com')!.message)
             .not.toBe(hostKeyRejectionNotice('mismatch', 'example.com')!.message);
+    });
+});
+
+// The verifier accepts a key recorded without its port, so the server must be asked for that one:
+// it would present its ed25519 key, which is on file nowhere.
+describe('preferredHostKeyAlgorithms', () => {
+    const preferred = (content: string, port: number, HostKeyAlias?: string) => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hostkeys-'));
+        onTestFinished(() => fs.rmSync(dir, { recursive: true }));
+        const file = path.join(dir, 'known_hosts');
+        fs.writeFileSync(file, content);
+        return new HostKeyVerifier(new Log('test')).preferredHostKeyAlgorithms('box', port, { UserKnownHostsFile: file, GlobalKnownHostsFile: 'none', HostKeyAlias });
+    };
+
+    it('asks for the types on file without the port, unless there are some with it', async () => {
+        expect(await preferred('box ssh-rsa QQ==\n', 2222)).toEqual(hostKeyAlgorithms(['ssh-rsa']));
+        expect(await preferred('box ssh-rsa QQ==\n[box]:2222 ssh-ed25519 QQ==\n', 2222)).toEqual(hostKeyAlgorithms(['ssh-ed25519']));
+    });
+
+    it('does not under a HostKeyAlias', async () => {
+        expect(await preferred('box ssh-rsa QQ==\n', 2222, 'other')).toEqual({});
     });
 });

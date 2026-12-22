@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import SSHConfiguration from './ssh/sshConfig';
 import SSHDestination from './ssh/sshDestination';
+import { errorText } from './common/errorText';
 import { hostAddress } from './hostPresentation';
 import { rootHostList } from './hostTreeView';
 import type { RemoteLocationHistory } from './remoteLocationHistory';
@@ -24,10 +25,19 @@ export interface ConnectPickSources {
     readonly hosts: readonly string[];
     /** `user@hostname:port` a host resolves to, for its description. */
     address(host: string): string;
+    /** Drop a host from {@link recent}, for one that was renamed or no longer exists. */
+    forget(host: string): Promise<void>;
+    /** Why the SSH config could not be read, when it could not. */
+    readonly configError?: string;
 }
 
 export const ADD_HOST_LABEL = 'Add New SSH Host...';
 export const CONFIGURE_HOSTS_LABEL = 'Configure SSH Hosts...';
+
+/** Bound on `described hosts x listed hosts`. Resolving one host walks the whole config (about
+ * 12 us per entry), so this keeps opening the pick near 0.25 s whatever the config's size:
+ * every host is described up to 141 of them, the first 40 of 500, the first 10 of 2000. */
+const MAX_RESOLVE_WORK = 20_000;
 
 function separator(label: string): ConnectPickItem {
     return { label, kind: vscode.QuickPickItemKind.Separator };
@@ -38,15 +48,21 @@ function separator(label: string): ConnectPickItem {
  * remaining hosts, then "Add New SSH Host..." and "Configure SSH Hosts...".
  */
 export function buildConnectItems(sources: ConnectPickSources): ConnectPickItem[] {
-    const hostItem = (host: string): ConnectPickItem => {
-        const address = sources.address(host);
-        return { label: host, description: address !== host ? address : undefined, action: { kind: 'connect', destination: host } };
-    };
     const recent = [...new Set(sources.recent)];
     const others = sources.hosts.filter(host => !recent.includes(host));
+    const listed = recent.length + others.length;
+    const described = new Set([...recent, ...others].slice(0, Math.floor(MAX_RESOLVE_WORK / Math.max(1, listed))));
+    const hostItem = (host: string): ConnectPickItem => {
+        const address = described.has(host) ? sources.address(host) : host;
+        return { label: host, description: address !== host ? address : undefined, action: { kind: 'connect', destination: host } };
+    };
+    const recentItem = (host: string): ConnectPickItem => ({
+        ...hostItem(host),
+        buttons: [{ iconPath: new vscode.ThemeIcon('close'), tooltip: 'Remove from recently connected' }],
+    });
     const items: ConnectPickItem[] = [];
     if (recent.length > 0) {
-        items.push(separator('recently connected'), ...recent.map(hostItem));
+        items.push(separator('recently connected'), ...recent.map(recentItem));
         if (others.length > 0) {
             items.push(separator('other hosts'));
         }
@@ -55,7 +71,11 @@ export function buildConnectItems(sources: ConnectPickSources): ConnectPickItem[
     items.push(
         separator(''),
         { label: ADD_HOST_LABEL, action: { kind: 'add' } },
-        { label: CONFIGURE_HOSTS_LABEL, action: { kind: 'configure' } },
+        {
+            label: CONFIGURE_HOSTS_LABEL,
+            detail: sources.configError && `Cannot read the SSH config: ${sources.configError}`,
+            action: { kind: 'configure' },
+        },
     );
     return items;
 }
@@ -64,7 +84,8 @@ export function buildConnectItems(sources: ConnectPickSources): ConnectPickItem[
  * so an unlisted `[user@]host[:port]` connects, as the old input box allowed. */
 export function typedItem(value: string, items: readonly ConnectPickItem[]): ConnectPickItem | undefined {
     const destination = value.trim();
-    if (!destination || !SSHDestination.parse(destination).hostname) {
+    const { hostname } = SSHDestination.parse(destination);
+    if (!hostname || /\s/.test(hostname)) { // no host name has a space: `ssh box` is a command
         return undefined;
     }
     if (items.some(item => item.action?.kind === 'connect' && item.action.destination === destination)) {
@@ -91,21 +112,32 @@ export async function pickConnectDestination(
     loadSources: () => Promise<ConnectPickSources>,
     actions: { add(): Promise<void>; configure(): Promise<void> },
 ): Promise<string | undefined> {
-    const items = buildConnectItems(await loadSources());
+    let sources = await loadSources();
+    let items = buildConnectItems(sources);
     const pick = vscode.window.createQuickPick<ConnectPickItem>();
     pick.title = 'Connect to Host';
     pick.placeholder = 'Select a host or enter [user@]hostname[:port]';
     pick.matchOnDescription = true;
     pick.items = items;
 
+    const showItems = (value: string): void => {
+        // After the hosts, before add/configure: typing a prefix of a host keeps
+        // that host the active entry instead of connecting to the half-typed name.
+        const typed = typedItem(value, items);
+        const footerStart = items.findIndex(item => item.action?.kind === 'add') - 1;
+        pick.items = typed ? [...items.slice(0, footerStart), typed, ...items.slice(footerStart)] : items;
+    };
+
     const action = await new Promise<ConnectAction | undefined>(resolve => {
         const listeners = [
-            pick.onDidChangeValue(value => {
-                // After the hosts, before add/configure: typing a prefix of a host keeps
-                // that host the active entry instead of connecting to the half-typed name.
-                const typed = typedItem(value, items);
-                const footerStart = items.findIndex(item => item.action?.kind === 'add') - 1;
-                pick.items = typed ? [...items.slice(0, footerStart), typed, ...items.slice(footerStart)] : items;
+            pick.onDidChangeValue(showItems),
+            // Only recent hosts carry a button, and "remove" is its one meaning.
+            pick.onDidTriggerItemButton(({ item }) => {
+                void sources.forget(item.label).catch((err: unknown) =>
+                    vscode.window.showErrorMessage(`Could not remove "${item.label}" from the recent hosts: ${errorText(err)}`));
+                sources = { ...sources, recent: sources.recent.filter(host => host !== item.label) };
+                items = buildConnectItems(sources);
+                showItems(pick.value);
             }),
             pick.onDidAccept(() => {
                 resolve(acceptedAction(pick.selectedItems[0], pick.value));
@@ -130,10 +162,20 @@ export async function pickConnectDestination(
 
 /** The pick's sources for this profile: recent destinations, configured + remembered hosts. */
 export async function loadConnectPickSources(recentHosts: RecentHosts, locationHistory: RemoteLocationHistory): Promise<ConnectPickSources> {
-    const config = await SSHConfiguration.loadFromFS();
+    // An unreadable or malformed config must not take the pick down with it: a recent or typed
+    // host is still worth offering, and "Configure SSH Hosts..." is the way to fix the file.
+    let config: SSHConfiguration | undefined;
+    let configError: string | undefined;
+    try {
+        config = await SSHConfiguration.loadFromFS();
+    } catch (err) {
+        configError = errorText(err);
+    }
     return {
         recent: recentHosts.list(),
-        hosts: rootHostList(config.getAllConfiguredHosts(), locationHistory.getHosts()),
-        address: host => hostAddress(host, config.getHostConfiguration(SSHDestination.parse(host).hostname)),
+        hosts: rootHostList(config?.getAllConfiguredHosts() ?? [], locationHistory.getHosts()),
+        address: host => hostAddress(host, config?.getDisplayConfiguration(SSHDestination.parse(host).hostname) ?? {}),
+        forget: host => recentHosts.remove(host),
+        configError,
     };
 }

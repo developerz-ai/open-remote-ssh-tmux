@@ -2,7 +2,7 @@
 	"name": "open-remote-ssh-tmux",
 	"displayName": "Open Remote - SSH (tmux)",
 	"description": "Remote development over SSH with tmux-backed persistent terminals that survive disconnects and follow you between machines.",
-	"version": "1.5.1",
+	"version": "1.6.0",
 	"publisher": "developerz-ai",
 	"license": "MIT",
 	"repository": {
@@ -89,6 +89,8 @@
 		"onCommand:openremotessh.openEmptyWindowInCurrentWindow",
 		"onCommand:openremotessh.openConfigFile",
 		"onCommand:openremotessh.showLog",
+		"onCommand:openremotessh.copyDiagnostics",
+		"onCommand:openremotessh.goToRunningTerminal",
 		"onCommand:openremotessh.tmux.killWorkspaceSessions",
 		"onResolveRemoteAuthority:ssh-remote",
 		"onTerminalProfile:tmux",
@@ -249,6 +251,12 @@
 						"Never take over terminals from another machine."
 					]
 				},
+				"remote.SSH.tmux.awayNotice": {
+					"type": "boolean",
+					"markdownDescription": "When you reconnect, say once if a program finished or went quiet while you were away.",
+					"scope": "application",
+					"default": true
+				},
 				"remote.SSH.tmux.reapOnConnect": {
 					"type": "boolean",
 					"description": "Automatically clean up empty and dead tmux sessions when connecting to a remote.",
@@ -305,6 +313,16 @@
 			{
 				"command": "openremotessh.showLog",
 				"title": "Show Log",
+				"category": "Remote-SSH"
+			},
+			{
+				"command": "openremotessh.copyDiagnostics",
+				"title": "Copy Diagnostics",
+				"category": "Remote-SSH"
+			},
+			{
+				"command": "openremotessh.goToRunningTerminal",
+				"title": "Go to Running Terminal...",
 				"category": "Remote-SSH"
 			},
 			{
@@ -406,6 +424,11 @@
 					"group": "remote_20_ssh_1general@5"
 				},
 				{
+					"command": "openremotessh.goToRunningTerminal",
+					"when": "remoteName == ssh-remote && remoteConnectionState == connected",
+					"group": "remote_20_ssh_1general@6"
+				},
+				{
 					"command": "openremotessh.openEmptyWindow",
 					"when": "remoteConnectionState == disconnected",
 					"group": "remote_20_ssh_3local@1"
@@ -468,6 +491,14 @@
 				{
 					"command": "openremotessh.explorer.deleteFolderHistoryItem",
 					"when": "false"
+				},
+				{
+					"command": "openremotessh.goToRunningTerminal",
+					"when": "remoteName == ssh-remote"
+				},
+				{
+					"command": "openremotessh.pasteImage",
+					"when": "remoteName == ssh-remote"
 				}
 			],
 			"view/title": [
@@ -545,7 +576,7 @@
 				"command": "openremotessh.pasteImage",
 				"key": "ctrl+alt+v",
 				"mac": "cmd+alt+v",
-				"when": "terminalFocus"
+				"when": "terminalFocus && remoteName == ssh-remote"
 			}
 		]
 	},

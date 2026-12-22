@@ -27,6 +27,22 @@ const READ_TIMEOUT_MS = 30_000;
  * a few hundred KB; this is a guard against a clipboard holding something else entirely. */
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 
+/** Thrown by a reader whose image exceeds {@link MAX_IMAGE_BYTES}. Unlike every other reader
+ * failure it is not "no image": the image exists, so the fallback chain stops and the user is
+ * told why nothing was pasted. */
+export class ImageTooLargeError extends Error {
+    constructor(readonly bytes?: number) {
+        super(bytes === undefined
+            ? `clipboard image exceeds ${MAX_IMAGE_BYTES} bytes`
+            : `clipboard image is ${bytes} bytes, over the ${MAX_IMAGE_BYTES} byte limit`);
+        this.name = 'ImageTooLargeError';
+    }
+}
+
+/** The panel on screen, if any. A second paste while it waits would open another one, and the
+ * two would take the focus from each other, without which neither can read the clipboard. */
+let openPanel: vscode.WebviewPanel | undefined;
+
 /** The narrow logger slice this module uses. */
 interface WebviewLog {
     trace(message: string): void;
@@ -35,14 +51,20 @@ interface WebviewLog {
 /**
  * Read an image from the local clipboard through a webview. Resolves `undefined` when the
  * clipboard holds no image, the user dismissed the panel, or the read timed out — all of
- * which are "no image", never an error the caller has to handle.
+ * which are "no image", never an error the caller has to handle. Rejects only with an
+ * {@link ImageTooLargeError}.
  *
  * The panel takes focus: `navigator.clipboard.read()` rejects on an unfocused document, and
  * the manual paste fallback obviously needs the keystroke. Focus is handed back to
  * `restoreFocus` afterwards so the user is left where they started.
  */
 export function readClipboardImageViaWebview(log: WebviewLog, restoreFocus?: vscode.Terminal): Promise<Uint8Array | undefined> {
-    return new Promise<Uint8Array | undefined>(resolve => {
+    if (openPanel) {
+        log.trace('clipboard webview: already waiting for an image');
+        openPanel.reveal();
+        return Promise.resolve(undefined);
+    }
+    return new Promise<Uint8Array | undefined>((resolve, reject) => {
         const panel = vscode.window.createWebviewPanel(
             'openremotessh.clipboardImage',
             'Paste image',
@@ -52,33 +74,44 @@ export function readClipboardImageViaWebview(log: WebviewLog, restoreFocus?: vsc
             { enableScripts: true, retainContextWhenHidden: false, localResourceRoots: [] },
         );
 
+        openPanel = panel;
+
         let settled = false;
-        const finish = (bytes: Uint8Array | undefined, why: string): void => {
+        const finish = (outcome: Uint8Array | ImageTooLargeError | undefined, why: string): void => {
             if (settled) {
                 return;
             }
             settled = true;
+            openPanel = undefined;
             clearTimeout(timer);
             log.trace(`clipboard webview: ${why}`);
             panel.dispose();
             // Put the caret back in the terminal the paste was aimed at, so the fallback
             // path does not leave the user in a disposed editor group.
             restoreFocus?.show(false);
-            resolve(bytes);
+            if (outcome instanceof ImageTooLargeError) {
+                reject(outcome);
+            } else {
+                resolve(outcome);
+            }
         };
 
         const timer = setTimeout(() => finish(undefined, 'timed out waiting for the clipboard'), READ_TIMEOUT_MS);
 
         panel.onDidDispose(() => finish(undefined, 'dismissed'));
 
-        panel.webview.onDidReceiveMessage((message: { type?: string; base64?: string }) => {
+        panel.webview.onDidReceiveMessage((message: { type?: unknown; base64?: unknown } | undefined) => {
+            if (message?.type === 'too-large') {
+                finish(new ImageTooLargeError(), 'the image is too large');
+                return;
+            }
             if (message?.type !== 'image' || typeof message.base64 !== 'string') {
-                finish(undefined, `no image (${message?.type ?? 'unknown'})`);
+                finish(undefined, `no image (${String(message?.type)})`);
                 return;
             }
             const bytes = Buffer.from(message.base64, 'base64');
-            if (bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_BYTES) {
-                finish(undefined, `rejected image of ${bytes.byteLength} bytes`);
+            if (bytes.byteLength > MAX_IMAGE_BYTES) {
+                finish(new ImageTooLargeError(bytes.byteLength), 'the image is too large');
                 return;
             }
             finish(new Uint8Array(bytes), `read ${bytes.byteLength} bytes`);
@@ -106,9 +139,10 @@ export function newNonce(): string {
  */
 export function buildWebviewHtml(nonce: string): string {
     return `<!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
 <meta charset="UTF-8">
+<title>Paste image</title>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'">
 <style nonce="${nonce}">
   body { display:flex; align-items:center; justify-content:center; height:100vh; margin:0;
@@ -118,8 +152,8 @@ export function buildWebviewHtml(nonce: string): string {
 </style>
 </head>
 <body>
-  <div id="zone" tabindex="0">
-    <div id="msg">Reading clipboard…</div>
+  <div id="zone" tabindex="0" role="group" aria-labelledby="msg">
+    <div id="msg" role="status">Reading clipboard…</div>
   </div>
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
@@ -133,7 +167,16 @@ export function buildWebviewHtml(nonce: string): string {
     vscode.postMessage({ type: type, base64: base64 });
   }
 
+  // An image can come with an SVG twin, or a BMP, that nothing on the other end reads.
+  function imageType(types) {
+    return ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].find(type => types.includes(type));
+  }
+
   function sendBlob(blob) {
+    if (blob.size > ${MAX_IMAGE_BYTES}) {
+      send('too-large');
+      return;
+    }
     const reader = new FileReader();
     // readAsDataURL gives "data:<mime>;base64,<payload>" — take everything after the comma.
     reader.onload = () => send('image', String(reader.result).split(',')[1]);
@@ -144,12 +187,11 @@ export function buildWebviewHtml(nonce: string): string {
   async function auto() {
     try {
       for (const item of await navigator.clipboard.read()) {
-        for (const type of item.types) {
-          if (type.startsWith('image/')) {
-            msg.textContent = 'Got it';
-            sendBlob(await item.getType(type));
-            return;
-          }
+        const type = imageType(item.types);
+        if (type) {
+          msg.textContent = 'Got it';
+          sendBlob(await item.getType(type));
+          return;
         }
       }
       send('none');
@@ -160,12 +202,13 @@ export function buildWebviewHtml(nonce: string): string {
   }
 
   function manual() {
-    msg.innerHTML = 'Press <b>Ctrl+V</b> (<b>Cmd+V</b> on macOS) to paste your image';
+    msg.innerHTML = 'Press <b>Ctrl+V</b> (<b>Cmd+V</b> on macOS) to paste your image, or <b>Esc</b> to cancel';
     zone.focus();
     document.addEventListener('paste', e => {
-      const items = (e.clipboardData && e.clipboardData.items) || [];
+      const items = Array.from((e.clipboardData && e.clipboardData.items) || []);
+      const wanted = imageType(items.map(item => item.type));
       for (const item of items) {
-        if (item.type.startsWith('image/')) {
+        if (wanted && item.type === wanted) {
           e.preventDefault();
           // getAsFile() is specified to return null when the item is not a file, and it
           // does so in practice for some synthetic clipboard payloads. Passing that null on

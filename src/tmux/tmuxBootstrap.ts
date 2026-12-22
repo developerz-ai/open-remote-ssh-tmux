@@ -13,6 +13,9 @@
 // See docs/plans/2026/07/24/101-v1-tmux-release/03-remote-bootstrap.md.
 
 import { withDeadline } from '../common/deadline';
+import { parseExitCode, wrapWithExitCode, type TmuxServer } from './remoteExec';
+import { RESTORE_SOCKET, SOCKET_RECOVERED_MARKER } from './socketRecovery';
+import { ownedSessionPattern } from './tmuxSession';
 
 /** The single remote-exec capability the probe needs. Matches the shape of
  * `SSHConnection#exec` (whose extra optional params are compatible), but named as
@@ -20,13 +23,13 @@ import { withDeadline } from '../common/deadline';
 export type TmuxExec = (command: string) => Promise<{ stdout: string; stderr: string }>;
 
 /** Why tmux terminals are unavailable, when they are. Absent when available.
- * `unreachable` is the one transient reason: the probe could not be asked (channel error
+ * `unreachable` is the one transient reason: the probe got no answer (channel error, cut short,
  * or {@link PROBE_DEADLINE_MS} passed). Nothing is cached — the resolver probes again on
  * the next resolve, and the wiring retries then (`idempotentResolveHandler`). */
 export type TmuxUnavailableReason = 'windows' | 'not-installed' | 'too-old' | 'unreachable';
 
 /** The capability decision for one remote. */
-export interface TmuxCapability {
+export interface TmuxCapability extends TmuxServer {
     /** True iff a usable tmux is present (≥ floor, or an exotic build we won't punish). */
     readonly available: boolean;
     /** Reported tmux version token (e.g. `3.2a`) when a numeric version was parsed. */
@@ -37,6 +40,16 @@ export interface TmuxCapability {
      * possibly non-login shell — nix / `~/.local/bin` installs aren't on the default
      * PATH, so a bare `tmux` would fail there. */
     readonly path?: string;
+    /** `TMUX_TMPDIR` for this connection's commands (`onTmuxServer`) AND terminals (their
+     * environment); absent for the default server. It is the value our commands run with, which
+     * a terminal does not see by itself: VS Code gives it the environment of an interactive
+     * login shell. Unless terminals are found running elsewhere, see {@link otherServer}. */
+    readonly tmpdir?: string;
+    /** This user has terminals of ours on a second tmux server. Older versions started them
+     * there when `TMUX_TMPDIR` was set in the login profile only. `followed`: this connection
+     * works on that server ({@link tmpdir} names it). `ignored`: it was not clear which server
+     * to use, so it is the default one. Worth one log line either way. */
+    readonly otherServer?: 'followed' | 'ignored';
     /** Why tmux is unavailable. Absent when `available` is true. */
     readonly reason?: TmuxUnavailableReason;
     /** Present when the probe found this user's tmux server cut off from its deleted socket
@@ -44,48 +57,60 @@ export interface TmuxCapability {
     readonly socketRecovered?: true;
 }
 
-/** Printed by the probe when it restored a lost server socket. */
-const SOCKET_RECOVERED_MARKER = 'orst-socket-recovered';
+/** Prefix of the line carrying {@link TmuxCapability.tmpdir}. */
+const TMPDIR_MARKER = 'orst-tmpdir ';
 
-/** Restore the socket of a tmux server that lost it, before anything else asks tmux.
- * A server whose socket file (or its whole `tmux-<uid>` directory) was deleted keeps every
- * session alive but unreachable: `tmux ls` then says "no server", the reconcile prunes the
- * window's sessions as dead and the next terminal starts a SECOND server — the user's live
- * terminals orphaned, which reads exactly like "it killed them" (seen on a real host).
- * tmux's documented recovery is SIGUSR1: the server recreates its socket.
+/** Where tmux is installed without being on the PATH of a non-login ssh command: per-user
+ * installs first, then Homebrew (Linux and macOS), nix, snap, MacPorts and pkgsrc. */
+const OFF_PATH_DIRS = [
+    '"$HOME/.local/bin"', '"$HOME/bin"', '"$HOME/.nix-profile/bin"', '"$HOME/.linuxbrew/bin"',
+    '/usr/local/bin', '/opt/homebrew/bin', '/home/linuxbrew/.linuxbrew/bin',
+    '"/etc/profiles/per-user/$(id -un)/bin"', '/run/current-system/sw/bin', '/nix/var/nix/profiles/default/bin',
+    '/snap/bin', '/opt/local/bin', '/usr/pkg/bin',
+];
+
+/** Print tmux's path, then its version: the one on PATH, else the first of
+ * {@link OFF_PATH_DIRS}. Nothing at all when there is none, which is how "not installed" reads. */
+const FIND_TMUX = `t=$(command -v tmux) || for b in ${OFF_PATH_DIRS.join(' ')}; do [ -x "$b/tmux" ] && t="$b/tmux" && break; done; `
+    + '[ -n "$t" ] && printf \'%s\\n\' "$t" && "$t" -V';
+
+/** Prefix of the line naming the directory of another server to work on. */
+const FOLLOW_MARKER = 'orst-follow ';
+/** Printed when there may be such a server but it is not clear that it is the one to use. */
+const OTHER_IGNORED_MARKER = 'orst-other-ignored';
+
+/**
+ * Terminals of ours on another tmux server of this user: older versions listed and claimed on
+ * the server the ssh command saw while the terminal, started with the login profile's
+ * `TMUX_TMPDIR`, ran on another. A session cannot be moved, so the connection moves instead.
  *
- * Only when the default socket is missing, and only to the ONE `tmux: server` of this user
- * still listening on exactly that path — found by the listening inode in `/proc/net/unix`
- * (an unlinked socket keeps its path there; the whole path, every space kept (read through `ENVIRON`: `-v` would decode
- * backslash escapes), compared with
- * repeated slashes collapsed — tmux 3.0a binds `/tmp//tmux-<uid>/default`) and that server's
- * own fds. The socket is re-checked just before the signal, so a server another window started
- * in between is not displaced (what is left is a window of microseconds, not a round-trip). Never a server of
- * another `-L`/`-S` socket, and nothing at all when two servers claim the path (each was
- * started after an earlier deletion; which one the user wants is not ours to guess). The
- * directory is created (0700) only when missing — an existing one, a symlink included, is
- * never chmod-ed; a concurrent probe that loses that race still re-checks and waits. Prints a marker only once the socket is back. One line without `!`: a csh
- * login shell rejects newlines and history-expands `!`. Linux-only by design (`/proc`);
- * elsewhere it finds no server and does nothing. */
-const SOCKET_RECOVERY = 'd="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"; s="$d/default"; [ -S "$s" ] || { p=; r=; n=0; '
-    + 'for i in $(S="$s" awk "BEGIN { s = ENVIRON[\\"S\\"]; gsub(\\"/+\\", \\"/\\", s) } NF >= 8 { p = \\$0; sub(\\"^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ \\", \\"\\", p); gsub(\\"/+\\", \\"/\\", p) } NF >= 8 && \\$4 == \\"00010000\\" && p == s {print \\$7}" /proc/net/unix 2>/dev/null); do '
-    + 'for q in $(pgrep -U "$(id -u)" -x "tmux: server" 2>/dev/null); do '
-    + 'ls -l "/proc/$q/fd" 2>/dev/null | grep -q "socket:\\[$i\\]" && p=$q && n=$((n+1)); done; done; '
-    + '[ "$n" = 1 ] && { [ -d "$d" ] || mkdir -m 700 "$d" || [ -d "$d" ]; } && { [ -S "$s" ] || { kill -USR1 "$p" && r=1; }; } && k=0 '
-    + '&& until [ -S "$s" ] || [ $k -ge 20 ]; do sleep 0.1; k=$((k+1)); done; '
-    + `[ "$r" = 1 ] && [ -S "$s" ] && echo ${SOCKET_RECOVERED_MARKER}; }`;
+ * Another server is one listening on `<dir>/tmux-<uid>/default`, read from `/proc/net/unix`.
+ * Without one, the usual case, that is a single `awk` and nothing more. Each is only ever asked
+ * for its session names, never written to; `list-sessions` does not start a server either. What
+ * counts is a session of our exact naming that a client has attached to: a claim nobody used
+ * says nothing about where the terminals are. It is followed only when it is the one server
+ * with such sessions and ours has none. Two of them, sessions on both, no proper answer within
+ * a second, or so many servers that asking them takes two: stay, and say so. (The reading happens INSIDE the `timeout`: a tmux client
+ * hands its stdout to the server, so with a server that hangs, a `$(tmux …)` out here would
+ * wait for ever even with the client killed; reproduced on 3.8.) A socket that is not at that path HERE belongs to a container on
+ * the host's network (or was deleted), and one that is `-ef` ours is ours under another name.
+ */
+const FOLLOW_OTHER_SERVER = `[ -z "$t" ] || S="$s" U="/tmux-$(id -u)/default" awk 'BEGIN { s = ENVIRON["S"]; u = ENVIRON["U"]; gsub("/+", "/", s) } `
+    + `NF >= 8 && $4 == "00010000" { p = $0; sub("^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ ", "", p); gsub("/+", "/", p); `
+    + `if (p != s && length(p) > length(u) && substr(p, length(p) - length(u) + 1) == u) print p }' /proc/net/unix 2>/dev/null | sort -u | { `
+    + `used() { timeout -s KILL 1 sh -c 'l=$("$@" list-sessions -F "#{session_name} #{session_last_attached}") || exit 2; `
+    + `printf "%s\\n" "$l" | grep -Eq "^${ownedSessionPattern()} [0-9]+$"' sh "$t" "$@" </dev/null >/dev/null 2>&1; }; `
+    + 'f=; n=0; x=; e=$(($(date +%s)+2)); while IFS= read -r p; do [ -S "$p" ] && [ -O "$p" ] || continue; [ "$p" -ef "$s" ] && continue; '
+    + '[ "$(date +%s)" -lt $e ] || { x=1; break; }; used -S "$p"; case $? in 0) f=$p; n=$((n+1));; 1) ;; *) x=1; break;; esac; done; '
+    + 'if [ "$n" = 1 ] && [ -z "$x" ]; then used; case $? in 1|2) ;; *) x=1;; esac; fi; '
+    + `if [ "$n" = 1 ] && [ -z "$x" ]; then printf "${FOLLOW_MARKER}%s\\n" "\${f%/tmux-*/default}"; `
+    + `elif [ "$n" != 0 ] || [ -n "$x" ]; then echo ${OTHER_IGNORED_MARKER}; fi; }`;
 
-/** Exact remote command: restore a lost server socket ({@link SOCKET_RECOVERY}), resolve
- * the binary, then print its version. Wrapped in
- * `sh -c '…'` so it runs under POSIX sh even when the remote login shell is
- * csh/tcsh — those lack a `command` builtin and treat `&&` differently, so the raw
- * form errors and tmux would be silently disabled on those hosts. If tmux is
- * absent, `command -v tmux` exits non-zero and `&&` short-circuits, so no version
- * line is printed — that absence is how we detect "not installed" (the real
- * `SSHConnection#exec` surfaces no exit code, so detection is by parsed stdout). On
- * success stdout is two lines: the resolved path (`command -v`) then `tmux <version>`,
- * after the recovery marker when a socket was restored. */
-const PROBE_COMMAND = `sh -c '${SOCKET_RECOVERY}; command -v tmux && tmux -V'`;
+/** The whole probe, one round trip: restore a lost server socket, report `TMUX_TMPDIR`, find
+ * tmux, find our terminals on another server. Runs under POSIX sh whatever the login shell is,
+ * and what that shell prints by itself is told apart from the answer ({@link wrapWithExitCode}). */
+const PROBE_COMMAND = wrapWithExitCode(
+    `${RESTORE_SOCKET}; [ -z "$TMUX_TMPDIR" ] || printf '${TMPDIR_MARKER}%s\\n' "$TMUX_TMPDIR"; ${FIND_TMUX}; ${FOLLOW_OTHER_SERVER}`);
 
 /** Minimum tmux the session model's options require. Bumping this is a real
  * compatibility decision — keep it as named constants, not inline magic numbers. */
@@ -119,7 +144,13 @@ export async function probeTmux(exec: TmuxExec, platform?: string, deadlineMs = 
 
     let stdout: string;
     try {
-        ({ stdout } = await withDeadline(exec(PROBE_COMMAND), deadlineMs, 'tmux probe'));
+        const answer = parseExitCode((await withDeadline(exec(PROBE_COMMAND), deadlineMs, 'tmux probe')).stdout);
+        if (answer.code === undefined) {
+            // It did not run to its end: a dropped connection, a login shell that cannot run
+            // `sh`. What did arrive is not an answer.
+            return { available: false, reason: 'unreachable' };
+        }
+        stdout = answer.stdout;
     } catch {
         // The probe channel failed or hung — not a tmux verdict, but tmux is unusable for
         // this resolve. Degrade gracefully (terminals off) rather than break or stall the
@@ -132,25 +163,36 @@ export async function probeTmux(exec: TmuxExec, platform?: string, deadlineMs = 
         return { available: false, reason: 'not-installed' };
     }
 
-    // Only surfaced on the available branches: an unusable tmux (too old / absent)
-    // has no path worth threading downstream. Omitted when no path line was printed.
-    const path = parsePath(stdout);
     const meetsFloor = versionMeetsFloor(version);
-    if (meetsFloor === undefined) {
-        // Exotic build (e.g. `tmux master`): can't compare, so don't punish it —
-        // assume usable, but report no version since we couldn't parse one.
-        return path ? { available: true, path } : { available: true };
-    }
-    if (!meetsFloor) {
+    if (meetsFloor === false) {
         return { available: false, version, reason: 'too-old' };
     }
-    const capability: TmuxCapability = path ? { available: true, version, path } : { available: true, version };
-    return socketRecovered(stdout) ? { ...capability, socketRecovered: true } : capability;
+    // Only surfaced on the available branch: an unusable tmux has nothing worth threading
+    // downstream. Each is left out when its line was not printed.
+    const path = parsePath(stdout);
+    const followed = markedValue(stdout, FOLLOW_MARKER);
+    const tmpdir = followed ?? markedValue(stdout, TMPDIR_MARKER);
+    const otherServer = followed !== undefined ? 'followed' as const : hasLine(stdout, OTHER_IGNORED_MARKER) ? 'ignored' as const : undefined;
+    return {
+        available: true,
+        // An exotic build (e.g. `tmux master`) cannot be compared, so don't punish it: assume
+        // usable, but report no version since we couldn't parse one.
+        ...(meetsFloor === undefined ? {} : { version }),
+        ...(path === undefined ? {} : { path }),
+        ...(tmpdir === undefined ? {} : { tmpdir }),
+        ...(otherServer === undefined ? {} : { otherServer }),
+        ...(hasLine(stdout, SOCKET_RECOVERED_MARKER) ? { socketRecovered: true as const } : {}),
+    };
 }
 
-/** Whether the probe printed {@link SOCKET_RECOVERED_MARKER} on a line of its own. */
-function socketRecovered(stdout: string): boolean {
-    return stdout.split('\n').some(line => line.trim() === SOCKET_RECOVERED_MARKER);
+/** Whether the probe printed `marker` on a line of its own. */
+function hasLine(stdout: string, marker: string): boolean {
+    return stdout.split('\n').some(line => line.trim() === marker);
+}
+
+/** What follows `marker` on the line that starts with it. */
+function markedValue(stdout: string, marker: string): string | undefined {
+    return stdout.split('\n').find(line => line.startsWith(marker))?.slice(marker.length);
 }
 
 /** Extract the version token `tmux -V` prints (the `<version>` in `tmux <version>`),

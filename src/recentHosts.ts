@@ -37,4 +37,8 @@ export class RecentHosts {
     async add(host: string): Promise<void> {
         await this.memento.update(RECENT_HOSTS_STORAGE_KEY, pushRecent(this.list(), host));
     }
+
+    async remove(host: string): Promise<void> {
+        await this.memento.update(RECENT_HOSTS_STORAGE_KEY, this.list().filter(entry => entry !== host));
+    }
 }

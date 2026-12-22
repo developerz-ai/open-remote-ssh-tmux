@@ -32,8 +32,11 @@ note() { printf '%s  %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 
 # --- remote side -----------------------------------------------------------------------
 
-# Run a bash snippet on the remote as the workspace user (the tmux server's owner).
-rsh() { timeout 30 docker exec -u wedh "${EDH_REMOTE}" bash -c "$1"; }
+# Run a bash snippet on the remote as the workspace user (the tmux server's owner). With
+# EDH_TMUX_TMPDIR set, `tmux` in it, and so in every helper below, is that directory's server
+# (rows 65, 65b); without it the default one.
+EDH_TMUX_TMPDIR=''
+rsh() { timeout 30 docker exec -u wedh ${EDH_TMUX_TMPDIR:+-e "TMUX_TMPDIR=${EDH_TMUX_TMPDIR}"} "${EDH_REMOTE}" bash -c "$1"; }
 # rsh with this shell's stdin passed through (to write a file on the remote).
 rsh_in() { timeout 30 docker exec -i -u wedh "${EDH_REMOTE}" bash -c "$1"; }
 # Same, as root (signals to sshd, process listing across users).
@@ -70,14 +73,16 @@ pty_plain_count() { pty_children | grep -vc '^tmux' || true; }
 
 # Wipe the remote between rows: every process of the workspace user (vscode-server, pty
 # host, tmux server, its sshd sessions) and every per-row file.
-# Also undone: the remote extensions a row installed, a user ~/.tmux.conf, hostile folders,
-# and the password user's processes and workspace state.
+# Also undone: the remote extensions a row installed, a user ~/.tmux.conf or ~/.profile, other
+# folders, sshd settings, and the password user's processes and workspace state.
 reset_remote() {
   rroot 'pkill -CONT -u wedh,wpw; pkill -KILL -u wedh,wpw
     for i in $(seq 100); do pgrep -u wedh,wpw >/dev/null || break; sleep 0.1; done
     if pgrep -u wedh,wpw -l; then echo "still running after SIGKILL" >&2; exit 1; fi
     rm -rf /home/wedh/ws/.vscode /home/wpw/ws/.vscode /home/wedh/.vscodium-server/extensions \
-      /home/wedh/.tmux.conf /home/wedh/ws/edh-* /home/wedh/hostile-* /tmp/edh-* /tmp/tmux-*'
+      /home/wedh/.tmux.conf /home/wedh/ws/edh-* /home/wedh/edh-* /home/wedh/hostile-* /tmp/edh-* /tmp/tmux-*
+    install -o wedh -g wedh -m 0644 /etc/skel/.profile /home/wedh/.profile
+    if [ -e /etc/ssh/sshd_config.d/00-edh.conf ]; then rm /etc/ssh/sshd_config.d/00-edh.conf; pkill -HUP -o -x sshd; fi'
 }
 
 # The remote container for a variant (`base`, or a target of remote-variants.Dockerfile).
@@ -99,7 +104,7 @@ ensure_remote() {
   [[ "${current}" == "${variant}|true" ]] && return 0
   note "remote: starting variant ${variant}"
   timeout 60 docker rm -f "${EDH_REMOTE}" >/dev/null 2>&1 || true
-  timeout 60 docker run -d --init --name "${EDH_REMOTE}" --network "${EDH_NET}" --network-alias "${EDH_HOST}" \
+  timeout 60 docker run -d --init --name "${EDH_REMOTE}" --network "${EDH_NET}" --network-alias "${EDH_HOST}" --network-alias edh-upgrade \
     --label "orst-edh-run=${EDH_RUN}" --memory 2g --label orst-edh-variant="${variant}" -e RIG_AUTHORIZED_KEY="$(cat "${EDH_KEY}.pub")" \
     "$(remote_image "${variant}")" >/dev/null || return 1
   wait_until "remote sshd up" 30 "timeout 10 docker exec ${EDH_REMOTE} pgrep -x sshd"
@@ -143,11 +148,23 @@ cx() {
 }
 
 # Kill VSCodium and start from an empty user-data dir seeded with the driver's settings and
-# keybindings (extensions stay installed in their own dir).
+# keybindings (extensions stay installed in their own dir, at the version under test).
 # ~/.ssh/config and known_hosts go back to what the entrypoint wrote (rows 50-52 edit them).
 reset_client() {
   local c=$1
-  timeout 20 docker exec "${c}" sh -c "pkill -KILL -f '[/]opt/vscodium/'; for i in \$(seq 100); do pgrep -f '[/]opt/vscodium/' >/dev/null || break; sleep 0.1; done; rm -rf ${EDH_UDD} ${EDH_LOGS}; install -d -o pc -g pc ${EDH_UDD} ${EDH_UDD}/User && install -o pc -g pc -m 0644 /etc/edh-client/settings.json /etc/edh-client/keybindings.json ${EDH_UDD}/User/ && install -o pc -g pc -m 0600 /etc/edh-client/ssh/config /etc/edh-client/ssh/known_hosts /home/pc/.ssh/" >/dev/null
+  timeout 20 docker exec "${c}" sh -c "pkill -KILL -f '[/]opt/vscodium/'; for i in \$(seq 100); do pgrep -f '[/]opt/vscodium/' >/dev/null || break; sleep 0.1; done; rm -rf ${EDH_UDD} ${EDH_LOGS}; install -d -o pc -g pc ${EDH_UDD} ${EDH_UDD}/User && install -o pc -g pc -m 0644 /etc/edh-client/settings.json /etc/edh-client/keybindings.json ${EDH_UDD}/User/ && install -o pc -g pc -m 0600 /etc/edh-client/ssh/config /etc/edh-client/ssh/known_hosts /home/pc/.ssh/" >/dev/null || return 1
+  if cx "${c}" test -e "${EDH_OTHER_VERSION}"; then
+    cx "${c}" rm -rf "${EDH_EXT}" && install_vsix "${c}" /run/edh/ext.vsix && cx "${c}" rm "${EDH_OTHER_VERSION}"
+  fi
+}
+
+# Install extension $2, a .vsix in client $1, over the version that is there (VSCodium closed).
+# The next row gets the version under test again (reset_client).
+EDH_OTHER_VERSION=/home/pc/.edh-other-version
+install_vsix() {
+  cx "$1" touch "${EDH_OTHER_VERSION}" || return 1
+  timeout 120 docker exec -u pc -e NODE_NO_WARNINGS=1 "$1" codium --extensions-dir "${EDH_EXT}" --install-extension "$2" --force >/dev/null || return 1
+  note "$(machine "$1"): $(timeout 30 docker exec -u pc -e NODE_NO_WARNINGS=1 "$1" codium --extensions-dir "${EDH_EXT}" --list-extensions --show-versions | tail -1)"
 }
 
 codium_running() { timeout 10 docker exec "$1" pgrep -f '/opt/vscodium/codium' >/dev/null 2>&1; }
@@ -205,6 +222,8 @@ type_line() { type_text "$1" "$2" && cx "$1" xdotool key Return; }
 
 # Does a visible element in a VSCodium window of client $1 match CSS selector $2 (client/dom.js)?
 dom() { cx "$1" env ELECTRON_RUN_AS_NODE=1 /opt/vscodium/codium /opt/edh/dom.js "${EDH_DEVTOOLS_PORT}" "$2"; }
+# The text of each such element, one per line.
+dom_text() { cx "$1" env ELECTRON_RUN_AS_NODE=1 /opt/vscodium/codium /opt/edh/dom.js "${EDH_DEVTOOLS_PORT}" "$2" text; }
 # The opposite; a window that cannot be asked is neither.
 dom_gone() { dom "$1" "$2"; [[ $? -eq 1 ]]; }
 # wait_dom <client> <description> <selector> [seconds]: so that the next key goes to what it is
@@ -212,6 +231,7 @@ dom_gone() { dom "$1" "$2"; [[ $? -eq 1 ]]; }
 wait_dom() {
   wait_until "$2 on $1" "${4:-30}" "dom $1 '$3'"
 }
+wait_dom_gone() { wait_until "$2 gone on $1" "${4:-30}" "dom_gone $1 '$3'"; }
 # An input box or quick pick (also "Open File" in a remote window) that has the focus.
 wait_input() { wait_dom "$1" "a focused input box" '.quick-input-widget input:focus'; }
 # A terminal that has the focus: typed text goes to its shell.
@@ -238,6 +258,17 @@ kill_terminal() { key "$1" ctrl+alt+shift+F4; }
 focus_terminal() { key "$1" ctrl+alt+shift+F5; }
 connect_to_host() { key "$1" ctrl+alt+shift+F6; }
 show_remote_explorer() { key "$1" ctrl+alt+shift+F7; }
+
+# Every notification client $1's window has shown and nobody has closed, one per line, as the
+# notification center lists them (a toast hides itself after a while). Fails when that could not
+# be read, which is not the same as "none": VS Code fills the center as it makes it visible.
+notifications() {
+  local c=$1 status=0
+  key "${c}" ctrl+alt+shift+F10 && wait_dom "${c}" "the notification center" .notifications-center.visible || return 1
+  dom_text "${c}" '.notifications-center.visible .notification-list-item' || status=$?
+  key "${c}" Escape
+  ((status < 2)) || { note "could not read the notification center on ${c}"; return 1; }
+}
 
 # Flip remote.SSH.tmux.enabled in client $1's user settings (application scope) while the
 # window is running — VS Code picks the file change up live, like a Settings UI edit.
@@ -404,6 +435,17 @@ expect() {
     ROW_FAILURES=$((ROW_FAILURES + 1))
   fi
 }
+
+# start_ticker <client> <session> <tag>: in the terminal in front on that client, which shows that
+# session, start a job that adds the time to /tmp/edh-<tag>.tick every second (adds: a file being
+# rewritten can be read empty), and print
+# MARKER-<tag>. ticking <tag>: that very job is alive and has stamped within the last 3 s.
+start_ticker() {
+  wait_prompt "$2" || return 1
+  type_line "$1" "while :; do date +%s >> /tmp/edh-$3.tick; sleep 1; done & echo \$! > /tmp/edh-$3.pid; echo MARKER-$3"
+  wait_until "ticker $3 running" 20 "ticking $3"
+}
+ticking() { rsh "kill -0 \$(cat /tmp/edh-$1.pid) && [ \$((\$(date +%s) - \$(tail -n 1 /tmp/edh-$1.tick))) -le 3 ]"; }
 
 # Snapshot of the remote, for the transcript.
 dump_remote() {

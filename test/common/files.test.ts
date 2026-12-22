@@ -24,3 +24,11 @@ describe('untildify', () => {
         expect(untildify('/absolute/path')).toBe('/absolute/path');
     });
 });
+
+describe('exists', () => {
+    it('tells whether a path is there, without throwing', async () => {
+        const { exists } = await import('../../src/common/files');
+        await expect(exists(__filename)).resolves.toBe(true);
+        await expect(exists(`${__filename}.missing`)).resolves.toBe(false);
+    });
+});

@@ -9,7 +9,7 @@ import { createCloseWatch } from '../../src/tmux/remoteExec';
 
 const COMMAND = 'sh -c watch';
 
-type Run = (connection: object, command: string) => Promise<unknown>;
+type Run = (connection: object, command: string, options: object) => Promise<unknown>;
 
 function setup(current: () => object | undefined, run = vi.fn<Run>(() => new Promise<unknown>(() => { /* open until the connection ends */ }))) {
     const log = { trace: vi.fn() };
@@ -25,7 +25,8 @@ describe('createCloseWatch', () => {
         ensure();
 
         expect(run).toHaveBeenCalledTimes(1);
-        expect(run).toHaveBeenCalledWith(connection, COMMAND);
+        // It stays running, so it says how to end it where it would take the only channel.
+        expect(run).toHaveBeenCalledWith(connection, COMMAND, { stopWith: expect.stringMatching(/./) });
     });
 
     // A reconnect of the same window calls it again; a second watch on one connection would
@@ -103,6 +104,19 @@ describe('createCloseWatch', () => {
         ensure();
 
         expect(run).toHaveBeenCalledTimes(2);
+    });
+
+    // It gave way because the server has one channel: started again it would only take it again.
+    it('is not started again on a connection where it was told to stop', async () => {
+        const connection = {};
+        const run = vi.fn<Run>(async () => ({ stdout: '', stderr: '' }));
+        const { ensure } = setup(() => connection, run);
+
+        ensure();
+        await new Promise(res => setTimeout(res, 0));
+        ensure();
+
+        expect(run).toHaveBeenCalledTimes(1);
     });
 
     // A watch that fails because its connection died is not retried there: the window is on

@@ -7,5 +7,6 @@
 	{ "key": "ctrl+alt+shift+f6", "command": "openremotessh.openEmptyWindow" },
 	{ "key": "ctrl+alt+shift+f7", "command": "workbench.view.remote" },
 	{ "key": "ctrl+alt+shift+f8", "command": "notifications.clearAll" },
-	{ "key": "ctrl+alt+shift+f9", "command": "remote.tunnel.forwardCommandPalette" }
+	{ "key": "ctrl+alt+shift+f9", "command": "remote.tunnel.forwardCommandPalette" },
+	{ "key": "ctrl+alt+shift+f10", "command": "notifications.showList" }
 ]

@@ -48,6 +48,10 @@ const { fakeClients, Client } = vi.hoisted(() => {
             // tests drive 'error'/'close' explicitly to control timing.
         }
 
+        destroy(): this {
+            return this;
+        }
+
         exec(cmd: string, optionsOrCallback: unknown, maybeCallback?: unknown): this {
             const callback = (typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback) as
                 (err: Error | undefined, stream: FakeExecStream) => void;
@@ -254,6 +258,86 @@ describe('exec()/execPartial(): shell-quote params so each lands as one remote t
     });
 });
 
+// sshd's `MaxSessions` refuses a command when as many are running already. The rig runs the
+// whole extension against such servers (limitedServer.itest.ts); this is what the connection
+// itself promises on top of the queue (channelQueue.test.ts).
+describe('exec()/execPartial() on a server that limits commands', () => {
+    const refused = Object.assign(new Error('(SSH) Channel open failure: open failed'), { reason: 2 });
+
+    /** Connected; while `full.now`, the server refuses every channel. */
+    async function limited() {
+        const { conn, client } = await connectedConnection();
+        const full = { now: true };
+        const exec = client.exec.bind(client);
+        const asked = vi.fn<(cmd: string, options: unknown) => void>();
+        client.exec = (cmd: string, options: unknown, callback: unknown) => {
+            asked(cmd, options);
+            if (full.now) {
+                (callback as (err: Error) => void)(refused);
+                return client;
+            }
+            return exec(cmd, options, callback);
+        };
+        return { conn, client, full, asked };
+    }
+
+    it.each(['exec', 'execPartial'] as const)('%s() waits for a channel, then runs once', async method => {
+        const { conn, client, full, asked } = await limited();
+        const result = method === 'exec' ? conn.exec('uname') : conn.execPartial('uname', () => false);
+        await vi.waitFor(() => expect(asked.mock.calls.length).toBeGreaterThan(1));
+        expect(client.execCalls).toEqual([]);
+
+        full.now = false;
+        await vi.waitFor(() => expect(client.execStreams).toHaveLength(1));
+        client.execStreams[0].emit('data', Buffer.from('Linux'));
+        client.execStreams[0].emit('close');
+
+        expect((await result).stdout).toBe('Linux');
+        expect(client.execCalls).toEqual(['uname']);
+    });
+
+    it('a command withdrawn while it waits rejects at once and is not sent', async () => {
+        const { conn, client, full, asked } = await limited();
+        const over = new AbortController();
+        const result = conn.exec('kill', undefined, { signal: over.signal });
+        await vi.waitFor(() => expect(asked).toHaveBeenCalled());
+
+        over.abort();
+        await expect(result).rejects.toThrow('withdrawn');
+        full.now = false;
+        const next = conn.exec('next');
+        await vi.waitFor(() => expect(client.execStreams).toHaveLength(1));
+        client.execStreams[0].emit('close');
+        await next;
+
+        expect(client.execCalls).toEqual(['next']);
+    });
+
+    it.each([
+        ['close()', (conn: InstanceType<typeof SSHConnection>) => void conn.close()],
+        ['the link dropping', (_conn: unknown, client: typeof fakeClients[number]) => client.emit('close')],
+    ])('%s ends the wait, and nothing is sent any more', async (_what, end) => {
+        const { conn, client, full, asked } = await limited();
+        const result = conn.exec('kill');
+        await vi.waitFor(() => expect(asked).toHaveBeenCalled());
+
+        end(conn, client);
+        await expect(result).rejects.toThrow('SSH connection is closed');
+        full.now = false;
+        asked.mockClear();
+        await new Promise(resolve => setTimeout(resolve, 60)); // longer than the first retry
+
+        expect(asked).not.toHaveBeenCalled();
+    });
+
+    it('ssh2 gets its own options, without ours', async () => {
+        const { conn, asked } = await limited();
+        void conn.exec('x', undefined, { env: { A: 'b' }, signal: new AbortController().signal, stopWith: 'stop' }).catch(() => undefined);
+        await vi.waitFor(() => expect(asked).toHaveBeenCalledWith('x', { env: { A: 'b' } }));
+        await conn.close();
+    });
+});
+
 async function connectedConnection() {
     const conn = new SSHConnection({ host: 'h', username: 'u' });
     const connectPromise = conn.connect();
@@ -388,5 +472,43 @@ describe('connect(): a failed connect is not cached', () => {
         expect(fakeClients).toHaveLength(2);
         fakeClients[1].emit('ready');
         await expect(second).resolves.toBe(conn);
+    });
+});
+
+// close() lets go of a client before that client has reported 'close'. When it did report it,
+// by then under a newer connect(), it dropped the newer client's promise: the next exec()
+// dialled a third time while the second connection was up, with nobody left to close it.
+describe('a replaced client has no say over the one that replaced it', () => {
+    it('ignores its late error and close', async () => {
+        const conn = new SSHConnection({ host: 'h', username: 'u' });
+        const first = conn.connect();
+        fakeClients[0].emit('ready');
+        await first;
+        await conn.close();
+        const second = conn.connect();
+        fakeClients[1].emit('ready');
+        await second;
+
+        fakeClients[0].emit('error', new Error('late'));
+        fakeClients[0].emit('close');
+        const result = conn.exec('true');
+        await vi.waitFor(() => expect(fakeClients[1].execStreams).toHaveLength(1));
+        fakeClients[1].execStreams[0].emit('close');
+        await result;
+
+        expect(fakeClients).toHaveLength(2);
+    });
+
+    it('does not fail the newer connect with its own error', async () => {
+        const conn = new SSHConnection({ host: 'h', username: 'u' });
+        const first = conn.connect().catch((err: unknown) => err);
+        await conn.close();
+        expect(await first).toMatchObject({ message: 'SSH connection closed before it was ready' });
+        const second = conn.connect();
+
+        fakeClients[0].emit('error', new Error('late'));
+        fakeClients[1].emit('close');
+
+        await expect(second).rejects.toThrow('SSH connection closed before it was ready');
     });
 });

@@ -22,7 +22,7 @@
 // quoting and path construction are auditable in one file (tmux's are built separately
 // in `src/tmux/*`).
 
-import { escapePowerShellArg, escapeShellArg } from '../common/shellQuote';
+import { escapePowerShellArg, escapeShellArg, loginShellCommand } from '../common/shellQuote';
 
 /** Directory, relative to the remote user's `$HOME`, under which every uploaded image
  * lives. `.cache` is the XDG-conventional home for regenerable data, so nothing here is
@@ -100,8 +100,12 @@ export function buildLocalCaptureCandidates(platform: string, outPath: string): 
                         + '$stream = $null; '
                         + 'try { '
                         + `$stream = [IO.File]::Open(${escapePowerShellArg(outPath)}, 'Create'); `
+                        // Print Screen and many capture tools leave the alpha bytes of a 32-bit
+                        // bitmap at zero, and WPF then saves a fully transparent PNG. Real
+                        // transparency goes too: only a look at every pixel tells the two apart.
+                        + '$opaque = New-Object Windows.Media.Imaging.FormatConvertedBitmap($img, [Windows.Media.PixelFormats]::Rgb24, $null, 0); '
                         + '$encoder = New-Object Windows.Media.Imaging.PngBitmapEncoder; '
-                        + '$encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($img)) | Out-Null; '
+                        + '$encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($opaque)) | Out-Null; '
                         + '$encoder.Save($stream) | Out-Null '
                         + '} catch { exit 1 } finally { if ($stream) { $stream.Dispose() } }; '
                         + 'exit 0'
@@ -234,16 +238,39 @@ export function remoteImageDir(remoteHome: string): string {
     return `${home}/${REMOTE_DIR_NAME}/images`;
 }
 
+/** The formats an image is uploaded in, by file extension. */
+export type ImageExtension = 'png' | 'jpg' | 'gif' | 'webp';
+const IMAGE_EXTENSIONS: readonly ImageExtension[] = ['png', 'jpg', 'gif', 'webp'];
+
+/**
+ * The extension that names what `bytes` hold, or `undefined` for anything that is not an image
+ * the tools on the other end can read. The native readers ask for PNG, but the webview hands
+ * over a copied file as it is, and a JPEG named `.png` is refused by whatever trusts the name.
+ */
+export function imageExtension(bytes: Uint8Array): ImageExtension | undefined {
+    const head = Buffer.from(bytes.subarray(0, 12)).toString('latin1');
+    if (head.startsWith('\x89PNG')) {
+        return 'png';
+    }
+    if (head.startsWith('\xff\xd8\xff')) {
+        return 'jpg';
+    }
+    if (head.startsWith('GIF8')) {
+        return 'gif';
+    }
+    return head.startsWith('RIFF') && head.endsWith('WEBP') ? 'webp' : undefined;
+}
+
 /**
  * Full remote path for one image. `imageId` is injected (not generated here) so naming stays
  * deterministic under test; it is validated so no traversal or shell metacharacter can reach
  * a command line or a URI.
  */
-export function remoteImagePath(remoteHome: string, imageId: string): string {
+export function remoteImagePath(remoteHome: string, imageId: string, extension: ImageExtension): string {
     if (!SAFE_TOKEN.test(imageId)) {
         throw new Error(`unsafe image id: ${JSON.stringify(imageId)}`);
     }
-    return `${remoteImageDir(remoteHome)}/${imageId}.png`;
+    return `${remoteImageDir(remoteHome)}/${imageId}.${extension}`;
 }
 
 /** Printed by {@link buildRemoteMkdirCommand} on success, and required by the caller. See
@@ -268,16 +295,16 @@ export const MKDIR_OK_MARKER = 'orst-mkdir-ok';
  */
 export function buildRemoteMkdirCommand(dir: string): string {
     const path = escapeShellArg(dir);
-    return inPosixShell(`mkdir -p -m 700 ${path} && chmod 700 ${path} && echo ${MKDIR_OK_MARKER}`);
+    return loginShellCommand(`mkdir -p -m 700 ${path} && chmod 700 ${path} && echo ${MKDIR_OK_MARKER}`);
 }
 
 /**
  * Print the remote user's `$HOME`. `printf` rather than `echo` because `echo` mangles a home
- * path containing a backslash on some shells; expanded by sh (see {@link inPosixShell}), so a
+ * path containing a backslash on some shells; expanded by sh ({@link loginShellCommand}), so a
  * login shell with its own variable syntax (nushell's `$env.HOME`) cannot misread it.
  */
 export function buildRemoteHomeCommand(): string {
-    return inPosixShell('printf %s "$HOME"');
+    return loginShellCommand('printf %s "$HOME"');
 }
 
 function hasControlChar(value: string): boolean {
@@ -299,29 +326,23 @@ function isAbsolutePosixPath(value: string): boolean {
 /**
  * The age-based sweep, same shape as the tmux session reaper: a connect-time housekeeping
  * pass, conservative by construction. `-maxdepth 1` keeps it inside our own directory,
- * `-type f -name '*.png'` keeps it to files we created, and stderr is discarded because
- * "no such directory" is the normal state on a remote nothing has been pasted to yet.
+ * `-type f` plus the image names keeps it to files we created, and stderr is discarded because
+ * "no such directory" is the normal state on a remote nothing has been pasted to yet. That
+ * redirect is one reason for {@link loginShellCommand}: csh reads it as the argument `2` plus a
+ * redirect of stdout.
  *
  * @param maxAgeHours delete regular images last modified longer ago than this.
  */
 export function buildCleanupCommand(dir: string, maxAgeHours: number): string {
     const minutes = Math.round(maxAgeHours * 60);
-    return inPosixShell(`find ${escapeShellArg(dir)} -maxdepth 1 -type f -name '*.png' -mmin +${minutes} -delete 2>/dev/null`);
+    const names = IMAGE_EXTENSIONS.map(extension => `-name '*.${extension}'`).join(' -o ');
+    return loginShellCommand(`find ${escapeShellArg(dir)} -maxdepth 1 -type f \\( ${names} \\) -mmin +${minutes} -delete 2>/dev/null`);
 }
 
-/**
- * Run `script` under `sh` rather than the remote user's login shell.
- *
- * sshd hands every exec request to the LOGIN shell, and the scripts here are POSIX: on
- * csh/tcsh `2>/dev/null` parses as the argument `2` plus a stdout redirect, so the sweep gave
- * `find` a stray operand and never ran. As one `sh -c '<script>'` command the login shell
- * only has to parse a single-quoted word, which sh, bash, zsh, csh, tcsh and fish all read
- * alike. Known gap: fish treats `\'` and `\\` inside single quotes as escapes, so on fish a
- * remote home that itself contains `'` or `\` can still misparse. The value is the user's own
- * `$HOME`, so that is a failed paste or sweep for a vanishingly rare path, not an injection.
- */
-function inPosixShell(script: string): string {
-    return `sh -c ${escapeShellArg(script)}`;
+/** `path` as one argument at a prompt: quoted when a shell would split or expand it, as for a
+ * home directory with a space. Tools that take a pasted path strip the quotes. */
+export function quotePathForPaste(path: string): string {
+    return /[^\p{L}\p{N}_./@%+=:,-]/u.test(path) ? escapeShellArg(path) : path;
 }
 
 /**

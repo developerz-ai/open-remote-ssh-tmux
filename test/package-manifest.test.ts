@@ -6,7 +6,7 @@ import { spawnSync } from 'child_process';
 import { describe, expect, it } from 'vitest';
 import { rcompare, satisfies } from 'semver';
 import { KILL_WORKSPACE_SESSIONS_COMMAND_ID } from '../src/commands';
-import { TMUX_PROFILE_ID, TMUX_PROFILE_TITLE } from '../src/extension';
+import { TMUX_PROFILE_ID, TMUX_PROFILE_TITLE } from '../src/tmux/defaultProfile';
 import { run } from './support/run';
 
 // Drift guard: package.json's `contributes` is hand-authored and easy to let go
@@ -251,18 +251,18 @@ describe('package.json manifest drift guard', () => {
         });
 
         // Would have caught a declared enum value (e.g. a new `'on'`/`'off'`/`'auto'` state)
-        // that the handling code in extension.ts never actually branches on.
-        it('every declared remote.SSH.tmux.enabled enum value is handled in src/extension.ts', () => {
+        // that the enablement rule never actually branches on.
+        it('every declared remote.SSH.tmux.enabled enum value is handled in src/tmux/enablement.ts', () => {
             const enabled = properties['remote.SSH.tmux.enabled'];
             const enumValues = enabled.enum as string[];
             expect(enumValues.length).toBeGreaterThan(0);
 
-            const extensionSrc = fs.readFileSync(path.resolve(srcDir, 'extension.ts'), 'utf8');
-            const unhandled = enumValues.filter(value => !extensionSrc.includes(`'${value}'`));
+            const enablementSrc = fs.readFileSync(path.resolve(srcDir, 'tmux', 'enablement.ts'), 'utf8');
+            const unhandled = enumValues.filter(value => !enablementSrc.includes(`'${value}'`));
 
             expect(
                 unhandled,
-                `These remote.SSH.tmux.enabled enum values are declared but never referenced in src/extension.ts: ${unhandled.join(', ')}`
+                `These remote.SSH.tmux.enabled enum values are declared but never referenced in src/tmux/enablement.ts: ${unhandled.join(', ')}`
             ).toEqual([]);
         });
     });
@@ -310,7 +310,7 @@ describe('package.json manifest drift guard', () => {
         // (the actual VS Code extension point: contributes.terminal -> {profiles: []})
         // had been mis-authored as a top-level `"terminal.profiles"` key shaped like a
         // *settings* schema — an unrecognized contribution point VS Code silently
-        // ignores, so `registerTerminalProfileProvider('tmux', ...)` (src/extension.ts)
+        // ignores, so `registerTerminalProfileProvider('tmux', ...)` (src/tmux/profileRegistration.ts)
         // never had a matching profile and was a no-op: "New Terminal" launched a plain
         // shell, zero tmux sessions on the remote. Caught empirically in the 09
         // acceptance matrix (row 1), fixed alongside this test.
@@ -328,7 +328,7 @@ describe('package.json manifest drift guard', () => {
         // single owner, TerminalProfileRegistration, takes it once) rather than a literal
         // at the register call site — so pin the constant against the manifest directly
         // instead of grepping source text, exactly as the title guard below does.
-        it('the contributed profile id matches TMUX_PROFILE_ID in src/extension.ts', () => {
+        it('the contributed profile id matches TMUX_PROFILE_ID in src/tmux/defaultProfile.ts', () => {
             const terminal = contributes.terminal as JsonObject;
             const profiles = terminal.profiles as Array<{ id: string; title: string }>;
             expect(profiles.some(p => p.id === TMUX_PROFILE_ID)).toBe(true);
@@ -352,11 +352,11 @@ describe('package.json manifest drift guard', () => {
                 .toEqual(['tmux/profileRegistration.ts']);
         });
 
-        // The default-profile reconcile (extension.ts) selects/clears the tmux profile by
+        // The default-profile reconcile (src/tmux/defaultProfile.ts) selects/clears the tmux profile by
         // its *title* (`terminal.integrated.defaultProfile.linux` is a title, not an id) —
         // would have caught the contributed title silently diverging from
         // TMUX_PROFILE_TITLE, which would break that reconcile without any type error.
-        it('the contributed profile title matches TMUX_PROFILE_TITLE in src/extension.ts', () => {
+        it('the contributed profile title matches TMUX_PROFILE_TITLE in src/tmux/defaultProfile.ts', () => {
             const terminal = contributes.terminal as JsonObject;
             const profiles = terminal.profiles as Array<{ id: string; title: string }>;
             const tmuxProfile = profiles.find(p => p.id === 'tmux');

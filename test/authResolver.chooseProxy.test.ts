@@ -1,6 +1,8 @@
 import SSHConfig from 'ssh-config';
 import { describe, expect, it } from 'vitest';
-import { chooseProxy, hostKeyAlgorithms } from '../src/authResolver';
+import { hostKeyAlgorithms } from '../src/hostKeyVerifier';
+import { chooseProxy } from '../src/ssh/connectTarget';
+import SSHConfiguration from '../src/ssh/sshConfig';
 
 // ssh_config(5): ProxyJump "will compete with the ProxyCommand option - whichever is
 // specified first will prevent later instances of the other from taking effect", and
@@ -45,16 +47,18 @@ describe('chooseProxy', () => {
         expect(chooseProxy({ ProxyCommand: ['nc', '%h', '%p'] })).toEqual({ kind: 'command', value: ['nc', '%h', '%p'] });
     });
 
-    // The rule above leans on ssh-config's `compute()` listing keys in the order it
-    // first saw them. Pinned here so an ssh-config upgrade that changes it fails loudly.
-    it('agrees with what ssh-config computes for a real config', () => {
-        const direct = SSHConfig.parse('Host direct\n  ProxyJump none\nHost *\n  ProxyCommand corp-proxy %h %p\n').compute('direct');
+    // The rule above leans on `SSHConfiguration` listing options in the order it first saw
+    // them. Pinned here so a change to the evaluator that loses the order fails loudly.
+    it('agrees with what SSHConfiguration evaluates for a real config', () => {
+        const evaluate = (text: string, host: string) => new SSHConfiguration(SSHConfig.parse(text)).getHostConfiguration(host);
+
+        const direct = evaluate('Host direct\n  ProxyJump none\nHost *\n  ProxyCommand corp-proxy %h %p\n', 'direct');
         expect(chooseProxy(direct)).toEqual({ kind: 'none' });
 
-        const own = SSHConfig.parse('Host own\n  ProxyCommand mine %h\nHost *\n  ProxyJump bastion\n').compute('own');
+        const own = evaluate('Host own\n  ProxyCommand mine %h\nHost *\n  ProxyJump bastion\n', 'own');
         expect(chooseProxy(own)).toEqual({ kind: 'command', value: 'mine %h' });
 
-        const jump = SSHConfig.parse('Host j\n  ProxyJump bastion\nHost *\n  ProxyCommand corp-proxy %h %p\n').compute('j');
+        const jump = evaluate('Host j\n  ProxyJump bastion\nHost *\n  ProxyCommand corp-proxy %h %p\n', 'j');
         expect(chooseProxy(jump)).toEqual({ kind: 'jump', value: 'bastion' });
     });
 });

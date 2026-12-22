@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_REAP_GRACE_SECONDS, SessionReaper } from '../../src/tmux/sessionReaper';
-import { buildKillSession, buildListSessions, sessionName } from '../../src/tmux/tmuxSession';
+import { buildKillSessions, buildListSessions, sessionName } from '../../src/tmux/tmuxSession';
 
 // The reaper is the anti-zombie backstop that complements the terminal provider:
 // on a successful connect (and on manual refresh) it lists the remote's tmux
@@ -30,32 +30,37 @@ const OLD = NOW - 3600;
  * (`windowRows` overrides how many — fewer than `windows` is a session the window list did
  * not fully cover; `windowRow: false` is none at all), then the
  * `tmux list-sessions -F` line: `<name> <attached> <windows> <created> <paneDead>`.
+ * and a `__pane <dead> <name>` line per pane (`panes`, by default one per window as `paneDead`).
  * A reapable corpse is detached with a dead pane (`paneDead: true`); a live session
  * has `paneDead: false`. `windows` is ≥1 for any real session and is never the reap gate.
  */
 const row = (
     name: string,
     attached: boolean,
-    opts: { windows?: number; paneDead?: boolean; created?: number; activity?: number; windowRow?: boolean; windowRows?: number } = {},
+    opts: { windows?: number; paneDead?: boolean; created?: number; activity?: number; windowRow?: boolean; windowRows?: number; panes?: boolean[] } = {},
 ): string => {
     const windows = opts.windows ?? 1;
     const created = opts.created ?? OLD;
     const activity = opts.activity ?? created;
     const session = `${name} ${attached ? 1 : 0} ${windows} ${created} ${opts.paneDead ? 1 : 0} a:${activity} o:`;
     const rows = opts.windowRow === false ? 0 : opts.windowRows ?? windows;
-    return [...Array.from({ length: rows }, () => `__win ${activity} ${name}`), session].join('\n');
+    return [
+        ...Array.from({ length: rows }, () => `__win ${activity} ${name}`),
+        ...(opts.panes ?? Array.from({ length: windows }, () => opts.paneDead ?? false)).map(dead => `__pane ${dead ? 1 : 0} ${name}`),
+        session,
+    ].join('\n');
 };
 
 /**
- * A `RemoteExec` that answers `list-sessions` with the given rows and `kill-session` with
- * success (exit 0), recording every command. A test can force a rejection (dead channel /
- * missed deadline) on the list probe or on the kill of a specific session, or make a kill
- * come back with a non-zero exit status and an error message.
+ * A `RemoteExec` that answers `list-sessions` with the given rows and a kill with one success
+ * line per session, recording every command. A test can force a rejection (dead channel /
+ * missed deadline) on the list or on the kill, or make the kill of one session come back with
+ * another exit status and message (`code: undefined`: no line for it at all).
  */
 function fakeExec(opts: {
     list?: string[];
     throwOnList?: boolean;
-    throwKillFor?: string;
+    throwOnKill?: boolean;
     failKillFor?: { name: string; stderr: string; code: number | undefined };
     listResult?: { stdout: string; stderr: string; code: number | undefined };
     /** The remote's own clock, as the list command reports it ahead of the rows. Defaults to
@@ -72,13 +77,14 @@ function fakeExec(opts: {
             return opts.listResult ?? { stdout: listOut, stderr: '', code: 0 };
         }
         if (command.includes('kill-session')) {
-            if (opts.throwKillFor !== undefined && command.includes(opts.throwKillFor)) {
+            if (opts.throwOnKill) {
                 throw new Error('kill failed');
             }
-            if (opts.failKillFor !== undefined && command.includes(opts.failKillFor.name)) {
-                return { stdout: '', stderr: opts.failKillFor.stderr, code: opts.failKillFor.code };
-            }
-            return { stdout: '', stderr: '', code: 0 };
+            const answers = namesIn(command).flatMap((name, index) => {
+                const failed = opts.failKillFor && opts.failKillFor.name === name ? opts.failKillFor : { stderr: '', code: 0 };
+                return failed.code === undefined ? [] : [`__has ${index} ${failed.code} ${failed.stderr}`];
+            });
+            return { stdout: answers.join('\n'), stderr: '', code: 0 };
         }
         return { stdout: '', stderr: '', code: 0 };
     });
@@ -98,9 +104,12 @@ function makeReaper(over: { exec?: ReturnType<typeof fakeExec>; now?: number; mi
     return { reaper, exec, log };
 }
 
-/** The `kill-session` commands an exec received, in call order. */
-const killCommands = (exec: ReturnType<typeof fakeExec>): string[] =>
-    exec.mock.calls.map(call => call[0]).filter(command => command.includes('kill-session'));
+/** The names a kill command was sent for. */
+const namesIn = (command: string): string[] => /for s in (.*?); do/.exec(command)![1].split(' ').map(target => target.split('/')[0]);
+
+/** Every session an exec was asked to kill, in order. */
+const killRequests = (exec: ReturnType<typeof fakeExec>): string[] =>
+    exec.mock.calls.map(call => call[0]).filter(command => command.includes('kill-session')).flatMap(namesIn);
 
 describe('reap — selection (list -> parse -> shouldReap -> kill)', () => {
     it('lists and kills through the probed tmux path when given one', async () => {
@@ -111,7 +120,7 @@ describe('reap — selection (list -> parse -> shouldReap -> kill)', () => {
 
         expect(exec.mock.calls.map(call => call[0])).toEqual([
             buildListSessions('/opt/tmux'),
-            buildKillSession(ours(0), '/opt/tmux'),
+            buildKillSessions([{ name: ours(0), created: OLD }], { spareAttached: true, tmuxPath: '/opt/tmux' }),
         ]);
     });
 
@@ -127,9 +136,25 @@ describe('reap — selection (list -> parse -> shouldReap -> kill)', () => {
 
         const reaped = await reaper.reap();
 
-        expect(killCommands(exec)).toEqual([buildKillSession(ours(0))]);
+        expect(killRequests(exec)).toEqual([ours(0)]);
         expect(reaped.killed).toBe(1);
         expect(log.info).toHaveBeenCalledTimes(1);
+    });
+
+    // With `remain-on-exit on` in the user's config, a window a program opened next to the
+    // terminal stays when its command ends. While that one was current, the session read as a
+    // corpse and was killed with the live terminal in the other window.
+    it('a dead pane beside a live one is not a corpse', async () => {
+        const exec = fakeExec({ list: [row(ours(0), false, { windows: 2, paneDead: true, panes: [false, true] })] });
+        const { reaper } = makeReaper({ exec });
+
+        expect(await reaper.reap()).toEqual({ killed: 0, orphansKept: 1, orphansTotal: 1 });
+        expect(killRequests(exec)).toEqual([]);
+    });
+
+    it('a session whose panes were not reported is not a corpse', async () => {
+        const exec = fakeExec({ list: [row(ours(0), false, { paneDead: true, panes: [] })] });
+        expect((await makeReaper({ exec }).reaper.reap()).killed).toBe(0);
     });
 
     it('never kills a live detached session (a detached long-running task) — counts it as kept', async () => {
@@ -137,7 +162,7 @@ describe('reap — selection (list -> parse -> shouldReap -> kill)', () => {
         const { reaper, log } = makeReaper({ exec });
 
         expect(await reaper.reap()).toEqual({ killed: 0, orphansKept: 1, orphansTotal: 1 });
-        expect(killCommands(exec)).toEqual([]);
+        expect(killRequests(exec)).toEqual([]);
         expect(log.info).toHaveBeenCalledWith('tmux housekeeping: 0 killed, 1 old sessions kept');
     });
 
@@ -146,7 +171,7 @@ describe('reap — selection (list -> parse -> shouldReap -> kill)', () => {
         const { reaper, log } = makeReaper({ exec });
 
         expect((await reaper.reap()).killed).toBe(2);
-        expect(killCommands(exec)).toEqual([buildKillSession(ours(0)), buildKillSession(ours(3))]);
+        expect(killRequests(exec)).toEqual([ours(0), ours(3)]);
         expect(log.info).toHaveBeenCalledTimes(1);
         expect(log.info).toHaveBeenCalledWith(expect.stringContaining('2'));
     });
@@ -156,7 +181,7 @@ describe('reap — selection (list -> parse -> shouldReap -> kill)', () => {
         const { reaper, log } = makeReaper({ exec });
 
         expect((await reaper.reap()).killed).toBe(0);
-        expect(killCommands(exec)).toEqual([]);
+        expect(killRequests(exec)).toEqual([]);
         expect(log.info).not.toHaveBeenCalled();
     });
 });
@@ -166,12 +191,12 @@ describe('reap — startup grace (injected clock)', () => {
         const young = fakeExec({ list: [row(ours(0), false, { paneDead: true, created: NOW })] });
         const youngReaper = makeReaper({ exec: young, now: NOW });
         expect((await youngReaper.reaper.reap()).killed).toBe(0);
-        expect(killCommands(young)).toEqual([]);
+        expect(killRequests(young)).toEqual([]);
 
         const aged = fakeExec({ list: [row(ours(0), false, { paneDead: true, created: NOW - DEFAULT_REAP_GRACE_SECONDS })] });
         const agedReaper = makeReaper({ exec: aged, now: NOW });
         expect((await agedReaper.reaper.reap()).killed).toBe(1);
-        expect(killCommands(aged)).toEqual([buildKillSession(ours(0))]);
+        expect(killRequests(aged)).toEqual([ours(0)]);
     });
 });
 
@@ -181,20 +206,23 @@ describe('reap — failure handling (never breaks the connect)', () => {
         const { reaper, log } = makeReaper({ exec });
 
         await expect(reaper.reap()).resolves.toEqual({ killed: 0, orphansKept: 0, orphansTotal: 0 });
-        expect(killCommands(exec)).toEqual([]);
+        expect(killRequests(exec)).toEqual([]);
         expect(log.trace).toHaveBeenCalled();
         expect(log.info).not.toHaveBeenCalled();
     });
 
-    it('keeps reaping the rest when one kill fails, and never throws (no kill storm)', async () => {
+    // One round trip however many there are: at 200 ms per round trip, a kill each made the
+    // first connect after a long absence busy for seconds.
+    it('kills them all in one command; when it cannot be delivered nothing counts and nothing throws', async () => {
         const exec = fakeExec({
             list: [row(ours(0), false, { paneDead: true }), row(ours(1), false, { paneDead: true })],
-            throwKillFor: ours(0),
+            throwOnKill: true,
         });
         const { reaper, log } = makeReaper({ exec });
 
-        expect((await reaper.reap()).killed).toBe(1); // ours(1) still reaped
-        expect(killCommands(exec)).toEqual([buildKillSession(ours(0)), buildKillSession(ours(1))]);
+        expect((await reaper.reap()).killed).toBe(0);
+        expect(exec).toHaveBeenCalledTimes(2); // the list, one kill, no retry
+        expect(killRequests(exec)).toEqual([ours(0), ours(1)]);
         expect(log.trace).toHaveBeenCalled();
     });
 });
@@ -220,6 +248,18 @@ describe('reap — a kill counts only when it landed', () => {
 
         expect((await reaper.reap()).killed).toBe(0);
         expect(log.info).not.toHaveBeenCalled();
+    });
+
+    // Another machine attached between the list and the kill (a round trip apart): the remote
+    // decides at the moment of the kill, so the terminal just opened there is not shot down.
+    it('keeps a session somebody attached to in the meantime', async () => {
+        const exec = fakeExec({
+            list: [row(ours(0), false, { activity: NOW - 99 * 86400 })],
+            failKillFor: { name: ours(0), stderr: '__spared', code: 0 },
+        });
+        const { reaper } = makeReaper({ exec });
+
+        expect(await reaper.reap()).toEqual({ killed: 0, orphansKept: 1, orphansTotal: 1 });
     });
 
     it('counts a session that was already gone when the kill arrived', async () => {
@@ -259,7 +299,7 @@ describe('killWorkspaceSessions — force-kill this workspace (manual escape hat
 
         const outcome = await reaper.killWorkspaceSessions([{ hostKey: HOST, workspaceKey: WS }]);
 
-        expect(killCommands(exec)).toEqual([buildKillSession(ours(0)), buildKillSession(ours(1))]);
+        expect(killRequests(exec)).toEqual([ours(0), ours(1)]);
         expect(outcome).toEqual({ killed: 2, failed: 0 });
         expect(log.info).toHaveBeenCalledTimes(1);
     });
@@ -269,7 +309,7 @@ describe('killWorkspaceSessions — force-kill this workspace (manual escape hat
         const { reaper } = makeReaper({ exec, now: NOW });
 
         expect(await reaper.killWorkspaceSessions([{ hostKey: HOST, workspaceKey: WS }])).toEqual({ killed: 1, failed: 0 });
-        expect(killCommands(exec)).toEqual([buildKillSession(ours(0))]);
+        expect(killRequests(exec)).toEqual([ours(0)]);
     });
 
     it('reports nothing killed and logs nothing when this workspace has no sessions', async () => {
@@ -277,7 +317,7 @@ describe('killWorkspaceSessions — force-kill this workspace (manual escape hat
         const { reaper, log } = makeReaper({ exec });
 
         expect(await reaper.killWorkspaceSessions([{ hostKey: HOST, workspaceKey: WS }])).toEqual({ killed: 0, failed: 0 });
-        expect(killCommands(exec)).toEqual([]);
+        expect(killRequests(exec)).toEqual([]);
         expect(log.info).not.toHaveBeenCalled();
     });
 
@@ -286,19 +326,16 @@ describe('killWorkspaceSessions — force-kill this workspace (manual escape hat
         const { reaper, log } = makeReaper({ exec });
 
         await expect(reaper.killWorkspaceSessions([{ hostKey: HOST, workspaceKey: WS }])).resolves.toBeUndefined();
-        expect(killCommands(exec)).toEqual([]);
+        expect(killRequests(exec)).toEqual([]);
         expect(log.trace).toHaveBeenCalled();
     });
 
-    it('keeps killing the rest when one kill fails, and never throws', async () => {
-        const exec = fakeExec({
-            list: [row(ours(0), false), row(ours(1), false)],
-            throwKillFor: ours(0),
-        });
+    it('reports every session as failed when the kill cannot be delivered, and never throws', async () => {
+        const exec = fakeExec({ list: [row(ours(0), false), row(ours(1), false)], throwOnKill: true });
         const { reaper } = makeReaper({ exec });
 
-        await expect(reaper.killWorkspaceSessions([{ hostKey: HOST, workspaceKey: WS }])).resolves.toEqual({ killed: 1, failed: 1 });
-        expect(killCommands(exec)).toEqual([buildKillSession(ours(0)), buildKillSession(ours(1))]);
+        await expect(reaper.killWorkspaceSessions([{ hostKey: HOST, workspaceKey: WS }])).resolves.toEqual({ killed: 0, failed: 2 });
+        expect(killRequests(exec)).toEqual([ours(0), ours(1)]);
     });
 
     it('counts a kill tmux refused as failed, not killed', async () => {
@@ -328,7 +365,7 @@ describe('reap — orphan aging (05: remote.SSH.tmux.orphanMaxAgeDays)', () => {
         const { reaper, log } = makeReaper({ exec, orphanMaxAgeDays: 14 });
 
         expect(await reaper.reap()).toEqual({ killed: 1, orphansKept: 1, orphansTotal: 2 });
-        expect(killCommands(exec)).toEqual([buildKillSession(ours(0))]);
+        expect(killRequests(exec)).toEqual([ours(0)]);
         expect(log.info).toHaveBeenCalledWith('tmux housekeeping: 1 killed, 1 old sessions kept');
     });
 
@@ -337,7 +374,7 @@ describe('reap — orphan aging (05: remote.SSH.tmux.orphanMaxAgeDays)', () => {
         const { reaper } = makeReaper({ exec, orphanMaxAgeDays: 0 });
 
         expect(await reaper.reap()).toEqual({ killed: 0, orphansKept: 1, orphansTotal: 1 });
-        expect(killCommands(exec)).toEqual([]);
+        expect(killRequests(exec)).toEqual([]);
     });
 
     it('defaults to the documented 14 days when no limit is configured', async () => {
@@ -352,7 +389,7 @@ describe('reap — orphan aging (05: remote.SSH.tmux.orphanMaxAgeDays)', () => {
         const { reaper } = makeReaper({ exec, orphanMaxAgeDays: 14 });
 
         expect(await reaper.reap({ protect: [ours(0)] })).toEqual({ killed: 0, orphansKept: 0, orphansTotal: 0 });
-        expect(killCommands(exec)).toEqual([]);
+        expect(killRequests(exec)).toEqual([]);
     });
 
     it('an aged orphan whose kill is not confirmed is reported as kept, not killed', async () => {
@@ -377,7 +414,7 @@ describe('reap — ages against the remote clock, never the local one', () => {
         const { reaper } = makeReaper({ exec, now: NOW + 20 * DAY, orphanMaxAgeDays: 14 });
 
         expect(await reaper.reap()).toEqual({ killed: 0, orphansKept: 1, orphansTotal: 1 });
-        expect(killCommands(exec)).toEqual([]);
+        expect(killRequests(exec)).toEqual([]);
     });
 
     it('a local clock 20 days behind still reaps a session idle for 15 days', async () => {
@@ -401,7 +438,7 @@ describe('reap — ages against the remote clock, never the local one', () => {
         const { reaper, log } = makeReaper({ exec, orphanMaxAgeDays: 14 });
 
         expect(await reaper.reap()).toEqual({ killed: 1, orphansKept: 1, orphansTotal: 1 });
-        expect(killCommands(exec)).toEqual([buildKillSession(ours(1))]);
+        expect(killRequests(exec)).toEqual([ours(1)]);
         expect(log.trace).toHaveBeenCalledWith(expect.stringContaining('remote clock'));
     });
 
@@ -417,7 +454,7 @@ describe('reap — ages against the remote clock, never the local one', () => {
         const { reaper } = makeReaper({ exec, orphanMaxAgeDays: 14 });
 
         expect(await reaper.reap()).toEqual({ killed: 1, orphansKept: 1, orphansTotal: 2 });
-        expect(killCommands(exec)).toEqual([buildKillSession(ours(1))]);
+        expect(killRequests(exec)).toEqual([ours(1)]);
     });
 
     // Two windows, one reported: the other may hold the live task. Kept, and counted.
@@ -431,7 +468,17 @@ describe('reap — ages against the remote clock, never the local one', () => {
         const { reaper } = makeReaper({ exec, orphanMaxAgeDays: 14 });
 
         expect(await reaper.reap()).toEqual({ killed: 1, orphansKept: 1, orphansTotal: 2 });
-        expect(killCommands(exec)).toEqual([buildKillSession(ours(1))]);
+        expect(killRequests(exec)).toEqual([ours(1)]);
+    });
+
+    // A board without a battery-backed clock boots into the past and jumps ahead once it has
+    // the time: a terminal opened in between looks weeks old. Nothing here outlives a boot, so
+    // activity from before it means the clock moved, and the age is unknown.
+    it('activity from before the host booted is a moved clock, not an old session', async () => {
+        const list = [`__boot ${NOW - 60}`, row(ours(0), false, { activity: NOW - 99 * DAY })];
+        expect(await makeReaper({ exec: fakeExec({ list }) }).reaper.reap()).toEqual({ killed: 0, orphansKept: 1, orphansTotal: 1 });
+        const longUp = [`__boot ${NOW - 100 * DAY}`, row(ours(0), false, { activity: NOW - 99 * DAY })];
+        expect((await makeReaper({ exec: fakeExec({ list: longUp }) }).reaper.reap()).killed).toBe(1);
     });
 
     it('measures the corpse grace on the remote clock too', async () => {
@@ -453,7 +500,7 @@ describe('killWorkspaceSessions / countWorkspaceSessions — several identities 
         const { reaper } = makeReaper({ exec });
 
         expect(await reaper.killWorkspaceSessions([CANON, LEGACY])).toEqual({ killed: 2, failed: 0 });
-        expect(killCommands(exec)).toEqual([buildKillSession(canon(0)), buildKillSession(legacy(0))]);
+        expect(killRequests(exec)).toEqual([canon(0), legacy(0)]);
     });
 
     it('counts this workspace\'s sessions without killing any', async () => {
@@ -461,7 +508,7 @@ describe('killWorkspaceSessions / countWorkspaceSessions — several identities 
         const { reaper } = makeReaper({ exec });
 
         expect(await reaper.countWorkspaceSessions([CANON, LEGACY])).toBe(3);
-        expect(killCommands(exec)).toEqual([]);
+        expect(killRequests(exec)).toEqual([]);
     });
 
     it('count resolves undefined when the sessions could not be listed', async () => {

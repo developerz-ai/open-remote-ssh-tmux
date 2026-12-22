@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
-import { buildListSessions, isOurSession, parseListSessions, parseListSessionsClock, sessionName } from '../../src/tmux/tmuxSession';
-import { describeRig, RigSession, SHELL_USERS } from './rig';
+import { escapeShellArg } from '../../src/common/shellQuote';
+import { buildClaimSessionCommand, buildListSessions, isOurSession, parseClaimedSession, parseListSessions, parseListSessionsClock, sessionName } from '../../src/tmux/tmuxSession';
+import { describeRig, RIG_TMUX, RigSession, SHELL_USERS } from './rig';
 
 // `parseListSessions` over what a real server prints for `buildListSessions()` — sent
 // through the production exec (`tmuxExec`: `sh -c '…'` behind the login shell) under every
@@ -71,6 +72,40 @@ describeRig('list-sessions parsing (real tmux, every login shell)', target => {
             }
         });
     }
+
+    // The one long, deeply quoted command line. fish took `\\'` inside single quotes for an
+    // escaped quote and tcsh expanded the `!` of a `[!0-9]`, so under both every claim failed
+    // before tmux ran, and with it the guard against two machines sharing a new terminal.
+    for (const user of SHELL_USERS) {
+        it.each(['plain', `it's a "b" $HOME \\`, `back\\'slash!`, 'two\nlines', 'x#[b]', 'x###[b]#'])(`${user}: claims a session in a folder named %j`, async folder => {
+            const rig = sessions.get(user)!;
+            const cwd = `${await rig.ok('printf %s "$HOME"')}/claim/${folder}`;
+            await rig.ok(`mkdir -p ${escapeShellArg(cwd)}`);
+
+            const claim = await rig.exec(buildClaimSessionCommand(OURS, cwd, { tmuxPath: RIG_TMUX, tmuxVersion: target.version, owner: '0123abcd-89ef4567' }));
+
+            expect(claim).toMatchObject({ code: 0, stderr: '' });
+            const created = await rig.tmux('display-message', '-p', '-t', `=${OURS}:`, '#{session_created}');
+            expect(parseClaimedSession(claim.stdout)).toBe(Number(created.stdout));
+            const pid = (await rig.tmux('display-message', '-p', '-t', `=${OURS}:`, '#{pane_pid}')).stdout.trim();
+            expect((await rig.run(`readlink /proc/${pid}/cwd`)).stdout).toBe(`${cwd}\n`);
+        });
+    }
+
+    // A config file that prints without a newline (a cursor shape, `echo -n`), and one that
+    // prints on exit. Both glued themselves to what the parsers read.
+    it('output of the login shell around the command does not reach the parsers', async () => {
+        const rig = sessions.get('u-bash')!;
+        expect((await rig.tmux('new-session', '-d', '-s', OURS)).code).toBe(0);
+        await rig.ok(`cp "$HOME/.bashrc" "$HOME/.bashrc.rig" && { echo "printf 'no newline'; trap 'echo bye' EXIT"; cat "$HOME/.bashrc.rig"; } > "$HOME/.bashrc"`);
+        try {
+            const result = await rig.exec(`${RIG_TMUX} has-session -t =${OURS} && echo there`);
+
+            expect(result).toEqual({ stdout: 'there\n', stderr: '', code: 0 });
+        } finally {
+            await rig.ok('mv "$HOME/.bashrc.rig" "$HOME/.bashrc"');
+        }
+    });
 
     it('no server running parses as zero sessions', async () => {
         const rig = sessions.get('u-bash')!;

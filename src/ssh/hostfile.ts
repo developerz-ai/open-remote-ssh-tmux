@@ -5,6 +5,7 @@ import * as crypto from 'crypto';
 import { isNodeError } from '@zokugun/is-it-type';
 import { untildify } from '../common/files';
 import { isWindows } from '../common/platform';
+import { asciiLowerCase, matchPatternList } from './patternMatch';
 
 const PATH_SSH_USER_DIR = path.join(os.homedir(), '.ssh');
 const KNOW_HOST_FILE = path.join(PATH_SSH_USER_DIR, 'known_hosts');
@@ -66,80 +67,13 @@ function parseKnownHostsLine(line: string): KnownHostsRecord | undefined {
         return undefined;
     }
 
+    // Fork: an SSH protocol 1 record (`hosts bits exponent modulus`) holds no key a host could
+    // present now; ssh skips it. Its exponent read as a key made the host a mismatch.
+    if (/^\d+$/.test(fields[1] ?? '')) {
+        return undefined;
+    }
+
     return { marker, hostsField: fields[0], keyType: fields[1] ?? '', key: fields.length > 2 ? fields[2] : '' };
-}
-
-/**
- * Lower-case the ASCII letters only — what OpenSSH's `lowercase()` / `tolower` on bytes
- * do to a host name and a pattern. `String#toLowerCase` also folds non-ASCII letters,
- * which would match (and hash) names differently from `ssh`.
- */
-function asciiLowerCase(value: string): string {
-    return value.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-}
-
-const STAR = 0x2a;
-const QUESTION_MARK = 0x3f;
-
-/**
- * OpenSSH's `match_pattern`: `*` matches any run of bytes (including none), `?` exactly
- * one byte, everything else itself. Both sides are UTF-8 bytes, as in OpenSSH — on
- * UTF-16 code units `?` would cover a whole `é` here and half of it in `ssh`, and a
- * `??` revocation `ssh` honours would be missed. Only the *pattern's* `*` and `?` are
- * special: `text` is a name (a HostKeyAlias may hold any character), so the pattern's
- * `*` is tried before literal equality — otherwise a `*` in the name consumed it as a
- * literal.
- *
- * The standard iterative matcher with a single backtrack point (the last `*` and where
- * in `text` it resumed), O(text × pattern) at worst — not a RegExp and not recursive,
- * so a hostile known_hosts line can neither inject regex syntax nor stall the connect.
- */
-function matchPattern(text: Buffer, pattern: Buffer): boolean {
-    let t = 0;
-    let p = 0;
-    let star = -1;
-    let resume = 0;
-    while (t < text.length) {
-        if (p < pattern.length && pattern[p] === STAR) {
-            star = p++;
-            resume = t;
-        } else if (p < pattern.length && (pattern[p] === QUESTION_MARK || pattern[p] === text[t])) {
-            t++;
-            p++;
-        } else if (star !== -1) {
-            p = star + 1;
-            t = ++resume;
-        } else {
-            return false;
-        }
-    }
-    while (p < pattern.length && pattern[p] === STAR) {
-        p++;
-    }
-    return p === pattern.length;
-}
-
-/**
- * OpenSSH's `match_pattern_list` as `match_hostname` uses it: `host` (already
- * lower-cased) must match at least one pattern of the comma-separated list, compared
- * case-insensitively (ASCII), and a matching `!pattern` vetoes the whole line wherever
- * it sits.
- */
-function matchPatternList(host: string, patternList: string): boolean {
-    const hostBytes = Buffer.from(host, 'utf8');
-    let matched = false;
-    for (const entry of patternList.split(',')) {
-        const negated = entry.startsWith('!');
-        const pattern = asciiLowerCase(negated ? entry.substring(1) : entry);
-        if (!pattern || !matchPattern(hostBytes, Buffer.from(pattern, 'utf8'))) {
-            continue;
-        }
-        if (negated) {
-            return false;
-        }
-        matched = true;
-    }
-    return matched;
 }
 
 /**
@@ -170,7 +104,7 @@ function hostFieldMatches(hostsField: string, host: string): boolean {
     // Upstream only ever matched hashed lines, so OpenSSH's default plaintext and
     // `[host]:port` records were reported "new" on every connect (→ a duplicate
     // append each time). Match those plaintext forms here too.
-    return matchPatternList(lowerHost, hostsField);
+    return matchPatternList(lowerHost, asciiLowerCase(hostsField).split(','));
 }
 
 export async function checkNewHostInHostkeys(host: string, knownHostsFile: string = KNOW_HOST_FILE): Promise<boolean> {
@@ -330,6 +264,15 @@ export function knownHostsLookupName(host: string, port: number, hostKeyAlias: s
 }
 
 /**
+ * Fork: the second name a host on another port than 22 is looked up under, as OpenSSH does
+ * (`check_host_key`, "checking without port identifier"): the bare host. None under a
+ * HostKeyAlias, which leaves the port out to begin with.
+ */
+export function knownHostsNameWithoutPort(host: string, port: number, hostKeyAlias: string | undefined): string | undefined {
+    return hostKeyAlias || hostKeyIdentity(host, port) === host ? undefined : host;
+}
+
+/**
  * The known_hosts files for a host, as OpenSSH uses them: every file is read, a new
  * key is recorded only in the first `user` file, `global` files are never written.
  */
@@ -341,14 +284,18 @@ export interface KnownHostsFiles {
 /**
  * Resolve `UserKnownHostsFile` / `GlobalKnownHostsFile` (string or list, `~` expanded,
  * `none` = no file) to {@link KnownHostsFiles}, defaulting each to OpenSSH's files.
- * `%`-token expansion (`%d`, `%u`, ...) is not supported.
+ * `%`-tokens (`%d`, `%h`, ...) are the caller's to expand.
+ *
+ * `/dev/null` is no file either. On Windows, where ssh reads it as `NUL`, the path is an
+ * ordinary file (`C:\dev\null`): the key recorded there outlived a rebuilt Vagrant box, whose
+ * `UserKnownHostsFile /dev/null` is meant to prevent just that.
  */
 export function knownHostsFiles(userKnownHostsFile: string | string[] | undefined, globalKnownHostsFile: string | string[] | undefined): KnownHostsFiles {
     const resolve = (value: string | string[] | undefined, defaults: string[]) => {
         if (value === undefined) {
             return defaults;
         }
-        return ([] as string[]).concat(value).filter((file) => file.toLowerCase() !== 'none').map(untildify);
+        return ([] as string[]).concat(value).filter((file) => file.toLowerCase() !== 'none' && file !== '/dev/null').map(untildify);
     };
     return {
         user: resolve(userKnownHostsFile, DEFAULT_USER_KNOWN_HOSTS_FILES),
@@ -425,33 +372,64 @@ function hostKeyType(key: Buffer): string {
  *   - `unknown`  → prompt; on accept record the key and accept, else refuse.
  * A read error other than ENOENT (a missing file just means "no hosts yet")
  * rejects, so the caller fails closed.
+ *
+ * The files are read again once the user has answered. Windows restored together all ask about
+ * the same host, and whichever answer comes second must see what the first one recorded: the
+ * same key needs no second record, a different one is a mismatch like any other.
+ *
+ * An accepted key that cannot be recorded (a read-only known_hosts) is accepted all the same,
+ * as ssh does: the user said yes to this connection, and will be asked again on the next one.
+ * `recordError` then says why, for the caller to log.
+ *
+ * `hostWithoutPort` ({@link knownHostsNameWithoutPort}) is tried when `host` is not on file.
+ * Only the same key counts there: another key under the bare name belongs to the server on
+ * port 22 and says nothing about this one. A revoked key is refused under either name, also
+ * when it is on file under the other.
  */
 export async function verifyKnownHost(
     params: {
         host: string;
+        hostWithoutPort?: string;
         key: Buffer;
         promptForUnknownHost: (host: string, fingerprint: string) => Promise<boolean>;
     },
     knownHosts: string | KnownHostsFiles = knownHostsFiles(undefined, undefined),
-): Promise<{ verdict: HostKeyVerdict; verified: boolean }> {
-    const { host, key, promptForUnknownHost } = params;
+): Promise<{ verdict: HostKeyVerdict; verified: boolean; recordError?: unknown }> {
+    const { host, hostWithoutPort, key, promptForUnknownHost } = params;
     // A single path is the one file read and written, as before.
     const files = typeof knownHosts === 'string' ? { user: [knownHosts], global: [] } : knownHosts;
 
     // One verdict over every file's records: a revocation in any file still wins.
-    const content = await readKnownHostsFiles([...files.user, ...files.global]);
+    const currentVerdict = async (): Promise<HostKeyVerdict> => {
+        const content = await readKnownHostsFiles([...files.user, ...files.global]);
+        const verdict = verifyHostKey(host, key, content);
+        const withoutPort = hostWithoutPort === undefined ? 'unknown' : verifyHostKey(hostWithoutPort, key, content);
+        if (withoutPort === 'revoked') {
+            return 'revoked';
+        }
+        return verdict === 'unknown' && withoutPort === 'known' ? 'known' : verdict;
+    };
 
-    const verdict = verifyHostKey(host, key, content);
+    let verdict = await currentVerdict();
+    if (verdict === 'unknown') {
+        if (!await promptForUnknownHost(host, hostKeyFingerprint(key))) {
+            return { verdict, verified: false };
+        }
+        verdict = await currentVerdict();
+    }
     if (verdict !== 'unknown') {
         return { verdict, verified: verdict === 'known' };
     }
 
-    const accepted = await promptForUnknownHost(host, hostKeyFingerprint(key));
     // `UserKnownHostsFile none` leaves nowhere to record it: accepted for this connect only.
-    if (accepted && files.user.length) {
-        await addHostToHostFile(host, key, hostKeyType(key), files.user[0]);
+    if (files.user.length) {
+        try {
+            await addHostToHostFile(host, key, hostKeyType(key), files.user[0]);
+        } catch (recordError) {
+            return { verdict, verified: true, recordError };
+        }
     }
-    return { verdict, verified: accepted };
+    return { verdict, verified: true };
 }
 
 export async function addHostToHostFile(host: string, hostKey: Buffer, type: string, knownHostsFile: string = KNOW_HOST_FILE): Promise<void> {

@@ -1,11 +1,12 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import * as zlib from 'zlib';
 import Log from './common/logger';
 import { escapePowerShellArg, escapeShellArg } from './common/shellQuote';
 import { getVSCodeServerConfig, ServerVersion, ServerValidation } from './serverConfig';
 import SSHConnection from './ssh/sshConnection';
-import { fetchRelease, IRelease } from './fetchRelease';
+import { fetchRelease, foundReleases, IRelease } from './fetchRelease';
 import { withDeadline } from './common/deadline';
 
 /**
@@ -121,6 +122,77 @@ export class ServerInstallError extends Error {
 export const PLATFORM_DETECT_DEADLINE_MS = 30_000;
 export const INSTALL_DEADLINE_MS = 30 * 60_000;
 
+type RemoteShell = 'powershell' | 'cmd' | 'bash';
+
+// Fork: `uname -s` on every Unix server-setup.sh knows, or refuses by name.
+const UNIX_KERNEL_PATTERN = /^\s*(Linux|Darwin|FreeBSD|DragonFly|OpenBSD|NetBSD|SunOS|AIX)\b/m;
+
+// Fork (upstream #339): each shell expands only its own variable, so the answer does not depend
+// on the language or the version of an error message. The `shell~…~shell` frame tells it from
+// whatever the user's profile prints.
+export const WINDOWS_SHELL_PROBE = 'echo shell~%COMSPEC%~$PSHOME~shell';
+
+export function parseWindowsShellProbe(stdout: string): RemoteShell | undefined {
+    const [, comspec, psHome] = /shell~(.*?)~(.*?)~shell/.exec(stdout) ?? [];
+    if (comspec && comspec !== '%COMSPEC%') {
+        return 'cmd';
+    }
+    return /^[a-z]:\\/i.test(psHome ?? '') ? 'powershell' : undefined;
+}
+
+/**
+ * Whether the remote is Windows, and which shell runs our commands there. A platform the user
+ * configured stands; `undefined` means a Unix, which the install script identifies itself.
+ */
+async function detectPlatform(conn: SSHConnection, platform: string | undefined): Promise<{ platform: string | undefined; shell: RemoteShell }> {
+    const uname = await withDeadline(conn.exec('uname -s'), PLATFORM_DETECT_DEADLINE_MS, 'remote platform detection (uname -s)');
+    if (UNIX_KERNEL_PATTERN.test(uname.stdout)) {
+        return { platform, shell: 'powershell' };
+    }
+
+    // Fork: also when uname answered MINGW/MSYS: Git for Windows can put its uname on the PATH
+    // of cmd.exe and PowerShell.
+    const probe = await withDeadline(conn.exec(WINDOWS_SHELL_PROBE), PLATFORM_DETECT_DEADLINE_MS, 'remote shell detection');
+    const shell = parseWindowsShellProbe(probe.stdout);
+    if (shell) {
+        return { platform: 'windows', shell };
+    }
+    if (/MINGW|MSYS/.test(uname.stdout)) {
+        return { platform: 'windows', shell: 'bash' };
+    }
+    return { platform: uname.stdout.includes('windows32') ? 'windows' : platform, shell: 'powershell' };
+}
+
+function hostOf(address: string): string {
+    try {
+        return new URL(address).hostname;
+    } catch {
+        return '(not an absolute address)';
+    }
+}
+
+/** cmd.exe refuses a longer command line. */
+export const CMD_MAX_COMMAND_LENGTH = 8191;
+
+/**
+ * Fork (upstream #339): the install command for a remote whose SSH shell is cmd.exe. Spelling
+ * the script out no longer fitted {@link CMD_MAX_COMMAND_LENGTH}, and cmd acted on the `&` in
+ * it, so it travels as gzip + base64, which holds nothing cmd or PowerShell gives a meaning to.
+ */
+export function buildCmdInstallCommand(script: string, installDir: string, scriptName: string): string {
+    const withoutComments = script.replace(/^\s*#.*$/gm, '');
+    const payload = zlib.gzipSync(withoutComments, { level: 9 }).toString('base64');
+    const write = [
+        `md -Force $HOME\\${installDir}`,
+        `$m=New-Object IO.MemoryStream(,[Convert]::FromBase64String('${payload}'))`,
+        `$z=New-Object IO.Compression.GzipStream($m,[IO.Compression.CompressionMode]::Decompress)`,
+        `$r=New-Object IO.StreamReader($z)`,
+        // With a byte order mark, or Windows PowerShell reads the file in the ANSI code page.
+        `[IO.File]::WriteAllText($HOME+${escapePowerShellArg(`\\${installDir}\\${scriptName}`)},$r.ReadToEnd(),[Text.Encoding]::UTF8)`,
+    ].join(';');
+    return `powershell "${write}" && powershell -ExecutionPolicy ByPass -File "%USERPROFILE%\\${installDir}\\${scriptName}"`;
+}
+
 const DEFAULT_DOWNLOAD_URL_TEMPLATE = 'https://github.com/VSCodium/vscodium/releases/download/${version}.${release}/vscodium-reh-${os}-${arch}-${version}.${release}.tar.gz';
 
 export async function installCodeServer(
@@ -133,31 +205,16 @@ export async function installCodeServer(
     useSocketPath: boolean,
     customInstallPath: string | undefined,
     logger: Log,
-    extensionPath: string
+    extensionPath: string,
+    // Fork (upstream #241): SendEnv values. They go out as SSH `env` requests, so the server's
+    // AcceptEnv decides, and never into the script, which is visible in `ps`.
+    env: Record<string, string> = {}
 ): Promise<ServerInstallResult> {
-    let shell = 'powershell';
+    let shell: RemoteShell = 'powershell';
 
     // detect platform and shell for windows
     if (!platform || platform === 'windows') {
-        const result = await withDeadline(conn.exec('uname -s'), PLATFORM_DETECT_DEADLINE_MS, 'remote platform detection (uname -s)');
-
-        if (result.stdout) {
-            if (result.stdout.includes('windows32')) {
-                platform = 'windows';
-            } else if (result.stdout.includes('MINGW64')) {
-                platform = 'windows';
-                shell = 'bash';
-            }
-        } else if (result.stderr) {
-            if (result.stderr.includes('FullyQualifiedErrorId : CommandNotFoundException')) {
-                platform = 'windows';
-            }
-
-            if (result.stderr.includes('is not recognized as an internal or external command')) {
-                platform = 'windows';
-                shell = 'cmd';
-            }
-        }
+        ({ platform, shell } = await detectPlatform(conn, platform));
 
         if (platform) {
             logger.trace(`Detected platform: ${platform}, ${shell}`);
@@ -193,14 +250,23 @@ export async function installCodeServer(
         serverValidation: vscodeServerConfig.serverValidation,
     };
 
+    // Fork: what the script is made from, not the script itself, which holds the address with
+    // whatever credential a mirror wants in it.
+    logger.trace('Server install options:', { ...installOptions, serverDownloadUrlTemplate: hostOf(serverDownloadUrlTemplateFinal) });
+
     let commandOutput: { stdout: string; stderr: string };
+    const execOptions = Object.keys(env).length > 0 ? { env } : {};
+    // Fork: printed by the login shell itself once the installer is gone. Without it, the
+    // command did not end: the link dropped under it.
+    const finishedMarker = `${scriptId}-finished`;
     if (platform === 'windows') {
         const installServerScript = generatePowerShellInstallScript(installOptions, extensionPath);
 
-        logInstallScript(logger, installServerScript, scriptId);
-
         const installDir = `$HOME\\${vscodeServerConfig.serverDataFolderName}\\install`;
-        const installScript = `${installDir}\\${vscodeServerConfig.commit}.ps1`;
+        // Fork: one file per connect. With one per commit, windows connecting together ran each
+        // other's script and waited for an end marker that never came. The script deletes it.
+        const installScriptName = `${vscodeServerConfig.commit}-${scriptId}.ps1`;
+        const installScript = `${installDir}\\${installScriptName}`;
         const endRegex = new RegExp(`${scriptId}: end`);
 
         // investigate if it's possible to use `-EncodedCommand` flag
@@ -213,59 +279,51 @@ export async function installCodeServer(
         } else if (shell === 'bash') {
             command = `mkdir -p ${installDir.replace(/\\/g, '/')} && echo '\n${installServerScript.replace(/'/g, '\'"\'"\'')}\n' > ${installScript.replace(/\\/g, '/')} && powershell -ExecutionPolicy ByPass -File "${installScript}"`;
         } else if (shell === 'cmd') {
-            const script = installServerScript.trim()
-                // remove comments
-                .replace(/^#.*$/gm, '')
-                // remove empty lines
-                .replace(/\n{2,}/gm, '\n')
-                // remove leading spaces
-                .replace(/^\s*/gm, '')
-                // escape double quotes (from powershell/cmd)
-                .replace(/"/g, '"""')
-                // escape single quotes (from cmd)
-                .replace(/'/g, `''`)
-                // escape redirect (from cmd)
-                .replace(/>/g, `^>`)
-                // escape new lines (from powershell/cmd)
-                .replace(/\n/g, '\'`n\'');
-
-            command = `powershell "md -Force ${installDir}" && powershell "echo '${script}'" > ${installScript.replace('$HOME', '%USERPROFILE%')} && powershell -ExecutionPolicy ByPass -File "${installScript.replace('$HOME', '%USERPROFILE%')}"`;
-
-            logger.trace('Command length (8191 max):', command.length);
-
-            if (command.length > 8191) {
-                throw new ServerInstallError(`Command line too long`);
-            }
+            command = buildCmdInstallCommand(installServerScript, `${vscodeServerConfig.serverDataFolderName}\\install`, installScriptName);
         } else {
             throw new ServerInstallError(`Not supported shell: ${shell}`);
         }
 
-        commandOutput = await withDeadline(conn.execPartial(command, (stdout: string) => endRegex.test(stdout)), INSTALL_DEADLINE_MS, 'server install');
+        command += `${shell === 'cmd' ? ' &' : ';'} echo ${finishedMarker}`;
+        logger.trace('Command length (8191 max for cmd.exe):', command.length);
+        if (shell === 'cmd' && command.length > CMD_MAX_COMMAND_LENGTH) {
+            throw new ServerInstallError(`Command line too long`);
+        }
+        commandOutput = await withDeadline(conn.execPartial(command, (stdout: string) => endRegex.test(stdout), undefined, execOptions), INSTALL_DEADLINE_MS, 'server install');
     } else {
         const installServerScript = generateBashInstallScript(installOptions, extensionPath);
 
-        logInstallScript(logger, installServerScript, scriptId);
         // Use base64 encoding to avoid shell quoting issues across different login shells (bash, csh, tcsh, fish).
         // csh cannot handle multi-line strings inside single quotes with -c, so piping via base64 is the most portable approach.
         const base64Script = Buffer.from(installServerScript).toString('base64');
-        commandOutput = await withDeadline(conn.exec(`echo ${base64Script} | base64 -d | bash -l`), INSTALL_DEADLINE_MS, 'server install');
+        commandOutput = await withDeadline(conn.exec(`echo ${base64Script} | base64 -d | bash -l; echo ${finishedMarker}`, undefined, execOptions), INSTALL_DEADLINE_MS, 'server install');
     }
 
-    // Redacted too: the script echoes `connectionToken==<uuid>==` on stdout,
-    // and stderr can carry the same script text back on a shell error.
+    // Redacted: the script echoes `connectionToken==<token>==` on stdout, and a downloader
+    // names addresses on stderr.
     if (commandOutput.stderr) {
-        logger.trace('Server install command stderr:', redactConnectionToken(commandOutput.stderr));
+        logger.trace('Server install command stderr:', redactSecrets(commandOutput.stderr));
     }
-    logger.trace('Server install command stdout:', redactConnectionToken(commandOutput.stdout));
+    logger.trace('Server install command stdout:', redactSecrets(commandOutput.stdout));
 
     const resultMap = parseServerInstallOutput(commandOutput.stdout, scriptId);
     if (!resultMap) {
-        throw new ServerInstallError(`Failed parsing install script output`);
+        // Fork: a plain Error is retryable (see authResolver.ts); VS Code gives a reconnecting
+        // window up for good on a ServerInstallError.
+        if (!commandOutput.stdout.includes(finishedMarker)) {
+            throw new Error(`The connection to the remote host was lost while the server was starting`);
+        }
+        throw new ServerInstallError(describeMissingResult(commandOutput.stderr));
     }
 
     const exitCode = parseInt(resultMap.exitCode, 10);
     if (exitCode !== 0) {
-        throw new ServerInstallError(`Couldn't install vscode server on remote server, install script returned non-zero exit status`);
+        // Fork: the release may have been withdrawn since it was looked up; look again next time.
+        foundReleases.clear();
+        // Fork: with the script's own reason, which so far only the log had.
+        const message = `Couldn't install vscode server on remote server, ${installFailureReason(commandOutput.stdout, scriptId) ?? 'install script returned non-zero exit status'}`;
+        // Fork: 2 is the scripts' "try again": still starting, or another window is installing.
+        throw exitCode === 2 ? new Error(message) : new ServerInstallError(message);
     }
 
     const listeningOn = parseListeningOn(resultMap.listeningOn);
@@ -297,29 +355,26 @@ export function parseListeningOn(value: string | undefined): number | string {
     return value.match(/^\d+$/) ? parseInt(value, 10) : value;
 }
 
-/** Install-script digests already logged in full this session — see {@link logInstallScript}. */
-const loggedInstallScripts = new Set<string>();
-
-// Per-connect values: the script id, and the UUIDs (token, socket path) it carries.
-const UUID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
-
 /**
- * Log the (redacted) install script in full the first time this session, and only a
- * digest line after that — it was dumped on every connect, burying everything else.
- * The digest ignores per-connect values, so an unchanged script is recognised.
+ * Fork: why the install failed, for the user: the last `Error …` line the script printed
+ * before its result block.
  */
-export function logInstallScript(logger: Log, script: string, scriptId: string, seen: Set<string> = loggedInstallScripts): void {
-    const redacted = redactConnectionToken(script);
-    const digest = crypto.createHash('sha256')
-        .update(redacted.split(scriptId).join('<id>').replace(UUID_PATTERN, '<uuid>'))
-        .digest('hex')
-        .slice(0, 12);
-    if (seen.has(digest)) {
-        logger.trace(`Server install command: unchanged since logged earlier this session (sha256:${digest})`);
-        return;
+export function installFailureReason(stdout: string, scriptId: string): string | undefined {
+    const reason = stdout.split(`${scriptId}: start`, 1)[0]
+        .split(/\r?\n/)
+        .filter(line => /^Error\b/.test(line))
+        .pop();
+    return reason && redactSecrets(reason.replace(/^Error:?\s*/, '')).trim();
+}
+
+/** Fork: the script ended without a result block, so it hardly ran; only stderr can say why. */
+export function describeMissingResult(stderr: string): string {
+    // As worded by dash/BusyBox/bash/tcsh, zsh and fish.
+    if (/\bbash: (command )?not found|command not found: bash|unknown command:? '?bash/i.test(stderr)) {
+        return 'The remote host has no bash, which installing the server needs. Install bash there and reconnect.';
     }
-    seen.add(digest);
-    logger.trace(`Server install command (sha256:${digest}):`, redacted);
+    const lastLine = stderr.trim().split(/\r?\n/).pop();
+    return `Failed parsing install script output${lastLine ? `: ${redactSecrets(lastLine)}` : ''}`;
 }
 
 // Each result line is emitted by the scripts as `key==value==` (see
@@ -400,26 +455,22 @@ export function escapePowerShellInstallPath(customInstallPath: string): string {
     return rest ? `"$(Resolve-Path ~)" + ${escapePowerShellArg(rest)}` : '"$(Resolve-Path ~)"';
 }
 
-// The connection token authenticates every client of the freshly started
-// remote server. `Log.trace` is not level-gated on VS Code hosts before 1.74
-// (src/common/logger.ts) — there it always appends to the "Remote - SSH" output channel — and both the compiled
-// install script (`SERVER_CONNECTION_TOKEN="<uuid>"`) and its stdout
-// (`connectionToken==<uuid>==`) carry it, so a user pasting that channel into a
-// bug report published the token. Redact the value, keep the surrounding
-// diagnostics (CLAUDE.md: "no logging of secrets").
-const CONNECTION_TOKEN_REDACTIONS: ReadonlyArray<readonly [RegExp, string]> = [
-    // bash: SERVER_CONNECTION_TOKEN="<uuid>"
-    [/(SERVER_CONNECTION_TOKEN\s*=\s*")[^"\r\n]+(")/g, '$1<redacted>$2'],
-    // PowerShell: $SERVER_CONNECTION_TOKEN='<uuid>'
-    [/(SERVER_CONNECTION_TOKEN\s*=\s*')[^'\r\n]+(')/g, '$1<redacted>$2'],
-    // Result line on stdout. `+` (not `*`) so the legitimate empty
-    // `connectionToken====` is left alone instead of being made to look like a
-    // token was present.
-    [/(connectionToken==)[^=\r\n]+(==)/g, '$1<redacted>$2'],
-];
+// The connection token authenticates every client of the remote server, and the scripts print
+// it in their result block. `+` (not `*`) so an empty `connectionToken====` is not made to look
+// like a token was present.
+const CONNECTION_TOKEN_PATTERN = /(connectionToken==)[^=\r\n]+(==)/g;
+// A shell quotes the line it stumbles over; both scripts assign the token on one.
+const TOKEN_ASSIGNMENT_PATTERN = /(SERVER_CONNECTION_TOKEN\s*=\s*(["']))[^"'\r\n]+(["'])/g;
+// Fork: an address goes as a whole: it may hold a mirror's credential, or the signature of the
+// place a download redirects to, and where that ends depends on who printed it.
+const ADDRESS_PATTERN = /\b[a-z][a-z0-9+.-]*:\/\/\S+/gi;
 
-export function redactConnectionToken(text: string): string {
-    return CONNECTION_TOKEN_REDACTIONS.reduce((acc, [pattern, replacement]) => acc.replace(pattern, replacement), text);
+/** Fork: remote output, made fit for the log and for error messages. */
+export function redactSecrets(text: string): string {
+    return text
+        .replace(CONNECTION_TOKEN_PATTERN, '$1<redacted>$2')
+        .replace(TOKEN_ASSIGNMENT_PATTERN, '$1<redacted>$3')
+        .replace(ADDRESS_PATTERN, '<redacted>');
 }
 
 export function generateBashInstallScript({ id, quality, version, commit, release, extensionIds, envVariables, useSocketPath, serverApplicationName, serverDataFolderName, serverDownloadUrlTemplate, customInstallPath, serverValidation }: ServerInstallOptions, extensionPath: string): string {
@@ -460,7 +511,6 @@ export function generateBashInstallScript({ id, quality, version, commit, releas
         SCRIPT_ID: id,
         ENV_VAR_LINES: envVarLines,
         MODIFY_PRODUCT_JSON: serverValidation === 'force' ? 'true' : 'false',
-        SERVER_CONNECTION_TOKEN: crypto.randomUUID(),
     }, extensionPath);
 }
 
@@ -483,7 +533,9 @@ export function generatePowerShellInstallScript({ id, quality, version, commit, 
         ? escapePowerShellInstallPath(customInstallPath)
         : `"$(Resolve-Path ~)" + ${escapePowerShellArg(`\\${serverDataFolderName}`)}`;
     const listenFlag = useSocketPath
-        ? `--socket-path="$TMP_DIR/vscode-server-sock-${crypto.randomUUID()}"`
+        // Fork: quoted by psQuote like the data dir. A plain `"` ended the string this lands in,
+        // and PowerShell refused the whole script.
+        ? `--socket-path=$(psQuote "$TMP_DIR\\vscode-server-sock-${crypto.randomUUID()}")`
         : '--port=0';
     const envVarLines = envVariables.map(envVar => `    "$${envVar}==$${envVar}=="`).join('\n');
 
@@ -513,6 +565,5 @@ export function generatePowerShellInstallScript({ id, quality, version, commit, 
         SCRIPT_ID: id,
         ENV_VAR_LINES: envVarLines,
         MODIFY_PRODUCT_JSON: serverValidation === 'force' ? '$true' : '$false',
-        SERVER_CONNECTION_TOKEN: escapePowerShellArg(crypto.randomUUID()),
     }, extensionPath);
 }

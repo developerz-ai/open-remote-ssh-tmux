@@ -10,13 +10,17 @@ import {
     buildLocalCaptureCandidates,
     buildRemoteHomeCommand,
     buildRemoteMkdirCommand,
+    imageExtension,
     MKDIR_OK_MARKER,
+    quotePathForPaste,
     remoteImageDir,
     remoteImagePath,
     type CaptureCandidate,
+    type ImageExtension,
 } from './clipboardImage';
 import { withDeadline } from '../common/deadline';
-import { MAX_IMAGE_BYTES, readClipboardImageViaWebview } from './clipboardWebview';
+import { errorText } from '../common/errorText';
+import { ImageTooLargeError, MAX_IMAGE_BYTES, readClipboardImageViaWebview } from './clipboardWebview';
 
 // Orchestration for "paste a local screenshot into a remote terminal".
 //
@@ -65,6 +69,8 @@ export interface CaptureAttempt {
 /** What a run of the readers produced, plus enough detail to explain a miss. */
 export interface CaptureResult {
     readonly bytes?: Uint8Array;
+    /** What `bytes` hold, judged by content. Set whenever `bytes` is. */
+    readonly extension?: ImageExtension;
     /** Label of the reader that produced `bytes`. */
     readonly source?: string;
     /** Every reader that ran, in order — the log line that makes a miss diagnosable. */
@@ -75,23 +81,15 @@ export interface CaptureResult {
  * sub-second; showing a spinner for that is noise. Only a genuinely slow upload surfaces. */
 const PROGRESS_DELAY_MS = 300;
 
+/** The same for reading the clipboard. Longer: starting PowerShell alone takes about a second,
+ * and only a reader that hangs (each is given 15 s) needs explaining. */
+const CAPTURE_PROGRESS_DELAY_MS = 1500;
+
 /** Upper bound for writing one image to the remote. The write has no deadline of its own, so
  * a stalled link would hang the paste command forever and the text-paste fallback would
  * never run. 60 s lets the largest accepted image (20 MB) finish at about 340 KB/s, which
  * is a slow but working link; anything slower is treated as dead. */
 export const UPLOAD_DEADLINE_MS = 60_000;
-
-/** Thrown by a native reader whose output exceeded {@link MAX_IMAGE_BYTES}. Unlike every other
- * reader failure it is not "no image": the image exists, so the fallback chain stops and the
- * user is told why nothing was pasted. */
-export class ImageTooLargeError extends Error {
-    constructor(readonly bytes?: number) {
-        super(bytes === undefined
-            ? `clipboard image exceeds ${MAX_IMAGE_BYTES} bytes`
-            : `clipboard image is ${bytes} bytes, over the ${MAX_IMAGE_BYTES} byte limit`);
-        this.name = 'ImageTooLargeError';
-    }
-}
 
 /** Run `write` but give up after `ms`, reporting which step hung. */
 export function uploadWithDeadline(write: () => PromiseLike<void>, ms: number): Promise<void> {
@@ -123,7 +121,11 @@ export async function decideCapturePlan(attempts: readonly CaptureAttempt[]): Pr
             continue; // no such tool / it blew up — indistinguishable from "no image"
         }
         if (bytes && bytes.byteLength > 0) {
-            return { bytes, source: attempt.label, tried };
+            const extension = imageExtension(bytes);
+            if (extension) {
+                return { bytes, extension, source: attempt.label, tried };
+            }
+            tried[tried.length - 1] = `${attempt.label} (unsupported format)`;
         }
     }
     return { tried };
@@ -158,8 +160,9 @@ export async function pasteClipboardImage(deps: PasteImageDeps): Promise<boolean
         // an error worth failing on either: it just means "no text", which at worst offers
         // the webview reader when it was not strictly needed.
         const hasText = await clipboardHasText(deps);
-        const capture = await decideCapturePlan(captureAttempts(deps, terminal, localPath, hasText));
-        if (!capture.bytes) {
+        const capture = await withDelayedProgress(CAPTURE_PROGRESS_DELAY_MS, 'Reading the clipboard…',
+            () => decideCapturePlan(captureAttempts(deps, terminal, localPath, hasText)));
+        if (!capture.bytes || !capture.extension) {
             // The line the silent version owed the user: what ran, so "no image on the
             // clipboard" is distinguishable from "no reader exists on this machine".
             deps.log.info(`clipboard image: no image found (tried: ${capture.tried.join(', ') || 'no reader for this platform'})`);
@@ -173,7 +176,7 @@ export async function pasteClipboardImage(deps: PasteImageDeps): Promise<boolean
 
         const remoteHome = await resolveRemoteHome(deps.exec);
         const dir = remoteImageDir(remoteHome);
-        const target = remoteImagePath(remoteHome, randomBytes(8).toString('hex'));
+        const target = remoteImagePath(remoteHome, randomBytes(8).toString('hex'), capture.extension);
 
         await withDelayedProgress(PROGRESS_DELAY_MS, 'Uploading image…', async () => {
             // Create the directory private BEFORE writing: `workspace.fs.writeFile` cannot
@@ -184,9 +187,17 @@ export async function pasteClipboardImage(deps: PasteImageDeps): Promise<boolean
             await uploadWithDeadline(() => vscode.workspace.fs.writeFile(remoteUri(deps.authority, target), capture.bytes!), UPLOAD_DEADLINE_MS);
         });
 
+        // A window can stay connected for weeks, so the connect-time sweep alone would keep
+        // every image pasted meanwhile. Not awaited: housekeeping, and it never rejects.
+        void sweepOldImages(deps);
+        if (terminal.exitStatus !== undefined) {
+            // `sendText` on a terminal that has closed does nothing and reports nothing.
+            deps.log.info('clipboard image: the terminal closed before the upload finished — nothing pasted');
+            return true;
+        }
         // Bracketed paste, not sendText: a TUI like Claude Code treats typed and pasted
         // input differently, and a bare path can trigger completion or submit early.
-        terminal.sendText(bracketedPaste(target), false);
+        terminal.sendText(bracketedPaste(quotePathForPaste(target)), false);
         deps.log.info(`clipboard image uploaded via ${capture.source} (${capture.bytes.byteLength} bytes) -> ${target}`);
         return true;
     } catch (err) {
@@ -208,7 +219,7 @@ export async function pasteClipboardImage(deps: PasteImageDeps): Promise<boolean
 }
 
 /**
- * Connect-time sweep of images older than {@link IMAGE_MAX_AGE_HOURS}, mirroring the tmux
+ * Sweep, on connect and after each paste, of images older than {@link IMAGE_MAX_AGE_HOURS}, mirroring the tmux
  * session reaper: best-effort, never throws, never blocks the connection. Scoped strictly to
  * this user's own image directory.
  */
@@ -349,16 +360,16 @@ function remoteUri(authority: string, remotePath: string): vscode.Uri {
  * `ProgressLocation.Window` keeps it in the status bar rather than a notification toast. */
 async function withDelayedProgress<T>(delayMs: number, title: string, work: () => Promise<T>): Promise<T> {
     const task = work();
-    let settled = false;
-    void task.then(() => { settled = true; }, () => { settled = true; });
-
-    await new Promise(resolve => setTimeout(resolve, delayMs));
-    if (settled) {
-        return task;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const slow = new Promise<true>(resolve => {
+        timer = setTimeout(() => resolve(true), delayMs);
+    });
+    try {
+        if (await Promise.race([task.then(() => false), slow])) {
+            return await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title }, () => task);
+        }
+        return await task;
+    } finally {
+        clearTimeout(timer);
     }
-    return vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title }, () => task);
-}
-
-function errorText(err: unknown): string {
-    return err instanceof Error ? err.message : String(err);
 }

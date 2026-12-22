@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
     getRemoteWorkspaceLocationData,
     HISTORY_STORAGE_KEY,
+    MAX_HOSTS,
     MAX_LOCATIONS_PER_HOST,
     RemoteLocationHistory,
 } from '../src/remoteLocationHistory';
@@ -137,6 +138,36 @@ describe('RemoteLocationHistory', () => {
             expect(result).not.toContain(`/p${MAX_LOCATIONS_PER_HOST - 1}`);
         });
 
+        // Hosts named by address (cloud machines, containers) are new every time; without a cap
+        // each one stayed in the view and in storage forever.
+        it('caps the number of hosts, forgetting the one opened longest ago', async () => {
+            const seeded = Object.fromEntries(Array.from({ length: MAX_HOSTS }, (_, i) => [`h${i}`, ['/a']]));
+            const ctx = fakeContext(seeded);
+            const history = new RemoteLocationHistory(ctx.context);
+
+            await history.addLocation('h0', '/b'); // used again, so no longer the oldest
+            await history.addLocation('new', '/a');
+
+            const hosts = history.getHosts();
+            expect(hosts).toHaveLength(MAX_HOSTS);
+            expect(hosts).toContain('h0');
+            expect(hosts).toContain('new');
+            expect(hosts).not.toContain('h1');
+        });
+
+        // An object lists integer-like keys first whenever they were added, so a host named
+        // `123` looked like the oldest one and was forgotten as it was opened.
+        it('never forgets the host that was just opened, even one named like a number', async () => {
+            const seeded = Object.fromEntries(Array.from({ length: MAX_HOSTS }, (_, i) => [`h${i}`, ['/a']]));
+            const history = new RemoteLocationHistory(fakeContext(seeded).context);
+
+            await history.addLocation('123', '/srv');
+
+            expect(history.getHistory('123')).toEqual(['/srv']);
+            expect(history.getHosts()).toHaveLength(MAX_HOSTS);
+            expect(history.getHosts()).not.toContain('h0');
+        });
+
         it('re-reads globalState before writing so a concurrent window is not clobbered', async () => {
             const ctx = fakeContext({ hB: ['/x'] });
             const history = new RemoteLocationHistory(ctx.context);
@@ -195,6 +226,14 @@ describe('RemoteLocationHistory', () => {
             const { context } = fakeContext({ h: [1, '/a', null, '/b', {}] });
             const history = new RemoteLocationHistory(context);
             expect(history.getHistory('h')).toEqual(['/a', '/b']);
+        });
+
+        // Older versions stored an undecodable host under '', a blank row in the view.
+        it('drops an entry with no host name or no path', () => {
+            const { context } = fakeContext({ '': ['/a'], h: ['', '/b'] });
+            const history = new RemoteLocationHistory(context);
+            expect(history.getHosts()).toEqual(['h']);
+            expect(history.getHistory('h')).toEqual(['/b']);
         });
 
         it('treats a non-object root as empty history', () => {

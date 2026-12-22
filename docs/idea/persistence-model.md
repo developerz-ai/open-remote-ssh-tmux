@@ -82,11 +82,11 @@ pure function (`decideSlotAction`, `src/tmux/slotState.ts`) and carried out by
   the extension host milliseconds after a window closes, so nothing sent from the
   window at close arrives, and its tmux clients live on in VS Code's pty host for
   the reconnection grace (up to 3 hours). Instead, each connection carries a
-  remote "close watch" (`buildCloseWatchCommand` in `tmuxSession.ts`, started by
+  remote "close watch" (`buildCloseWatchCommand` in `sessionCommands.ts`, started by
   `createCloseWatch` in `remoteExec.ts`): when the SSH connection ends, it marks
   that window's sessions `@orst_closed = <clientId>:<epoch>`. Nothing is detached.
-  A window that reconnects (reload, network blip) withdraws its markers on its
-  next reconcile.
+  A window that reconnects (reload, network blip) starts a new close watch, which
+  ends the old connection's and then withdraws the window's markers.
 - **Abandoned = marked closed with no typing since, or 2 minutes of no typing.**
   Another machine treats a held session as abandoned when its close marker names
   the current owner and nobody has typed in it since the close — so a closed

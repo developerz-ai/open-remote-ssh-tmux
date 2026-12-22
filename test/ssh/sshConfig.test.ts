@@ -9,8 +9,8 @@ import SSHConfiguration, { includePatterns } from '../../src/ssh/sshConfig';
 // Characterisation tests for SSHConfiguration, built directly from a parsed
 // SSHConfig (bypassing loadFromFS's filesystem/glob I/O, which needs its own
 // integration coverage). Exercises: per-host lookup, "Host" pattern matching
-// (including wildcard precedence, which ssh-config's own `compute()` resolves
-// per OpenSSH rules — first-seen value wins), and the configured-hosts listing
+// (including wildcard precedence — first-seen value wins, as in OpenSSH; more in
+// configEvaluator.test.ts), and the configured-hosts listing
 // that filters out patterns.
 describe('SSHConfiguration#getHostConfiguration', () => {
     it('returns directive values for an exact Host match', () => {
@@ -49,13 +49,6 @@ describe('SSHConfiguration#getHostConfiguration', () => {
         expect(hostConfig['User']).toBe('specific');
         expect(hostConfig['Port']).toBe('2200');
     });
-
-    // Directive-name normalization (lowercase source -> canonical casing, e.g.
-    // "hostname" -> "HostName") happens in `normalizeSSHConfig`, a private helper
-    // only wired up on the `loadFromFS` path — constructing SSHConfiguration
-    // directly from `SSHConfig.parse()` (as above) bypasses it entirely and
-    // `compute()` then returns whatever casing the source used. See the
-    // `SSHConfiguration.loadFromFS` describe block below for that behaviour.
 });
 
 describe('SSHConfiguration.loadFromFS', () => {
@@ -254,9 +247,8 @@ describe('SSHConfiguration.loadFromFS', () => {
         expect(hostConfig['IdentityFile']).toEqual(['~/.ssh/id_rsa']);
     });
 
-    // `Match` opens a nested block exactly like `Host` does, and ssh-config's
-    // `compute()` copies each sub-directive's `param` through verbatim — so a
-    // block we fail to normalize surfaces as `hostname`/`user`/`port` and every
+    // `Match` opens a nested block exactly like `Host` does, and ssh-config leaves
+    // each sub-directive's `param` as written — so a block we fail to normalize surfaces as `hostname`/`user`/`port` and every
     // caller reading `sshHostConfig['HostName']` silently sees `undefined`
     // (connect to the literal alias, as the local user, on port 22). The bug was
     // casing-dependent — spelling the same block `HostName`/`User`/`Port` worked

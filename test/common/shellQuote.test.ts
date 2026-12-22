@@ -1,12 +1,38 @@
+import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
-import { escapePowerShellArg, escapeShellArg } from '../../src/common/shellQuote';
+import { escapePowerShellArg, escapeShellArg, loginShellCommand } from '../../src/common/shellQuote';
 
-// `escapeShellArg`'s own behaviour is already pinned by test/tmux/tmuxSession.test.ts
+// `escapeShellArg`'s own behaviour is already pinned by test/tmux/attachCommand.test.ts
 // (it is re-exported from there); the cases below only cover what the PowerShell
 // sibling must match, so the two helpers stay recognisably the same shape.
 describe('escapeShellArg', () => {
     it('wraps in single quotes', () => {
         expect(escapeShellArg('/opt/server')).toBe(`'/opt/server'`);
+    });
+});
+
+// The remote's LOGIN shell parses the outermost word of every command, and it need not be a
+// POSIX shell: fish reads `\\` and `\'` inside single quotes as escapes, csh expands `!` even
+// there and rejects a newline. Plain POSIX quoting made every claim of a new terminal's slot
+// fail under fish and tcsh (reproduced on the rig, which also runs these through each shell).
+describe('loginShellCommand', () => {
+    it('leaves an ordinary script readable', () => {
+        expect(loginShellCommand('tmux -V')).toBe(`sh -c 'tmux -V'`);
+    });
+
+    it('keeps the characters login shells disagree about outside the single quotes', () => {
+        expect(loginShellCommand(`a'b\\c!d`)).toBe(`sh -c 'a'\\''b'\\\\'c'\\!'d'`);
+    });
+
+    it('sends a script with a newline as one line', () => {
+        expect(loginShellCommand(`printf %s 'a\nb'`)).not.toContain('\n');
+    });
+
+    it.skipIf(process.platform === 'win32').each([
+        `it's`, 'back\\slash', `both\\'`, 'bang!', 'two\nlines\n\nand\\\nmore', '100%s %d', '$HOME `id` "q"', escapeShellArg(escapeShellArg(`a'b`)),
+    ])('delivers %j to the script byte for byte', value => {
+        const { stdout } = spawnSync('sh', ['-c', loginShellCommand(`printf %s ${escapeShellArg(value)}`)], { encoding: 'utf8' });
+        expect(stdout).toBe(value);
     });
 });
 

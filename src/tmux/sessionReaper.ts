@@ -1,12 +1,15 @@
+import { errorText } from '../common/errorText';
 import type { RemoteExec } from './remoteExec';
 import {
-    buildKillSession,
+    buildKillSessions,
     buildListSessions,
-    classifyTmuxFailure,
     DEFAULT_ORPHAN_MAX_AGE_DAYS,
+    parseKillSessions,
+    parseListSessionsBoot,
     parseListSessionsClock,
     readListSessionsResult,
     reapVerdict,
+    type ReapVerdict,
     sessionSlot,
     TMUX_BIN,
     TmuxSession,
@@ -34,7 +37,7 @@ import {
 // module never calls `Date.now()` — CLAUDE.md), and a narrow logger are all
 // injected, so it imports neither `vscode` nor `ssh2`/`ssh` and stays a leaf. The
 // runner is the deadline-bounded, exit-code-reporting `RemoteExec` (`remoteExec.ts`).
-// It is deliberately NOT capability-aware: the wiring (`extension.ts`) constructs
+// It is deliberately NOT capability-aware: the wiring (`persistentTerminals.ts`) constructs
 // and invokes it only when the bootstrap probe said tmux is available (03), keeping
 // "should tmux run at all?" in one place instead of smeared across collaborators.
 //
@@ -130,10 +133,11 @@ export class SessionReaper {
     }
 
     /**
-     * List -> parse -> decide -> kill. Never throws: a failed `list-sessions` yields an
-     * all-zero outcome and a trace line; a failed `kill-session` is traced and skipped so
-     * one dead target can't abort the rest (nor retry — no kill storm). Logs one info line
-     * when there was anything to report (invisible UX — a log line, never UI).
+     * List -> parse -> decide -> kill, in two round trips however many there are to kill.
+     * Never throws: a failed list yields an all-zero outcome and a trace line, a kill that was
+     * not confirmed is traced and not retried. The decision is a round trip old when the kill
+     * arrives, so a session somebody attached to since is spared there. Logs one info line when
+     * there was anything to report (invisible UX — a log line, never UI).
      *
      * `protect` names sessions the caller is about to use (this window's own mapping after
      * reconcile): they are neither killed nor counted, however old — a user returning after
@@ -144,7 +148,7 @@ export class SessionReaper {
         if (listed === undefined) {
             return { killed: 0, orphansKept: 0, orphansTotal: 0 }; // already traced; never break the connect
         }
-        const { sessions, remoteNow } = listed;
+        const { sessions, remoteNow, bootedAt } = listed;
         if (remoteNow === undefined) {
             this.log.trace('tmux reaper: the remote clock did not come back — old sessions are not aged this pass');
         }
@@ -154,25 +158,18 @@ export class SessionReaper {
         const reapOptions = {
             minAgeSeconds: this.minAgeSeconds,
             orphanMaxAgeDays: remoteNow === undefined ? 0 : this.orphanMaxAgeDays,
+            bootedAt,
         };
-        let killed = 0;
-        let orphansTotal = 0;
-        let orphansKilled = 0;
-        for (const session of sessions) {
-            if (protect.has(session.name)) {
-                continue;
-            }
-            const verdict = reapVerdict(session, now, reapOptions);
-            if (verdict === 'orphan' || verdict === 'reap-orphan') {
-                orphansTotal++;
-            }
-            if ((verdict === 'reap-corpse' || verdict === 'reap-orphan') && await this.kill(session.name)) {
-                killed++;
-                if (verdict === 'reap-orphan') {
-                    orphansKilled++;
-                }
-            }
-        }
+        const verdicts = new Map(sessions
+            .filter(session => !protect.has(session.name))
+            .map(session => [session.name, reapVerdict(session, now, reapOptions)]));
+        const named = (...wanted: ReapVerdict[]): string[] =>
+            [...verdicts].filter(([, verdict]) => wanted.includes(verdict)).map(([name]) => name);
+        const reaped = new Set(named('reap-corpse', 'reap-orphan'));
+        const gone = await this.kill(sessions.filter(({ name }) => reaped.has(name)), { spareAttached: true });
+        const killed = gone.length;
+        const orphansTotal = named('orphan', 'reap-orphan').length;
+        const orphansKilled = gone.filter(name => verdicts.get(name) === 'reap-orphan').length;
 
         const outcome = { killed, orphansKept: orphansTotal - orphansKilled, orphansTotal };
         if (outcome.killed > 0 || outcome.orphansKept > 0) {
@@ -201,13 +198,7 @@ export class SessionReaper {
             return undefined; // list probe failed — already traced; never throw from a command
         }
 
-        let killed = 0;
-        for (const session of doomed) {
-            if (await this.kill(session.name)) {
-                killed++;
-            }
-        }
-
+        const killed = (await this.kill(doomed)).length;
         if (killed > 0) {
             this.log.info(`tmux: killed ${killed} persistent session(s) for this workspace`);
         }
@@ -230,7 +221,7 @@ export class SessionReaper {
 
     /** Snapshot the remote's sessions and its clock, or `undefined` if the probe itself
      * failed (distinct from "zero sessions", which is a normal empty array). */
-    private async listSessions(): Promise<{ sessions: TmuxSession[]; remoteNow: number | undefined } | undefined> {
+    private async listSessions(): Promise<{ sessions: TmuxSession[]; remoteNow?: number; bootedAt?: number } | undefined> {
         try {
             const result = await this.exec(buildListSessions(this.tmuxPath));
             const sessions = readListSessionsResult(result);
@@ -238,35 +229,35 @@ export class SessionReaper {
                 this.log.trace(`tmux reaper: list-sessions failed (rc ${result.code ?? 'unknown'}): ${result.stderr.trim()}`);
                 return undefined;
             }
-            return { sessions, remoteNow: parseListSessionsClock(result.stdout) };
+            return { sessions, remoteNow: parseListSessionsClock(result.stdout), bootedAt: parseListSessionsBoot(result.stdout) };
         } catch (err) {
             this.log.trace(`tmux reaper: list-sessions failed: ${errorText(err)}`);
             return undefined;
         }
     }
 
-    /** Kill one session; true iff it is confirmed gone — tmux exited 0, or reported the
-     * session already absent. A delivered command is NOT proof: tmux can refuse it (protocol
-     * skew, socket permissions) and the exit status can fail to come back. Anything else,
-     * a rejection (dead channel / missed deadline) included, is traced and swallowed so the
-     * remaining kills still run. */
-    private async kill(name: string): Promise<boolean> {
+    /** Kill `sessions` in one command and return the names of those confirmed gone: tmux killed
+     * them, or they were gone already. A new session that has the name by now is not touched. A delivered command is NOT proof: tmux can refuse it (protocol skew,
+     * socket permissions) and an answer can fail to come back. Anything else, a rejection
+     * (dead channel / missed deadline) included, is traced and swallowed. */
+    private async kill(sessions: readonly TmuxSession[], opts: { readonly spareAttached?: boolean } = {}): Promise<string[]> {
+        if (sessions.length === 0) {
+            return [];
+        }
+        const names = sessions.map(({ name }) => name);
         try {
-            const { stderr, code } = await this.exec(buildKillSession(name, this.tmuxPath));
-            const verdict = code === 0 ? 'killed' : classifyTmuxFailure(stderr, code);
-            if (verdict === 'killed' || verdict === 'absent') {
-                return true;
-            }
-            this.log.trace(`tmux reaper: kill-session ${name} not confirmed (${verdict}, rc ${code ?? 'unknown'})`);
-            return false;
+            const targets = sessions.map(({ name, createdEpoch }) => ({ name, created: createdEpoch }));
+            const { stdout } = await this.exec(buildKillSessions(targets, { ...opts, tmuxPath: this.tmuxPath }));
+            const verdicts = parseKillSessions(stdout, names.length);
+            names.forEach((name, index) => {
+                if (verdicts[index] !== 'gone') {
+                    this.log.trace(`tmux reaper: ${name} not killed (${verdicts[index]})`);
+                }
+            });
+            return names.filter((_name, index) => verdicts[index] === 'gone');
         } catch (err) {
-            this.log.trace(`tmux reaper: kill-session ${name} failed: ${errorText(err)}`);
-            return false;
+            this.log.trace(`tmux reaper: killing ${names.length} session(s) failed: ${errorText(err)}`);
+            return [];
         }
     }
-}
-
-/** Best-effort message from an unknown thrown value (for trace logs only). */
-function errorText(err: unknown): string {
-    return err instanceof Error ? err.message : String(err);
 }
