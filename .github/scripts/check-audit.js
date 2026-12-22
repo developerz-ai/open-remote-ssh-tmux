@@ -183,7 +183,8 @@ function main() {
     const { failures, warnings, accepted } = evaluate({
         // Asked for by name: under NODE_ENV=production npm leaves the dev dependencies out.
         all: npmAudit('--include=dev'),
-        production: npmAudit('--omit=dev'),
+        // An inherited `include=dev` setting would win over the omission alone.
+        production: npmAudit('--omit=dev', '--include=prod'),
         exceptions,
         today: new Date().toISOString().slice(0, 10),
     });

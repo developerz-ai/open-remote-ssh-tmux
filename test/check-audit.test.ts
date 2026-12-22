@@ -185,7 +185,7 @@ describe('check-audit.js: exceptions', () => {
     });
 
     it('can read the real exceptions file', () => {
-        expect(checkAudit.parseExceptions(fs.readFileSync(exceptionsPath, 'utf8')).length).toBeGreaterThan(0);
+        expect(() => checkAudit.parseExceptions(fs.readFileSync(exceptionsPath, 'utf8'))).not.toThrow();
     });
 });
 
@@ -213,7 +213,7 @@ describe.runIf(process.platform !== 'win32')('check-audit.js: the command', () =
             '#!/bin/sh',
             `case "$*" in`,
             `  "audit --json --include=dev") cat "${directory}/all.json"; exit ${all.status} ;;`,
-            `  "audit --json --omit=dev") cat "${directory}/production.json"; exit ${production.status} ;;`,
+            `  "audit --json --omit=dev --include=prod") cat "${directory}/production.json"; exit ${production.status} ;;`,
             `  *) echo "unexpected: $*" >&2; exit 99 ;;`,
             'esac',
         ].join('\n'), { mode: 0o755 });

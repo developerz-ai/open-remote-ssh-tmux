@@ -44,19 +44,22 @@ step_start() {
 }
 
 steps_finish() {
-  local i label log status first_failure=0
+  local i label log status seconds first_failure=0
   for i in "${!steps_pids[@]}"; do
     label=${steps_labels[i]}
     log=${steps_dir}/${label}.log
     status=0
     wait "${steps_pids[i]}" || status=$?
     unset 'steps_pids[i]' # reaped: its id is no longer ours to signal
+    # `read`, not `$(cat)`: bash loses its place when a trap runs while it reads a substitution
+    # ("trap: line 2: unexpected EOF"), and Ctrl-C then ended in status 2 instead of 130.
+    read -r seconds 2>/dev/null <"${steps_dir}/${label}.seconds" || seconds='?'
     if [[ ${status} -eq 0 ]]; then
-      echo "ok      ${label} ($(cat "${steps_dir}/${label}.seconds")s)"
+      echo "ok      ${label} (${seconds}s)"
       # vitest's counts, so a skipped test stays visible although the log is not shown.
       grep -E '^ +Tests  ' "${log}" || true
     else
-      echo "FAILED  ${label} (exit ${status}, $(cat "${steps_dir}/${label}.seconds" 2>/dev/null || echo '?')s)"
+      echo "FAILED  ${label} (exit ${status}, ${seconds}s)"
       sed 's/^/  | /' "${log}"
       [[ ${first_failure} -ne 0 ]] || first_failure=${status}
     fi

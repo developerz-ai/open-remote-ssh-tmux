@@ -7,23 +7,27 @@
 // Newest by semver precedence, not by `git tag --sort=-v:refname`: git sorts v1.2.1-beta.0
 // above v1.2.1, so once 1.2.1 was out the next preview would have been the older 1.2.1-beta.1.
 //
-// The one time it is an existing version: when the newest tag is a preview of the very commit
-// checked out. A run that died after creating its tag is then finished by running it again
-// (release.sh adds what the release lacks) instead of being left behind for a second preview.
+// The one time it is an existing version: when the commit checked out was already tagged as a
+// preview. A run that died after creating its tag is then finished by running it again
+// (release.sh adds what the release lacks), and an old run never becomes the newest preview.
 
 const { execFileSync } = require('child_process');
 const semver = require('semver');
 
+function newestFirst(tags) {
+    return semver.rsort(tags.filter(tag => tag.startsWith('v') && semver.valid(tag) !== null));
+}
+
 /** `tags`: every tag of the repository; `tagsHere`: those on the commit checked out. */
 function nextPreview(tags, tagsHere = []) {
-    const versions = tags.filter(tag => tag.startsWith('v') && semver.valid(tag) !== null);
-    if (versions.length === 0) {
+    const [newest] = newestFirst(tags);
+    if (newest === undefined) {
         throw new Error('no version tag (v1.2.3) to number a preview after');
     }
 
-    const newest = semver.rsort(versions)[0];
-    if (tagsHere.includes(newest) && semver.prerelease(newest)?.[0] === 'beta') {
-        return semver.valid(newest);
+    const [here] = newestFirst(tagsHere);
+    if (here !== undefined && semver.prerelease(here)?.[0] === 'beta') {
+        return here.slice(1);
     }
     // After a prerelease that sorts above `beta` (v1.2.1-rc.0) the beta of that same version
     // would be older, and could exist already: go on from the patch after it.

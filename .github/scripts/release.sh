@@ -6,7 +6,7 @@
 # Safe to re-run at any point. A published vsix is never replaced, because users may already
 # have it and builds are not byte-identical: the released file is downloaded over <file.vsix>
 # instead, so that whatever is done with it next (Open VSX) uses the same bytes. What a
-# half-finished release lacks is added, and notes of ours that state another checksum are
+# half-finished release lacks is added, and a checksum in our notes that is not the vsix's is
 # corrected. Needs GH_TOKEN, GITHUB_REPOSITORY and GITHUB_SERVER_URL.
 set -euo pipefail
 
@@ -72,12 +72,16 @@ has_asset() {
 }
 is_draft=$(jq .isDraft <<<"${release}")
 
-# Our notes state a checksum, so they follow the vsix; notes someone wrote by hand are left alone.
-notes_are_ours() {
-  jq --exit-status --arg heading "${CHECKSUM_HEADING}" '.body == "" or (.body | contains($heading))' <<<"${release}" >/dev/null
-}
-notes_state_checksum() {
-  jq --exit-status --arg checksum "$(checksum_in "${vsix}.sha256")" '.body | contains($checksum)' <<<"${release}" >/dev/null
+# Put into ${work}/notes.md what the release's notes should say, and fail when they say it already.
+# Only the checksum follows the vsix: the rest may have been edited since, or written by hand.
+notes_to_correct() {
+  if jq --exit-status '.body == ""' <<<"${release}" >/dev/null; then
+    write_notes
+    return
+  fi
+  jq --raw-output --arg checksum "$(checksum_in "${vsix}.sha256")" \
+    '.body | sub("(?<heading>## Checksum \\(SHA-256\\)\\s+(```\\s*)?)[^\\s`]+"; .heading + $checksum)' <<<"${release}" >"${work}/notes.md" || exit 1
+  ! jq --raw-output .body <<<"${release}" | cmp --quiet - "${work}/notes.md"
 }
 
 if [[ "${is_draft}" == false ]] && has_asset "${asset}"; then
@@ -95,9 +99,8 @@ if [[ "${is_draft}" == false ]] && has_asset "${asset}"; then
     gh release upload "${tag}" "${vsix}.sha256" --clobber
   fi
   # A run that uploaded its files and then failed to edit the notes left an older checksum there.
-  if notes_are_ours && ! notes_state_checksum; then
+  if notes_to_correct; then
     echo "Correcting the checksum in the notes"
-    write_notes
     gh release edit "${tag}" --notes-file "${work}/notes.md"
   fi
   exit
@@ -105,10 +108,14 @@ fi
 
 echo "Completing release ${tag} with this build"
 write_checksum
+# Before the vsix: were this run cut off between the two, the next would find a released vsix
+# beside the checksum of another build, and could only refuse it.
+if has_asset "${asset}.sha256"; then
+  gh release delete-asset "${tag}" "${asset}.sha256" --yes
+fi
 gh release upload "${tag}" "${vsix}" "${vsix}.sha256" --clobber
 edits=()
-if notes_are_ours; then
-  write_notes
+if notes_to_correct; then
   edits+=(--notes-file "${work}/notes.md")
 fi
 if [[ "${is_draft}" == true ]]; then

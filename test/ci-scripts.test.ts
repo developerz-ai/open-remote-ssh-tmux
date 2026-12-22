@@ -11,6 +11,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 // against stub tools on PATH, and real git and files. They target the Linux runners, so they are
 // tested there only: macOS still ships bash 3.2.
 
+// `git commit -a` runs the hook, and so this suite, with GIT_INDEX_FILE naming the index it is
+// about to commit: the git commands below would write their fixtures into it.
+for (const name of Object.keys(process.env).filter(variable => variable.startsWith('GIT_'))) {
+    delete process.env[name];
+}
+
 const root = path.resolve(__dirname, '..');
 const scripts = path.join(root, '.github', 'scripts');
 
@@ -313,6 +319,7 @@ const files = rest.filter((arg, i) => /\\.(vsix|sha256)$/.test(arg) && !/^--/.te
 const upload = target => files.forEach(file => {
     const name = path.basename(file);
     if (target.assets.some(entry => entry.name === name) && !rest.includes('--clobber')) fail('asset already exists: ' + name);
+    if (process.env.CUT_OFF_BEFORE === name) { save(target); fail('connection reset'); }
     fs.copyFileSync(file, at(name));
     target.assets = target.assets.filter(entry => entry.name !== name).concat({ name, state: 'uploaded' });
 });
@@ -325,6 +332,7 @@ else if (verb === 'create') {
     save(created);
 }
 else if (verb === 'upload') { upload(release); save(release); }
+else if (verb === 'delete-asset') { save({ ...release, assets: release.assets.filter(entry => entry.name !== rest[0]) }); }
 else if (verb === 'download') {
     if (!release.assets.some(entry => entry.name === value('--pattern'))) fail('no assets match the file pattern');
     fs.copyFileSync(at(value('--pattern')), value('--output'));
@@ -417,6 +425,30 @@ else fail('unexpected: gh release ' + verb);
 
             expect(status, output).toBe(0);
             expect(readAsset(asset)).toBe('built now');
+            expect(verifies()).toBe(true);
+            expect(readRelease().body).toContain(sha256('built now'));
+        });
+
+        it('corrects the checksum only, keeping what was added to the notes since', () => {
+            const body = (checksum: string) => `Release v1.0.0\n\n## Checksum (SHA-256)\n\`\`\`\n${checksum}\n\`\`\`\n\n**Upgrading:** read this first.\n`;
+            existing({ [asset]: 'released', [`${asset}.sha256`]: `${sha256('released')}  ${asset}\n` }, { body: body(sha256('lost build')) });
+            const { status, output } = release();
+
+            expect(status, output).toBe(0);
+            expect(readRelease().body.trim()).toBe(body(sha256('released')).trim());
+        });
+
+        // Cut off after the vsix, beside the checksum of the build before it: the next run took
+        // the pair for a tampered release and refused it, every time.
+        it('finishes on the retry after an upload was cut off beside a leftover checksum', () => {
+            existing({ [`${asset}.sha256`]: `${sha256('lost build')}  ${asset}\n` });
+            expect(release([], { CUT_OFF_BEFORE: `${asset}.sha256` }).status).not.toBe(0);
+            expect(readAsset(asset)).toBe('built now');
+            fs.writeFileSync(vsix, 'built again');
+            const { status, output } = release();
+
+            expect(status, output).toBe(0);
+            expect(readAsset(asset), 'users may already have it').toBe('built now');
             expect(verifies()).toBe(true);
             expect(readRelease().body).toContain(sha256('built now'));
         });
@@ -649,12 +681,17 @@ describe('next-preview.js', () => {
     });
 
     // A run that died after publishing the tag: running it again finishes that preview.
-    it('is the newest preview again when that one was made from this very commit', () => {
+    it('is the same preview again on a commit that has one', () => {
         expect(nextPreview(['v1.5.1', 'v1.5.2-beta.0'], ['v1.5.2-beta.0'])).toBe('1.5.2-beta.0');
+        expect(nextPreview(['v1.5.2-beta.0+linux', 'v1.5.2-beta.0'], ['v1.5.2-beta.0+linux']), 'that tag, not its twin').toBe('1.5.2-beta.0+linux');
     });
 
-    it('is a new version when this commit has a tag, but not the newest preview\'s', () => {
-        expect(nextPreview(['v1.5.2-beta.0', 'v1.5.2-beta.1'], ['v1.5.2-beta.0'])).toBe('1.5.2-beta.2');
+    // Its old commit under a new number would have become the newest preview.
+    it('stays the old preview when a failed run is repeated after a newer one', () => {
+        expect(nextPreview(['v1.5.2-beta.0', 'v1.5.2-beta.1'], ['v1.5.2-beta.0'])).toBe('1.5.2-beta.0');
+    });
+
+    it('is a new version when the newest tag on this commit is no preview', () => {
         expect(nextPreview(['v1.5.2-beta.0', 'v1.5.2'], ['v1.5.2-beta.0', 'v1.5.2'])).toBe('1.5.3-beta.0');
         expect(nextPreview(['v1.5.2-rc.0'], ['v1.5.2-rc.0'])).toBe('1.5.3-beta.0');
     });
