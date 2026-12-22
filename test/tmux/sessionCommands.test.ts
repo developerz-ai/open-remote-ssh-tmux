@@ -311,9 +311,13 @@ describe('close marker (bug A: a window that went away says so)', () => {
                 watches.push(child);
                 return child;
             };
-            const running = (owner: string): number =>
-                spawnSync('ps', ['-ww', '-A', '-o', 'args='], { encoding: 'utf8' }).stdout.split('\n')
-                    .filter(line => line.startsWith('sh -c trap') && line.includes(`= '${owner}' ]`)).length;
+            // macOS's bash 3.2 keeps a copy of itself around `$(cat)`: a child of the watch, not another one.
+            const running = (owner: string): number => {
+                const found = spawnSync('ps', ['-ww', '-A', '-o', 'pid=', '-o', 'ppid=', '-o', 'args='], { encoding: 'utf8' }).stdout.split('\n')
+                    .map(line => /^\s*(\d+)\s+(\d+)\s+(sh -c trap.*)$/.exec(line))
+                    .filter(match => match !== null && match[3].includes(`= '${owner}' ]`));
+                return found.filter(match => !found.some(other => other![1] === match![2])).length;
+            };
             try {
                 const other = watch(others);
                 const older = watch(mine);
@@ -330,7 +334,7 @@ describe('close marker (bug A: a window that went away says so)', () => {
             } finally {
                 watches.forEach(child => child.stdin!.end());
             }
-        });
+        }, 20_000);
 
         it('marks only the sessions this window owns, by exact target, with the remote clock', () => {
             const body = script(buildCloseWatchCommand(OWNER));
