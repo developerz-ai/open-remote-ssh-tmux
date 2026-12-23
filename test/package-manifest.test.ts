@@ -404,6 +404,57 @@ describe('package.json manifest drift guard', () => {
             }
         });
 
+        // The 16 reported tar advisories (and six more) all match tar 7.5.24;
+        // the strictest floor among them (GHSA-7c32-79xj-j3jp) needs 8.0.2.
+        // Enforce from the resolved tree alone, as with basic-ftp above: a
+        // manifest pin that drifts back to 7, or a nested affected copy, fails.
+        function tarAdvisoryViolations(packages: Record<string, JsonObject>, pins: Record<string, string>): string[] {
+            const versions: Record<string, unknown> = {
+                'overrides.tar': pins.tar,
+                'node_modules/tar': packages['node_modules/tar']?.version,
+            };
+            for (const [location, installed] of Object.entries(packages)) {
+                if (location.endsWith('/node_modules/tar')) {
+                    versions[location] = installed.version;
+                }
+            }
+            return Object.entries(versions)
+                .filter(([, version]) => typeof version !== 'string' || !satisfies(version, '>=8.0.2'))
+                .map(([location, version]) => `${location}: ${String(version)}`);
+        }
+
+        it('requires tar >=8.0.2 in the manifest and every lockfile copy', () => {
+            // Self-contained: this guard lives in `maintenance tools`, not the
+            // `root dependency overrides` block that owns LockPackages/pinsUnderTest.
+            // Read the two sources it actually checks: the manifest pin and the
+            // resolved lockfile tree, both of which the repo refreshes together.
+            const violations = tarAdvisoryViolations(
+                readPackageLockJson().packages as Record<string, JsonObject>,
+                readPackageJson().overrides as Record<string, string>
+            );
+            expect(violations, `tar must be >=8.0.2 (16 reported advisories): ${violations.join('; ')}`).toEqual([]);
+        });
+
+        it.each(['7.5.24', '8.0.0', '8.0.1'])('rejects affected tar %s in either the pin or the resolved tree', version => {
+            const patchedPackages = { 'node_modules/tar': { version: '8.0.2' } };
+            const vulnerablePackages = { 'node_modules/tar': { version } };
+            expect(tarAdvisoryViolations(patchedPackages, { tar: version }))
+                .toEqual([`overrides.tar: ${version}`]);
+            expect(tarAdvisoryViolations(vulnerablePackages, { tar: '8.0.2' }))
+                .toEqual([`node_modules/tar: ${version}`]);
+            expect(tarAdvisoryViolations(vulnerablePackages, { tar: version }))
+                .toEqual([`overrides.tar: ${version}`, `node_modules/tar: ${version}`]);
+        });
+
+        it('rejects a nested affected tar even when the pin and hoisted copy are patched', () => {
+            const packages = {
+                'node_modules/tar': { version: '8.0.2' },
+                'node_modules/pacote/node_modules/tar': { version: '7.5.24' },
+            };
+            expect(tarAdvisoryViolations(packages, { tar: '8.0.2' }))
+                .toEqual(['node_modules/pacote/node_modules/tar: 7.5.24']);
+        });
+
         it('preserves maintenance commands and the seven-day pinact cooldown', () => {
             expect(scripts['update:artifacts']).toBe('artifact update');
             expect(scripts['update:ci']).toBe('PINACT_MIN_AGE=7 pinact run --update');
@@ -535,9 +586,9 @@ describe('package.json manifest drift guard', () => {
         });
 
         it('routes postinstall through npm run update:dts and invokes the installed binary, never npx', () => {
-            // The ssh2 patcher now runs ahead of the typings step (its wiring is
-            // guarded by test/package-ssh2.test.ts); the dts routing itself is unchanged.
-            expect(scripts['postinstall']).toBe('node scripts/patch-ssh2.js && npm run update:dts');
+            // Both patchers run ahead of the typings step (their wiring is guarded by
+            // test/package-ssh2.test.ts and test/patch-pacote.test.ts); dts routing is unchanged.
+            expect(scripts['postinstall']).toBe('node scripts/patch-ssh2.js && node scripts/patch-pacote.js && npm run update:dts');
             // The installed binary's name is `dts` (@vscode/dts's bin); `vscode-dts` is the
             // deprecated pre-rename package and must not come back in any form.
             expect(scripts['update:dts']).toMatch(/\bdts\b/);
@@ -733,8 +784,9 @@ describe('root dependency overrides', () => {
     //
     // `minimatch`, `pacote`, `semver` and `tar` cover what `@zokugun/artifact` pins exactly
     // (minimatch GHSA proto-key cache bypass; pacote 21's sigstore <=4.1.1; semver 7.8.5's
-    // range ReDoS; tar GHSA-ph3c-p786-j4rp, fixed in 7.5.24). tar stays on 7: pacote cannot
-    // extract with tar 8's API, and `update:artifacts` depends on it.
+    // range ReDoS; the 22 tar advisories fixed in 8.x). tar is pinned on 8.x because every
+    // reported tar advisory matches 7.5.24, and no 7.x release fixes them. Pacote still
+    // ships tar 7's stream API, so scripts/patch-pacote.js adapts it at install time.
     const EXPECTED_OVERRIDE_NAMES = ['basic-ftp', 'glob', 'minimatch', 'pacote', 'semver', 'tar', 'undici'];
 
     /**
