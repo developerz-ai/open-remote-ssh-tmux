@@ -49,7 +49,7 @@
 	},
 	"dependencies": {
 		"@zokugun/is-it-type": "0.8.1",
-		"glob": "14.0.8",
+		"glob": "14.0.9",
 		"semver": "7.8.6",
 		"simple-socks": "git+https://github.com/jeanp413/simple-socks#2ac739301a82d6baff04804ed494436a026acb60",
 		"socks": "2.8.11",
@@ -69,12 +69,12 @@
 		"@vscode/vsce": "4.1.1",
 		"@zokugun/artifact": "0.13.1",
 		"eslint": "10.16.0",
-		"eslint-plugin-jsdoc": "65.7.4",
+		"eslint-plugin-jsdoc": "65.7.5",
 		"fixpack": "4.0.0",
 		"husky": "9.1.7",
 		"lint-staged": "17.7.0",
 		"release-it": "21.2.0",
-		"rimraf": "6.1.4",
+		"rimraf": "6.1.5",
 		"taze": "21.3.0",
 		"ts-loader": "9.6.2",
 		"tsc-watch": "7.2.1",
@@ -590,11 +590,11 @@
 	],
 	"overrides": {
 		"basic-ftp": "6.2.6",
-		"glob": "14.0.8",
+		"glob": "14.0.9",
 		"minimatch": "11.0.18",
 		"pacote": "22.0.2",
 		"semver": "7.8.6",
-		"tar": "7.5.24",
+		"tar": "8.1.12",
 		"undici": "7.30.5"
 	},
 	"keywords": [
