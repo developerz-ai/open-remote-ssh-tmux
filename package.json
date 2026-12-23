@@ -50,6 +50,7 @@
 	},
 	"dependencies": {
 		"@zokugun/is-it-type": "0.8.1",
+		"es-toolkit": "1.53.1",
 		"glob": "14.0.8",
 		"semver": "7.8.6",
 		"simple-socks": "git+https://github.com/jeanp413/simple-socks#2ac739301a82d6baff04804ed494436a026acb60",
@@ -591,6 +592,7 @@
 	],
 	"overrides": {
 		"basic-ftp": "6.2.6",
+		"es-toolkit": "1.53.1",
 		"glob": "14.0.8",
 		"minimatch": "11.0.18",
 		"pacote": "22.0.2",

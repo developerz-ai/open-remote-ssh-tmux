@@ -787,7 +787,10 @@ describe('root dependency overrides', () => {
     // range ReDoS; the 22 tar advisories fixed in 8.x). tar is pinned on 8.x because every
     // reported tar advisory matches 7.5.24, and no 7.x release fixes them. Pacote still
     // ships tar 7's stream API, so scripts/patch-pacote.js adapts it at install time.
-    const EXPECTED_OVERRIDE_NAMES = ['basic-ftp', 'glob', 'minimatch', 'pacote', 'semver', 'tar', 'undici'];
+    // `es-toolkit` covers GHSA-mc5p-3gj7-h877 (compat template compiles options into
+    // executable source; affects >=1.26.0, <1.53.1, patched in 1.53.1), pulled in via
+    // @zokugun/artifact and the commitlint packages.
+    const EXPECTED_OVERRIDE_NAMES = ['basic-ftp', 'es-toolkit', 'glob', 'minimatch', 'pacote', 'semver', 'tar', 'undici'];
 
     /**
      * The pins the checks below run against: the manifest's `overrides` map,
@@ -930,6 +933,59 @@ describe('root dependency overrides', () => {
 
     it('accepts the patched basic-ftp 6.2.6 pin and resolution', () => {
         expect(basicFtpAdvisoryViolations({ 'node_modules/basic-ftp': { version: '6.2.6' } }, { 'basic-ftp': '6.2.6' }))
+            .toEqual([]);
+    });
+
+    /** Require the upstream patched release, independently of npm's advisory feed. */
+    function esToolkitAdvisoryViolations(packages: LockPackages, pins: Record<string, string>): string[] {
+        const versions: Record<string, unknown> = {
+            'overrides.es-toolkit': pins['es-toolkit'],
+            'node_modules/es-toolkit': packages['node_modules/es-toolkit']?.version,
+        };
+        for (const [location, installed] of Object.entries(packages)) {
+            if (location.endsWith('/node_modules/es-toolkit')) {
+                versions[location] = installed.version;
+            }
+        }
+        return Object.entries(versions)
+            .filter(([, version]) => typeof version !== 'string' || !satisfies(version, '>=1.53.1'))
+            .map(([location, version]) => `${location}: ${String(version)}`);
+    }
+
+    // GHSA-mc5p-3gj7-h877 affects >=1.26.0, <1.53.1 and names 1.53.1 as patched; do not
+    // infer an earlier release is safe. Equality with the manifest is not sufficient.
+    it('requires es-toolkit >=1.53.1 in the manifest and every lockfile copy', () => {
+        const violations = esToolkitAdvisoryViolations(readPackageLockJson().packages as LockPackages, pinsUnderTest());
+        expect(violations, `es-toolkit must be >=1.53.1: ${violations.join('; ')}`).toEqual([]);
+    });
+
+    it.each(['1.51.0', '1.53.0'])('rejects es-toolkit %s in either the manifest or resolved tree', version => {
+        const patchedPackages = { 'node_modules/es-toolkit': { version: '1.53.1' } };
+        const vulnerablePackages = { 'node_modules/es-toolkit': { version } };
+        expect(esToolkitAdvisoryViolations(patchedPackages, { 'es-toolkit': version }))
+            .toEqual([`overrides.es-toolkit: ${version}`]);
+        expect(esToolkitAdvisoryViolations(vulnerablePackages, { 'es-toolkit': '1.53.1' }))
+            .toEqual([`node_modules/es-toolkit: ${version}`]);
+        expect(esToolkitAdvisoryViolations(vulnerablePackages, { 'es-toolkit': version }))
+            .toEqual([`overrides.es-toolkit: ${version}`, `node_modules/es-toolkit: ${version}`]);
+    });
+
+    it.each(['1.51.0', '1.53.0'])('rejects a nested es-toolkit %s even when the pin and hoisted copy are patched', version => {
+        const packages = {
+            'node_modules/es-toolkit': { version: '1.53.1' },
+            'node_modules/@zokugun/artifact/node_modules/es-toolkit': { version },
+        };
+        expect(esToolkitAdvisoryViolations(packages, { 'es-toolkit': '1.53.1' }))
+            .toEqual([`node_modules/@zokugun/artifact/node_modules/es-toolkit: ${version}`]);
+    });
+
+    it('rejects a missing es-toolkit override even when the resolution is patched', () => {
+        expect(esToolkitAdvisoryViolations({ 'node_modules/es-toolkit': { version: '1.53.1' } }, {}))
+            .toEqual(['overrides.es-toolkit: undefined']);
+    });
+
+    it('accepts the patched es-toolkit 1.53.1 pin and resolution', () => {
+        expect(esToolkitAdvisoryViolations({ 'node_modules/es-toolkit': { version: '1.53.1' } }, { 'es-toolkit': '1.53.1' }))
             .toEqual([]);
     });
 
