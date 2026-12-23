@@ -190,9 +190,28 @@ export class RigSession {
         return this.run([RIG_TMUX, ...args].map(escapeShellArg).join(' '));
     }
 
-    /** Fresh tmux state for this user: no server, no stray clients or holders. */
+    /**
+     * Fresh tmux state for this user: no server, no clients or holders, and nothing on its way to
+     * becoming one. Tests may end while a terminal is still being launched.
+     *
+     * Never with `kill-server`. A client whose command list gets to its `new-session` just after
+     * that leaves a server that is told to exit and has a session: it stays, and refuses every
+     * client from then on, the next `kill-server` too. Or the client comes a moment later and
+     * starts a new server, whose session the next test finds in its first slot.
+     *
+     * Everything is stopped first, so that nothing can start anything while its children (panes,
+     * the shell jobs of a command list) are killed; and looked for again until there is nothing.
+     */
     async resetTmux(): Promise<void> {
-        await this.run(`${RIG_TMUX} kill-server 2>/dev/null; pkill -KILL -u "$(id -u)" -x script; pkill -KILL -u "$(id -u)" -x sleep; true`);
+        const ours = `-u "$(id -u)" '^(script|tmux: (client|server))$'`;
+        await this.run([
+            `while pkill -STOP ${ours}; do`,
+            `pkill -KILL -P "$(pgrep -d , ${ours})"`,
+            `pkill -KILL ${ours}`,
+            'sleep 0.05',
+            'done',
+            'pkill -KILL -u "$(id -u)" -x sleep; true',
+        ].join('\n'));
     }
 
     /** Session names on this user's server (empty when no server runs). */
@@ -247,6 +266,8 @@ export class RigSession {
             'mkfifo "$d/in"',
             'sleep 86400 < /dev/null > "$d/in" 2>/dev/null &',
             `TERM=xterm-256color setsid script -qfc ${escapeShellArg(command)} /dev/null < "$d/in" > /dev/null 2>&1 &`,
+            // Not before it is `script`: until then `resetTmux` cannot tell it from any other shell.
+            'while grep -qxE "sh|setsid" "/proc/$!/comm" 2>/dev/null; do sleep 0.01; done',
             'echo $!',
         ].join('\n'));
         return Number(pid);

@@ -71,6 +71,28 @@ describeRig('a tab that closes or changes hands (real tmux)', target => {
     const ownerOf = async (session: string): Promise<string> =>
         (await observer.tmux('show-options', '-v', '-t', `=${session}:`, '@orst_owner')).stdout.trim();
 
+    // `resetTmux` itself: two tests below end while a terminal is being launched. Its command list
+    // reaches `new-session` here just after the server was told to exit.
+    it('starts from a clean remote although the last test left a server that refuses every client', async () => {
+        await observer.ok([
+            'd=$(mktemp -d); mkfifo "$d/started" "$d/go"',
+            `${RIG_TMUX} run-shell "echo > $d/started; cat $d/go" ';' new-session -d -s late > /dev/null 2>&1 &`,
+            'cat "$d/started"',
+            'server=$(pgrep -u "$(id -u)" -x "tmux: server")',
+            `kill -STOP $!; ${RIG_TMUX} kill-server`,
+            'echo > "$d/go"',
+            'timeout 10 sh -c "until pgrep -P $server -x bash; do sleep 0.1; done"', // the pane of `late`
+            'kill -KILL $!',
+        ].join('\n'));
+        const refused = await observer.tmux('new-session', '-d', '-s', 'refused');
+        expect(refused.code).not.toBe(0);
+
+        await observer.resetTmux();
+
+        expect(await observer.tmux('new-session', '-d', '-s', 'fresh')).toMatchObject({ code: 0, stderr: '' });
+        expect(await observer.sessionNames()).toEqual(['fresh']);
+    });
+
     it('ends the session right after VS Code has ended the process, and frees the slot', async () => {
         const first = await open();
         const started = Date.now();
