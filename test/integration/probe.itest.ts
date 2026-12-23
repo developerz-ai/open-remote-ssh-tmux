@@ -57,11 +57,10 @@ describeRig('probeTmux restores a deleted server socket (real tmux)', target => 
         rig = await RigSession.open(target, WORKERS.socketRecovery);
     });
 
-    /** Every tmux server of this user, reachable or not: `kill-server` alone cannot reach one
-     * whose socket a test deleted. */
+    /** Every tmux server of this user, and the socket directory. */
     async function killAllServers(): Promise<void> {
         await rig.resetTmux();
-        await rig.run('pkill -KILL -U "$(id -u)" -x "tmux: server"; rm -rf "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"; true');
+        await rig.run('rm -rf "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"');
     }
 
     const serverPids = async () => (await rig.ok('pgrep -U "$(id -u)" -x "tmux: server" | sort | tr "\\n" " "')).trim();

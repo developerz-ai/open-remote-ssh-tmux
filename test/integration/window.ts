@@ -100,6 +100,9 @@ export class RigWindow {
 
     private async launch(options: vscode.TerminalOptions): Promise<void> {
         const args = typeof options.shellArgs === 'string' ? [options.shellArgs] : options.shellArgs ?? [];
+        if (!args.includes('-s')) {
+            throw new Error(`the provider answered with a plain shell instead of a session:\n${this.log.join('\n')}`);
+        }
         const session = args[args.indexOf('-s') + 1];
         const holderPid = await this.rig.spawnHeldClient(options.shellPath ?? RIG_TMUX, args);
         this.opened.push({ session, holderPid });
