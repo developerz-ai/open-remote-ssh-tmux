@@ -984,6 +984,14 @@ describe('root dependency overrides', () => {
             .toEqual(['overrides.es-toolkit: undefined']);
     });
 
+    // Only developer tools use it. As a runtime dependency an advisory in it could never be
+    // excepted (check-audit.js), for code that is not in the .vsix.
+    it('keeps es-toolkit out of the runtime dependencies', () => {
+        const packages = readPackageLockJson().packages as LockPackages;
+        expect((readPackageJson().dependencies as Record<string, string>)['es-toolkit']).toBeUndefined();
+        expect(packages['node_modules/es-toolkit']).toMatchObject({ dev: true });
+    });
+
     it('accepts the patched es-toolkit 1.53.1 pin and resolution', () => {
         expect(esToolkitAdvisoryViolations({ 'node_modules/es-toolkit': { version: '1.53.1' } }, { 'es-toolkit': '1.53.1' }))
             .toEqual([]);
