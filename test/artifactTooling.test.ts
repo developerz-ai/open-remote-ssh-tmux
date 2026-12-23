@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { satisfies } from 'semver';
 import { afterEach, describe, expect, it } from 'vitest';
 
 // `npm run update:artifacts` (@zokugun/artifact) fetches its templates through pacote, which
@@ -29,7 +30,7 @@ describe('update:artifacts tooling', () => {
         const fromArtifact = (name: string) => require.resolve(name, { paths: [path.dirname(require.resolve('@zokugun/artifact/package.json'))] });
         // eslint-disable-next-line @typescript-eslint/no-require-imports
         const tarVersion = (require(fromArtifact('tar/package.json')) as { version: string }).version;
-        expect(tarVersion, 'the artifact tree must resolve tar >= 8.0.2').toMatch(/^8\./);
+        expect(satisfies(tarVersion, '>=8.0.2'), `the artifact tree must resolve tar >= 8.0.2, got ${tarVersion}`).toBe(true);
 
         const source = tempDir();
         fs.mkdirSync(path.join(source, 'package'));

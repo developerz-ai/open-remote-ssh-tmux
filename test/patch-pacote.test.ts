@@ -205,12 +205,12 @@ describe('scripts/patch-pacote.js', () => {
     });
 
     it('fails when the installed version differs from the manifest pin', () => {
-        fixture = makeFixture({ installedVersion: '21.0.0', manifestPin: '21.0.0' });
+        fixture = makeFixture({ installedVersion: '21.0.0' });
         const before = fs.readFileSync(fixture.fetcherPath);
         const result = fixture.run();
-        // 21.0.0 != the script's TARGET (22.0.2): the target guard fires first.
         expect(result.status).toBe(1);
         expect(result.stderr).toContain('21.0.0');
+        expect(result.stderr).toContain(TARGET);
         expect(fs.readFileSync(fixture.fetcherPath).equals(before)).toBe(true);
     });
 
