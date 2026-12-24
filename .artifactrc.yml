@@ -9,12 +9,19 @@ artifacts:
       # actions/stale copy contradicted its windows. Never restore it.
       .github/workflows/mod-stale-issue-pr.yml:
         if_missing: skip
+      # Deleted on purpose: no git hooks, CI runs every check they ran.
+      .husky/**:
+        if_missing: skip
+      .lintstagedrc.yml:
+        if_missing: skip
       # The toolchain is on Node 24 LTS; this artifact's "20" variant ships v20.20.2.
       .nvmrc:
         if_exists: skip
   "@daiyam/artifact-lang-ts":
     version: 0.10.6
     update:
+      .lintstagedrc.yml:
+        if_missing: skip
       .xo-config.json:
         if_missing: skip
       tsconfig.base.json:

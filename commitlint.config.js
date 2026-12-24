@@ -25,10 +25,10 @@
 // like a hand-written commit.
 //
 // `chore` is allowed because the follow-up lane chooses that type itself and
-// reads no setting from this repository: refusing it would block every
-// automated follow-up commit at the husky hook and fail CI's "Lint commit"
-// step on the branch's own history. Every other rule — the 200-character body
-// line limit, the subject rules, the header pattern — still applies to it.
+// reads no setting from this repository: refusing it would fail CI's "Lint
+// commits and title" step on every branch that lane writes to. Every other
+// rule — the 200-character body line limit, the subject rules, the header
+// pattern — still applies to it.
 
 // The header pattern of the parser this config runs under
 // (conventional-changelog-conventionalcommits): `type`, optional `(scope)`,
