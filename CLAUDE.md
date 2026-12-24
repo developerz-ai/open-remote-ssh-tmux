@@ -251,6 +251,8 @@ for any change to the tmux terminal layer.
   Body lines ≤ 200 chars. (`chore` is allowed for the platform's automated
   follow-up commits — see `commitlint.config.js`; prefer a specific type by hand.)
   `test/commitlint-policy.test.ts` keeps this list equal to the config.
+  The PR title becomes the subject on `main` with ` (#<number>)` behind it, 100 characters at most
+  in all: PR CI lints that too, and again when you edit the title.
 - Branch off `main`; never commit straight to it.
 - **Fork hygiene:** we track upstream `jeanp413/open-remote-ssh`. Keep the tmux
   changes isolated and well-labelled (their own `src/tmux/*` module) so upstream
