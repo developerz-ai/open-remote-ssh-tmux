@@ -566,6 +566,14 @@ describe('moderation workflows', () => {
         expect(artifactrc).toMatch(/^ {6}\.github\/workflows\/mod-stale-issue-pr\.yml:\n {8}if_missing: skip$/m);
     });
 
+    // Both artifacts ship .lintstagedrc.yml; only artifact-lang-js ships .husky.
+    it('stops update:artifacts from restoring the deleted git hooks', () => {
+        const artifactrc = fs.readFileSync(path.join(root, '.artifactrc.yml'), 'utf8');
+
+        expect(artifactrc.match(/^ {6}\.husky\/\*\*:\n {8}if_missing: skip$/gm)).toHaveLength(1);
+        expect(artifactrc.match(/^ {6}\.lintstagedrc\.yml:\n {8}if_missing: skip$/gm)).toHaveLength(2);
+    });
+
     it('keeps locking long-closed threads', () => {
         expect(readWorkflow('mod-lock-closed-threads.yml')).toContain('dessant/lock-threads@');
     });
