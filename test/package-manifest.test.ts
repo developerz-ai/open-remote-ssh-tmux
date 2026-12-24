@@ -576,8 +576,8 @@ describe('package.json manifest drift guard', () => {
         });
 
         // The pre-rename `vscode-dts` package is deprecated upstream and its tree carries
-        // glob@7/minimatch findings with no in-range fix — `npm audit` (which gates every
-        // commit via lint-staged) fails the moment it is reintroduced. Keep it out for good.
+        // glob@7/minimatch findings with no in-range fix — the weekly `npm audit`
+        // fails the moment it is reintroduced. Keep it out for good.
         it('the deprecated vscode-dts package stays removed from both manifest and lockfile', () => {
             expect(devDependencies['vscode-dts'], 'vscode-dts is deprecated for @vscode/dts — do not reintroduce it').toBeUndefined();
             expect((pkg.dependencies as Record<string, string> | undefined)?.['vscode-dts']).toBeUndefined();

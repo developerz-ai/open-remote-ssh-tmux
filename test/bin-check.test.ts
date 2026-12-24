@@ -12,9 +12,8 @@ interface Run {
     calls: string[];
 }
 
-// bin/check is the local gate, the pre-commit hook's second half and release-it's
-// `before:init`: any failing step must fail it, and be readable. A stub npm on PATH stands in
-// for the steps themselves; CI and every commit run the real ones.
+// bin/check is the local gate and release-it's `before:init`: any failing step must fail it,
+// and be readable. A stub npm on PATH stands in for the steps themselves; CI runs the real ones.
 describe.runIf(process.platform !== 'win32')('bin/check', { timeout: 20_000 }, () => {
     let directory: string;
     let calls: string;
@@ -158,10 +157,6 @@ describe.runIf(process.platform !== 'win32')('bin/check', { timeout: 20_000 }, (
         expect(status).toBe(1);
         expect(output).toContain('docker');
         expect(calls).toEqual([]);
-    });
-
-    it('--no-lint leaves only the lint step out', async () => {
-        expect((await run(['--no-lint'])).calls.sort()).toEqual(['run compile:src', 'test']);
     });
 
     it('says to run bin/setup in a checkout that never installed', async () => {

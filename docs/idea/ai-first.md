@@ -52,10 +52,9 @@ If any step needs tribal knowledge, that's a DX bug — fix it in the repo.
 | **Unit tests** | ✅ vitest, `npm test` — the pure modules, seconds, no docker | keep pace with new pure logic |
 | **Real-tmux tests** | ✅ `npm run test:tmux` — real `ssh2` against a docker sshd per tmux release (2.6, 3.0a, 3.4, 3.5a, 3.8), several login shells (`test/rig/`, `test/integration/`) | — |
 | **`bin/` DX scripts** | ✅ `bin/setup` = `npm install`, `bin/dev` = `npm run watch:src`, `bin/check` = compile, lint and unit tests at once, `bin/check --full` adds the rig | — |
-| **Pre-commit gate** | ✅ husky: lint-staged (fixpack, ESLint, zizmor), then `bin/check --no-lint`; commitlint on the message | — |
 | **Agent permissions** | ❌ no `.claude/settings.json` | broad allow for the read-only and test commands |
 | **Code graph** | ✅ `ulsp` in `.mcp.json`; it indexes at the first question. The binary is per machine: `npm i -g @developerz.ai/ulsp` | — |
-| **CI gate** | ✅ PR + `main`: one `check` job (`lint:package`, package + contents check, unit tests under coverage, `lint`, commitlint) and the tmux rig per version; `npm audit` + zizmor weekly (`audit.yml`) | — |
+| **CI gate** | ✅ PR + `main`: one `check` job (`lint:package`, package + contents check, unit tests under coverage, `lint`, commitlint) and the tmux rig per version; zizmor on a PR that changes `.github`; `npm audit` + zizmor weekly (`audit.yml`) | — |
 | **Release** | ✅ `npm run release` tags `v<version>`; `publish.yml` refuses a tag that differs from `package.json`, re-runs build/test/lint, packages, creates the GitHub Release; Open VSX behind the `PUBLISH_OPENVSX` variable (not enabled) | publish to Open VSX |
 | **Empirical F5/EDH proof** | ✅ scripted: `test/rig/edh/run.sh` drives a real VSCodium against docker remotes, rows in parallel; `edh.yml` runs it weekly and on demand. Newest record: [`results-2026-11-26.md`](../plans/2026/11/26/101-bug-sweep/results-2026-11-26.md) | re-run the zombie rows (6-9) for any terminal-layer change |
 

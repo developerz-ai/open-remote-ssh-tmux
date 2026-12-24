@@ -344,6 +344,15 @@ describe('pull-request and main CI', () => {
         expect(code).not.toContain('audit');
         expect(code).not.toContain('zizmor');
     });
+
+    // The weekly audit finds an unsafe workflow only after it has merged.
+    it('checks the workflows a pull request changes, whatever else failed', () => {
+        const step = stepsOf(jobBlock(readWorkflow('ci-pr.yml'), 'check')!).find(candidate => candidate.includes('run: .github/scripts/lint-workflows.sh'));
+
+        expect(step).toContain('if: ${{ !cancelled() }}');
+        expect(step).toContain('BASE_SHA: ${{ github.event.pull_request.base.sha }}');
+        expect(step).toContain('HEAD_SHA: ${{ github.event.pull_request.head.sha }}');
+    });
 });
 
 describe('shared CI actions', () => {
@@ -428,7 +437,7 @@ describe('audit.yml', () => {
         expect(contents).toContain('issues: write');
     });
 
-    // Two versions disagree about the same workflow: a commit the hook passed would turn the
+    // Two versions disagree about the same workflow: a pull request that passed would turn the
     // schedule red, or the other way round.
     it('runs the zizmor every other place runs', () => {
         const { scripts } = readPackageJson();
@@ -436,7 +445,6 @@ describe('audit.yml', () => {
             'audit.yml': /ZIZMOR_VERSION: '([^']+)'/.exec(contents)?.[1],
             'ci:lint': /zizmor==(\S+)/.exec(scripts['ci:lint'])?.[1],
             'ci:lint:fix': /zizmor==(\S+)/.exec(scripts['ci:lint:fix'])?.[1],
-            '.lintstagedrc.yml': /zizmor==(\S+)/.exec(read('.lintstagedrc.yml'))?.[1],
         };
 
         expect(pins['ci:lint']).toMatch(/^\d+\.\d+\.\d+$/);
@@ -558,6 +566,14 @@ describe('moderation workflows', () => {
         expect(artifactrc).toMatch(/^ {6}\.github\/workflows\/mod-stale-issue-pr\.yml:\n {8}if_missing: skip$/m);
     });
 
+    // Both artifacts ship .lintstagedrc.yml; only artifact-lang-js ships .husky.
+    it('stops update:artifacts from restoring the deleted git hooks', () => {
+        const artifactrc = fs.readFileSync(path.join(root, '.artifactrc.yml'), 'utf8');
+
+        expect(artifactrc.match(/^ {6}\.husky\/\*\*:\n {8}if_missing: skip$/gm)).toHaveLength(1);
+        expect(artifactrc.match(/^ {6}\.lintstagedrc\.yml:\n {8}if_missing: skip$/gm)).toHaveLength(2);
+    });
+
     it('keeps locking long-closed threads', () => {
         expect(readWorkflow('mod-lock-closed-threads.yml')).toContain('dessant/lock-threads@');
     });
@@ -593,7 +609,7 @@ describe('.tazerc.json', () => {
     // These were held back only while the toolchain ran on Node 20 (their current
     // majors need Node 22+); on the .nvmrc Node they update like everything else.
     it('no longer holds back tooling that only needed a newer Node', () => {
-        for (const name of ['@commitlint/cli', '@commitlint/config-conventional', 'lint-staged']) {
+        for (const name of ['@commitlint/cli', '@commitlint/config-conventional']) {
             expect(taze.exclude).not.toContain(name);
         }
     });
