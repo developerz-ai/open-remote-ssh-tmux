@@ -62,12 +62,16 @@ grep -E '^  tmux-' test/rig/compose.yml          # the matrix: one service per v
      and `curl -fsSL https://github.com/tmux/tmux/releases/download/<V>/tmux-<V>.tar.gz | sha256sum`.
      They must match; if the asset has no digest, the download's hash alone is used and the PR says so.
   2. `matrix.tmux` of the `tmux-rig` job in **both** `.github/workflows/ci-pr.yml` and
-     `.github/workflows/ci-main.yml`, kept identical.
-  3. Every prose list of rig versions: `git grep -n -F '3.5a, 3.8' -- CLAUDE.md README.md docs/idea`
+     `.github/workflows/ci-main.yml`. They are intentionally different: PRs run the oldest and
+     newest (today: `2.6`, `3.8a`), `main` runs the full matrix (today: `2.6`, `3.0a`, `3.4`,
+     `3.5a`, `3.8a`), and `test/workflows.test.ts` enforces that split. A letter release of a
+     version already in the matrix replaces the prior newest in both; a new minor or major is
+     added to `main`'s full list and becomes the PR's newest.
+  3. Every prose list of rig versions: `git grep -n -F '3.5a, 3.8a' -- CLAUDE.md README.md docs/idea`
      (substitute the current last two versions) and the README `tmux-… tested` badge.
   4. Read the release's `CHANGES` (`https://github.com/tmux/tmux/blob/<V>/CHANGES`). If it fixes a
-     limitation the README states for an older version (today: Esc held ~0.5 s on 3.8), update that
-     README paragraph to name the fixed version.
+     limitation the README states for an older version (Esc delay on tmux < 3.8a is already fixed
+     in 3.8a), update that README paragraph to name the fixed version.
   - Gate: `npm run test:tmux -- <V>` when `docker compose version` works; otherwise the PR's
     `tmux rig (<V>)` CI job is the gate and the PR says it was not run locally. A new version that
     fails the rig is a finding, not something to hide: keep the PR to the matrix change, describe the

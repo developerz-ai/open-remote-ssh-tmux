@@ -13,7 +13,7 @@
 [![Release](https://img.shields.io/github/v/release/developerz-ai/open-remote-ssh-tmux?sort=semver)](https://github.com/developerz-ai/open-remote-ssh-tmux/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/developerz-ai/open-remote-ssh-tmux/total?logo=github)](https://github.com/developerz-ai/open-remote-ssh-tmux/releases)
 [![VS Code / VSCodium](https://img.shields.io/badge/VS%20Code%20%2F%20VSCodium-%E2%89%A5%201.90-007ACC?logo=vscodium&logoColor=white)](#requirements)
-[![tmux](https://img.shields.io/badge/tmux-2.6%20%E2%80%93%203.8%20tested-1BB91F?logo=tmux&logoColor=white)](test/rig/)
+[![tmux](https://img.shields.io/badge/tmux-2.6%20%E2%80%93%203.8a%20tested-1BB91F?logo=tmux&logoColor=white)](test/rig/)
 [![GitHub stars](https://img.shields.io/github/stars/developerz-ai/open-remote-ssh-tmux?style=flat&logo=github)](https://github.com/developerz-ai/open-remote-ssh-tmux/stargazers)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE.txt)
 
@@ -223,11 +223,7 @@ was deliberately left out — see
 [`docs/idea/decision-mosh-vs-tmux.md`](docs/idea/decision-mosh-vs-tmux.md) and
 [`docs/idea/persistence-model.md`](docs/idea/persistence-model.md).
 
-- **Esc is held ~0.5 s on tmux 3.8.** tmux 3.8 asks the terminal for its pixel
-  size, VS Code's terminal never answers that query, and 3.8 delays every Esc
-  while the query is pending ([tmux #5777](https://github.com/tmux/tmux/issues/5777),
-  fixed on tmux master, not yet released). tmux 2.6–3.7 are not affected. Keys
-  still arrive exactly once; only Esc is late (noticeable in vim or Claude Code).
+- **Esc is held ~0.5 s on tmux < 3.8a.** tmux 3.8 asks the terminal for its pixel size, VS Code's terminal never answers that query, and 3.8 delays every Esc while the query is pending ([tmux #5777](https://github.com/tmux/tmux/issues/5777)). Fixed in 3.8a (escape-time default 10 ms). Keys still arrive exactly once; only Esc is late (noticeable in vim or Claude Code).
 - **No shell integration in persistent terminals.** VS Code's shell integration
   (command decorations, run-recent-command, working-directory tracking) is not
   available in them: the program VS Code launches is tmux, not your login shell.
@@ -288,7 +284,7 @@ open-remote-ssh-tmux is maintained by AI: by [developerz.ai](https://developerz.
 | a change that surfaces tmux to the user, rewrites the SSH transport, or persists more than terminals | declined with the non-goal quoted |
 | a release | not the agent's: a member tags `v*` and `publish.yml` gates it (tag = version, build + test + lint) before publishing |
 
-What keeps agent-written code honest is mechanical, not trust: unit TDD (~1500 tests), the real-tmux docker rig ([`test/rig/`](test/rig/), tmux 2.6, 3.0a, 3.4, 3.5a, 3.8 on every pull request), the real-VSCodium end-to-end driver ([`test/rig/edh/`](test/rig/edh/), the full acceptance matrix with no manual steps), zero-warning typed lint, a coverage ratchet and Windows/macOS unit jobs. The *why* lives in [`docs/idea/`](docs/idea/README.md); each body of work is a plan with results under [`docs/plans/`](docs/plans/).
+What keeps agent-written code honest is mechanical, not trust: unit TDD (~3200 tests), the real-tmux docker rig ([`test/rig/`](test/rig/), tmux 2.6, 3.0a, 3.4, 3.5a, 3.8a; the oldest and newest on every pull request, the full matrix on `main`), the real-VSCodium end-to-end driver ([`test/rig/edh/`](test/rig/edh/), the full acceptance matrix with no manual steps), zero-warning typed lint, a coverage ratchet and Windows/macOS unit jobs. The *why* lives in [`docs/idea/`](docs/idea/README.md); each body of work is a plan with results under [`docs/plans/`](docs/plans/).
 
 Scheduled checkups, briefs in [`.dz/schedules/`](.dz/schedules/), every Monday: `release-due` judges the weekly release; `maintain` lands the week's upkeep (tmux rig, tool pins, docs truth) in one pull request.
 

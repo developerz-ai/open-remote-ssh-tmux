@@ -62,7 +62,7 @@ explicitly rather than shipping a leaky abstraction.
 
 ## Architecture — one responsibility per module (SRP)
 
-The codebase is roughly 17k lines of TypeScript (`src/`, plus ~1.0k lines of
+The codebase is roughly 17k lines of TypeScript (17,048 lines under `src/`, plus 954 lines of
 remote install scripts) and is organised by responsibility. Preserve that; each file below owns exactly one concern.
 
 | File | Single responsibility |
@@ -194,7 +194,7 @@ npm run build          # clean + compile + bundle (what vscode:prepublish runs)
 npm run lint           # eslint
 npm test               # vitest `unit` project — pure logic, no docker, seconds
 npm run test:tmux      # vitest `integration` project against REAL tmux over real
-                       # SSH: docker rig (test/rig/), tmux 2.6, 3.0a, 3.4, 3.5a, 3.8
+                       # SSH: docker rig (test/rig/), tmux 2.6, 3.0a, 3.4, 3.5a, 3.8a
 npm run test:tmux:one  # the rig, reference version (3.4) only
 npm run package        # produce the .vsix
 ```
@@ -219,8 +219,9 @@ job has a `timeout-minutes`; the PR/main jobs restore a cached `node_modules` an
 the release workflows never restore a cache. `publish.yml` runs on a `v*` tag only, refuses a
 tag that is not `v` + the `package.json` version, and passes the same `check.sh` gate before it
 creates the GitHub Release (Open VSX only when the `PUBLISH_OPENVSX` variable is `yes`); it
-is safe to re-run. `npm audit` and zizmor run weekly in `audit.yml` rather than on PRs.
-`edh.yml` runs the real-VSCodium acceptance rows (`test/rig/edh/`) weekly and on demand.
+is safe to re-run. `npm audit` and zizmor run weekly in `audit.yml` (Mondays 06:00 UTC,
+`cron: 0 6 * * 1`) and on demand, rather than on PRs. `edh.yml` runs the real-VSCodium acceptance
+rows (`test/rig/edh/`) weekly (Saturdays 04:00 UTC, `cron: 0 4 * * 6`) and on demand, never on PRs.
 
 **Unit TDD** is the workflow: write the failing unit test first, then the code to
 pass it. The pure logic (session naming, attach-or-create, slot and reap
