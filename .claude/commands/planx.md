@@ -32,7 +32,7 @@ $ARGUMENTS
    `src/ssh/*` (we run tmux *over* it; upstream's — change only as a minimal
    `Fork:` hunk, see `docs/upstream-sync.md`). Confirm the change stays in
    **scope: terminals only** and preserves the two hard invariants (**invisible
-   UX**, **no zombie sessions**). Prefer `codegraph_*` for structural lookups.
+   UX**, **no zombie sessions**). Prefer `mcp__ulsp__explore` for structural lookups.
    Skip only for trivial asks.
 
 3. **Write the plan as multiple files** in the plan dir — never one big
