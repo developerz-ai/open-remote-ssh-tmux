@@ -78,7 +78,7 @@ grep -E '^  tmux-' test/rig/compose.yml          # the matrix: one service per v
 Dependabot covers npm, GitHub Actions and the rig's Docker base image weekly. These pins it does not:
 
 - **zizmor:** `git grep -n -E 'zizmor==|ZIZMOR_VERSION' -- ':!*.md'` lists every pin (the `package.json`
-  scripts, `.lintstagedrc.yml`, `.github/workflows/audit.yml` and the tests that hold them equal;
+  scripts, `.github/workflows/audit.yml` and the tests that hold them equal;
   `CONTRIBUTING.md` quotes the version in prose). Latest:
   `gh api repos/zizmorcore/zizmor/releases/latest --jq '.tag_name, .published_at'`. Behind by a release at least
   7 days old (the repo's cooldown, `update:ci`): bump every pin and the prose in one commit, then run

@@ -133,15 +133,13 @@ npm run ci:lint
 ```
 
 See [pipx installation](https://pipx.pypa.io/stable/installation/) for other
-Unix distributions. Ensure `pipx` is on the PATH inherited by your editor's
-Git hooks, not just an interactive shell. `pipx run --spec zizmor==1.33.1 zizmor`
+Unix distributions. `pipx run --spec zizmor==1.33.1 zizmor`
 acquires zizmor in an isolated cached environment; no global `zizmor` executable
-is needed. The hook, the local scripts
-and the weekly audit (`audit.yml`) pin the same version, and
+is needed. The local scripts and the weekly audit (`audit.yml`) pin the same version, and
 `test/workflows.test.ts` keeps them equal: bump them together.
 First use (and cache refresh) requires network access to the Python package
 index and writable pipx/cache directories. An offline empty cache cannot run
-this check; acquisition errors fail the hook rather than skipping it.
+this check; acquisition errors fail it rather than skipping it.
 
 ### Maintenance tools (Linux/macOS)
 
@@ -158,7 +156,7 @@ Complete maintenance setup requires **both** steps:
    Place the verified executable in a directory on the **PATH inherited by npm**,
    not only behind an interactive shell alias. For example, if installed in
    `$HOME/.local/bin`, run `export PATH="$HOME/.local/bin:$PATH"` before invoking
-   npm, and persist that PATH in the environment used by your editor or hooks.
+   npm, and persist that PATH in the environment used by your editor.
    For Homebrew, ensure its binary directory is likewise on npm's PATH.
 
 `npm install` (or `bin/setup`) alone does **not** install pinact; it completes
@@ -197,19 +195,17 @@ bin/check --full    # then the real-tmux rig too (docker)
 `bin/check` prints one line per step with its time, and the whole log of a step that
 fails. Every step runs to the end, so one run names every failure.
 
-[The pre-commit hook](.husky/pre-commit) runs lint-staged and then `bin/check --no-lint`.
-[`.lintstagedrc.yml`](.lintstagedrc.yml) runs fixpack on a staged `package.json`, ESLint
-(as strict as `npm run lint`) on staged TypeScript and JavaScript at any depth, and the
-pinned zizmor on staged workflows. A tool that is missing fails the hook; nothing is
-downloaded from npm by it. The commit message goes through commitlint.
+There are no git hooks: run `bin/check` before you push. If you set this repository up when it
+still had them, run `bin/setup` once to clear the old setting.
 
 Pull-request and `main` CI run [`.github/scripts/check.sh`](.github/scripts/check.sh):
 fixpack, then the package (built, and its contents checked), the unit tests under the
 coverage thresholds, and ESLint. A release runs the same script on the tagged commit.
+A pull request that changes `.github` also runs zizmor (`npm run ci:lint`).
 Then commitlint reads the commits, and on a pull request the title too: it becomes the
 subject on `main`. Edit a refused title; that repeats the check without the tests.
 
-`npm audit` and zizmor judge the outside world, so neither can red a change that touched
+`npm audit` and zizmor judge the outside world, so neither may red a change that touched
 nothing: they run weekly in `audit.yml`, and locally with `npm run lint:all`. An advisory
 with no usable fix can be excepted by name in `.github/audit-exceptions.json`, with a
 reason and an expiry date. An exception never covers a production dependency, and any

@@ -1,20 +1,17 @@
 #!/usr/bin/env bash
-# The local gate: compile, lint and unit tests, all at once. Any failing step fails it, with
-# that step's whole log.
-#   --full     then also run the real-tmux rig (needs docker; slow)
-#   --no-lint  leave eslint out: the pre-commit hook has just run it on the staged files
+# The local gate, to run before every push: compile, lint and unit tests, all at once. Any
+# failing step fails it, with that step's whole log.
+#   --full  then also run the real-tmux rig (needs docker; slow)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . bin/lib/preflight.sh
 . bin/lib/steps.sh
 
-lint=1
 rig=
 for option in "$@"; do
   case "${option}" in
     --full) rig=1 ;;
-    --no-lint) lint= ;;
-    *) echo "usage: bin/check [--full] [--no-lint]" >&2; exit 2 ;;
+    *) echo "usage: bin/check [--full]" >&2; exit 2 ;;
   esac
 done
 
@@ -24,7 +21,7 @@ preflight_deps
 [[ -z ${rig} ]] || preflight_docker
 
 step_start compile npm run compile:src
-[[ -z ${lint} ]] || step_start lint npm run lint
+step_start lint npm run lint
 step_start unit npm test
 steps_finish
 

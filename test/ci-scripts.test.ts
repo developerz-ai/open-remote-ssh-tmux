@@ -11,8 +11,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 // against stub tools on PATH, and real git and files. They target the Linux runners, so they are
 // tested there only: macOS still ships bash 3.2.
 
-// `git commit -a` runs the hook, and so this suite, with GIT_INDEX_FILE naming the index it is
-// about to commit: the git commands below would write their fixtures into it.
+// Run from a git command (`git rebase --exec`, a hook of your own), this suite inherits variables
+// that name that command's repository or index: the git commands below would write into it.
 for (const name of Object.keys(process.env).filter(variable => variable.startsWith('GIT_'))) {
     delete process.env[name];
 }
@@ -188,6 +188,46 @@ describe.runIf(process.platform === 'linux')('.github/scripts', () => {
 
         it('has no title to lint on a push', () => {
             expect(lint(commits[0], commits[2])).toMatchObject({ status: 0, title: [] });
+        });
+    });
+
+    describe('lint-workflows.sh', () => {
+        let repo: string;
+
+        function commit(file: string): string {
+            fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+            fs.writeFileSync(path.join(repo, file), file);
+            const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, encoding: 'utf8' }).trim();
+            git('add', '.');
+            git('commit', '--quiet', '-m', file);
+            return git('rev-parse', 'HEAD');
+        }
+
+        beforeEach(() => {
+            repo = inDirectory('repo');
+            fs.mkdirSync(repo);
+            execFileSync('git', ['init', '--quiet'], { cwd: repo });
+            stub('npm', '#!/bin/sh\necho "$*" >> "$CALLS"\nexit 14\n');
+        });
+
+        function lint(base: string, head: string) {
+            const calls = inDirectory('npm-calls');
+            const { status } = run('lint-workflows.sh', [], { BASE_SHA: base, HEAD_SHA: head, CALLS: calls }, repo);
+            return { status, calls: lines(calls) };
+        }
+
+        it('fails with zizmor when the pull request changes a workflow', () => {
+            const base = commit('README.md');
+            expect(lint(base, commit('.github/workflows/ci.yml'))).toEqual({ status: 14, calls: ['run ci:lint'] });
+        });
+
+        it('leaves every other pull request alone', () => {
+            const base = commit('.github/workflows/ci.yml');
+            expect(lint(base, commit('README.md'))).toEqual({ status: 0, calls: [] });
+        });
+
+        it('lints when it cannot tell what changed', () => {
+            expect(lint('a'.repeat(40), commit('README.md'))).toEqual({ status: 14, calls: ['run ci:lint'] });
         });
     });
 

@@ -6,3 +6,10 @@ cd "$(dirname "$0")/.."
 preflight_node
 
 npm install
+
+# An older install pointed git at husky's .husky/_, whose hooks are gone.
+if [ "$(git config --local core.hooksPath)" = .husky/_ ]; then
+  git config --local --unset core.hooksPath
+  rm -rf .husky/_
+  rmdir .husky 2>/dev/null || true
+fi

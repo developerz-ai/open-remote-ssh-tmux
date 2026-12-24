@@ -62,8 +62,6 @@ jobs:
       - name: Install dependencies
         run: |
           npm ci
-        env:
-          HUSKY: '0'
 
       # The same gate a pull request passes, on the tagged commit itself: nothing is
       # published that did not package, test and lint. It leaves the vsix behind.

@@ -4,7 +4,4 @@
 		"lib/**": true,
 		"out/**": true,
 	},
-	"taskExplorer.exclude": [
-		".husky",
-	],
 }

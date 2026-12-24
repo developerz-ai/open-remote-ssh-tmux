@@ -55,6 +55,13 @@ jobs:
           path: .nvmrc
           key: check-passed-${{ github.sha }}
 
+      - name: Lint changed workflows
+        if: ${{ !cancelled() }}
+        run: .github/scripts/lint-workflows.sh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+
       # Also when a step above failed: one run should report both.
       - name: Lint commits and title
         if: ${{ !cancelled() }}

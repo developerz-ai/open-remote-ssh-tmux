@@ -4,7 +4,8 @@ name: Scheduled audit
 # on pull requests they would red a change that touched nothing. They run here instead: a
 # finding turns the run red, with annotations and the full report in the job summary, and a
 # tracking issue follows along when the repository has issues enabled
-# (.github/scripts/audit-report.sh). `npm run lint:all` still runs both locally.
+# (.github/scripts/audit-report.sh). `npm run lint:all` still runs both locally, and ci-pr.yml
+# runs zizmor on a pull request that changes `.github`.
 
 on:
   schedule:
@@ -22,7 +23,7 @@ jobs:
       issues: write
     env:
       # Pinned so a new zizmor release (new rules) is a deliberate bump, not a surprise. Bump
-      # it with package.json and .lintstagedrc.yml: test/workflows.test.ts holds them equal.
+      # it with package.json: test/workflows.test.ts holds them equal.
       ZIZMOR_VERSION: '1.33.1'
       ISSUE_TITLE: 'Scheduled audit: npm audit / zizmor findings'
     steps:

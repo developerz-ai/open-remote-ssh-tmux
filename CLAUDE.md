@@ -219,7 +219,8 @@ job has a `timeout-minutes`; the PR/main jobs restore a cached `node_modules` an
 the release workflows never restore a cache. `publish.yml` runs on a `v*` tag only, refuses a
 tag that is not `v` + the `package.json` version, and passes the same `check.sh` gate before it
 creates the GitHub Release (Open VSX only when the `PUBLISH_OPENVSX` variable is `yes`); it
-is safe to re-run. `npm audit` and zizmor run weekly in `audit.yml` rather than on PRs.
+is safe to re-run. `npm audit` and zizmor run weekly in `audit.yml`; a PR runs zizmor only when it
+changes `.github`.
 `edh.yml` runs the real-VSCodium acceptance rows (`test/rig/edh/`) weekly and on demand.
 
 **Unit TDD** is the workflow: write the failing unit test first, then the code to
@@ -246,7 +247,8 @@ for any change to the tmux terminal layer.
 
 ## Git / PR discipline
 
-- **Conventional Commits**, enforced by commitlint + husky. Allowed types:
+- **No git hooks.** Run `bin/check` before every push; CI runs the rest.
+- **Conventional Commits**, enforced by commitlint in CI. Allowed types:
   `build chore ci docs enhance feat fix perf refactor remodel revert style test vcs`.
   Body lines ≤ 200 chars. (`chore` is allowed for the platform's automated
   follow-up commits — see `commitlint.config.js`; prefer a specific type by hand.)

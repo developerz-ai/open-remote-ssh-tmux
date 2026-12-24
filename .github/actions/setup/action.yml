@@ -27,13 +27,10 @@ runs:
           vscode.proposed.*.d.ts
         key: node_modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.nvmrc', 'package.json', 'package-lock.json', 'scripts/patch-ssh2.js') }}
 
-    # No git hooks on a runner.
     - name: Install dependencies
       if: steps.modules.outputs.cache-hit != 'true'
       shell: bash
       run: npm ci
-      env:
-        HUSKY: '0'
 
     # Saved now rather than by a post step at the end of the job: only a tree nothing but
     # `npm ci` has touched is worth reusing, and a failing test must not cost the next run it.
