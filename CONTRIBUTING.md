@@ -206,6 +206,8 @@ downloaded from npm by it. The commit message goes through commitlint.
 Pull-request and `main` CI run [`.github/scripts/check.sh`](.github/scripts/check.sh):
 fixpack, then the package (built, and its contents checked), the unit tests under the
 coverage thresholds, and ESLint. A release runs the same script on the tagged commit.
+Then commitlint reads the commits, and on a pull request the title too: it becomes the
+subject on `main`. Edit a refused title; that repeats the check without the tests.
 
 `npm audit` and zizmor judge the outside world, so neither can red a change that touched
 nothing: they run weekly in `audit.yml`, and locally with `npm run lint:all`. An advisory

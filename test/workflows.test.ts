@@ -289,6 +289,36 @@ describe('pull-request and main CI', () => {
         expect(readWorkflow('ci-pr.yml')).toMatch(/^concurrency:\n\s+group: [^\n]*github\.event\.pull_request\.number[^\n]*\n\s+cancel-in-progress: true$/m);
     });
 
+    // The title is the subject of the squash commit, and commitlint judges that one on main. An
+    // edited title is judged by the same job, since only a newer `check` replaces a red one. That
+    // `check` must still speak for the tests: it skips them only for a merge commit that passed,
+    // and it must not cancel the run that is testing.
+    it('lints the pull request title, again when it is edited, and never at the cost of the tests', () => {
+        const contents = readWorkflow('ci-pr.yml');
+        const check = stepsOf(jobBlock(contents, 'check')!);
+        const step = (text: string): string => check.find(candidate => candidate.includes(text)) ?? '';
+
+        expect(contents).toMatch(/^ {4}types: \[opened, synchronize, reopened, edited\]$/m);
+        expect(contents).toMatch(/^ {2}group: [^\n]*github\.event\.action == 'edited'/m);
+        expect(jobBlock(contents, 'tmux-rig')).toMatch(/^ {4}if: \$\{\{ github\.event\.action != 'edited' \}\}$/m);
+        // Skipped as a whole it would count as passed.
+        expect(jobBlock(contents, 'check')).not.toMatch(/^ {4}if:/m);
+
+        expect(step('lint-commits.sh')).toMatch(/^ +PR_TITLE: \$\{\{ github\.event\.pull_request\.title \}\}$/m);
+        expect(step('lint-commits.sh')).toMatch(/^ +PR_NUMBER: \$\{\{ github\.event\.pull_request\.number \}\}$/m);
+        expect(contents.match(/pull_request\.title/g), 'the title goes through an environment variable only').toHaveLength(1);
+
+        const [look, note] = [step('actions/cache/restore@'), step('actions/cache/save@')];
+        const passed = 'key: check-passed-${{ github.sha }}';
+        expect(look).toContain(passed);
+        expect(look).toContain(`if: \${{ github.event.action == 'edited' }}`);
+        for (const other of [step('check.sh'), note]) {
+            expect(other).toContain(`if: \${{ steps.passed.outputs.cache-hit != 'true' }}`);
+        }
+        expect(note).toContain(passed);
+        expect(check.indexOf(note), 'only what passed is noted').toBe(check.indexOf(step('check.sh')) + 1);
+    });
+
     // Any concurrency group on main is unsafe, `cancel-in-progress: false` included: a
     // group holds one running and one PENDING run, and a newer push replaces the pending
     // one, so that commit never gets a verdict.

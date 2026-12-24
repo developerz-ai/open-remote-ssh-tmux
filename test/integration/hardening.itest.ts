@@ -478,6 +478,7 @@ function describeKeys(target: RigTarget, rig: () => RigSession, home: () => stri
             buildAttachOrCreateArgv(name, home(), INNER, { tmuxPath: RIG_TMUX, tmuxVersion: target.version }));
         await rig().waitUntil('the pane to run cat', async () =>
             (await rig().tmux('display-message', '-p', '-t', name, '#{pane_current_command}')).stdout.trim() === 'cat');
+        await chainDone(rig(), name);
         return client;
     }
 
@@ -497,30 +498,38 @@ function describeKeys(target: RigTarget, rig: () => RigSession, home: () => stri
     // the delay is also stretched to 500 ms while tmux's own queries to the outer terminal
     // are unanswered (CHANGES 3.6: "extended escape-time"), and this rig's bare pty answers
     // none — measured 500 ms on 3.8 even with `escape-time 0`. That is a rig artefact (a real
-    // xterm.js answers the queries), so 3.6+ stays an expected failure here. Measured against
-    // an ordinary key so link latency cancels out.
+    // xterm.js answers the queries), so 3.6+ stays an expected failure here.
+    //
+    // A slow machine can only make a key later. So an Esc held for 500 ms is never seen sooner, as
+    // the control shows in the same terminal, and one that is seen sooner was not held: a single
+    // one proves it, however many before it were slow.
+    const HELD_MS = 500;
     const escFast = !versionAtLeast(target.version, '3.6');
-    (escFast ? it : it.fails)(`(04d) Esc reaches the program within 50 ms of a normal key`, async () => {
+    (escFast ? it : it.fails)('(04d) Esc reaches the program without the old escape-time delay', async () => {
         const terminal = await openTerminal();
+        // tmux may redraw in between, so cursor movement can sit between two keys.
+        const moves = '(?:\\x1b\\[[0-9;?]*[A-Za-z]|\\x1b[()]B|[\\r\\n])*';
+        const typeEscAfter = async (key: string): Promise<number> => {
+            terminal.write(key);
+            await terminal.waitFor(new RegExp(`${key}${moves}$`));
+            const started = Date.now();
+            terminal.write('\x1b');
+            await terminal.waitFor(new RegExp(`${key}${moves}\\^\\[`));
+            return Date.now() - started;
+        };
         try {
-            // The best of five of each: a busy machine can only make a key later, while a held
-            // Esc is late every time.
-            // tmux may redraw in between, so cursor movement can sit between two keys.
-            const moves = '(?:\\x1b\\[[0-9;?]*[A-Za-z]|\\x1b[()]B|[\\r\\n])*';
-            const plain: number[] = [];
-            const esc: number[] = [];
-            for (const key of ['a', 'b', 'c', 'd', 'e']) {
-                let started = Date.now();
-                terminal.write(key);
-                await terminal.waitFor(new RegExp(plain.length === 0 ? key : `\\^\\[${moves}${key}`), 2000);
-                plain.push(Date.now() - started);
-                started = Date.now();
-                terminal.write('\x1b');
-                await terminal.waitFor(new RegExp(`${key}${moves}\\^\\[`), 2000);
-                esc.push(Date.now() - started);
+            expect(await rig().ok(`${RIG_TMUX} show-options -sv escape-time`)).toBe('10');
+            const times: number[] = [];
+            for (const key of '123456789') {
+                times.push(await typeEscAfter(key));
+                if (times[times.length - 1] < HELD_MS) {
+                    break;
+                }
             }
+            expect(Math.min(...times), `every Esc was as late as a held one: ${times} ms`).toBeLessThan(HELD_MS);
 
-            expect(Math.min(...esc) - Math.min(...plain), `Esc took ${esc} ms, plain keys ${plain} ms`).toBeLessThan(50);
+            await rig().ok(`${RIG_TMUX} set-option -s escape-time ${HELD_MS}`);
+            expect(await typeEscAfter('0')).toBeGreaterThanOrEqual(HELD_MS);
         } finally {
             terminal.close();
         }

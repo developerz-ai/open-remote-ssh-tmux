@@ -4,12 +4,15 @@ on:
   pull_request:
     branches:
       - main
+    # `edited` is for the title, which becomes the commit subject on main; see `check`.
+    types: [opened, synchronize, reopened, edited]
 
 permissions: {}
 
-# A new push makes the running checks moot: cancel them rather than queue behind them.
+# A new push makes the running checks moot: cancel them rather than queue behind them. An edit
+# does not: it has a group of its own.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}-${{ github.event.action == 'edited' }}
   cancel-in-progress: true
 
 # What the jobs do is shared with ci-main.yml, in .github/actions and .github/scripts; this file
@@ -30,21 +33,43 @@ jobs:
       - name: Set up the toolchain
         uses: $/.github/actions/setup
 
+      # An edit changes no code, but its `check` replaces the one before, so it has to answer for the
+      # tests as well. It skips them only for a merge commit noted below as passed.
+      - name: Look for a pass of this merge commit
+        id: passed
+        if: ${{ github.event.action == 'edited' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .nvmrc # any file: only whether the key exists matters
+          key: check-passed-${{ github.sha }}
+          lookup-only: true
+
       - name: Package, test and lint
+        if: ${{ steps.passed.outputs.cache-hit != 'true' }}
         run: .github/scripts/check.sh
 
-      # Also when the step above failed: one run should report both.
-      - name: Lint commits
+      - name: Note the pass
+        if: ${{ steps.passed.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .nvmrc
+          key: check-passed-${{ github.sha }}
+
+      # Also when a step above failed: one run should report both.
+      - name: Lint commits and title
         if: ${{ !cancelled() }}
         run: .github/scripts/lint-commits.sh
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
 
   tmux-rig:
     # Real tmux over real ssh2, one docker sshd per release (test/rig/). Its own job so
     # `npm test` stays fast; a matrix so each release builds and fails on its own.
     name: tmux rig (${{ matrix.tmux }})
+    if: ${{ github.event.action != 'edited' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:

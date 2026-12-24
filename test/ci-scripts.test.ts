@@ -137,13 +137,14 @@ describe.runIf(process.platform === 'linux')('.github/scripts', () => {
                 git('commit', '--quiet', '--allow-empty', '-m', message);
                 return git('rev-parse', 'HEAD');
             });
-            stub('npx', '#!/bin/sh\necho "$*" > "$CALLS"\nexit "${COMMITLINT_STATUS:-0}"\n');
+            // Told no range, commitlint reads the message from stdin.
+            stub('npx', '#!/bin/sh\necho "$*" >> "$CALLS"\ncase "$*" in *--to*) exit "${COMMITLINT_STATUS:-0}";; esac\ncat > "$CALLS.title"\nexit "${TITLE_STATUS:-0}"\n');
         });
 
         function lint(base: string, head: string, env: NodeJS.ProcessEnv = {}) {
             const calls = inDirectory('commitlint');
             const { status, output } = run('lint-commits.sh', [], { BASE_SHA: base, HEAD_SHA: head, CALLS: calls, ...env }, repo);
-            return { status, output, range: lines(calls)[0]?.replace('--no -- commitlint ', '') };
+            return { status, output, range: lines(calls)[0]?.replace('--no -- commitlint ', ''), title: lines(`${calls}.title`) };
         }
 
         it('lints exactly the new commits of an ordinary push or pull request', () => {
@@ -169,6 +170,24 @@ describe.runIf(process.platform === 'linux')('.github/scripts', () => {
 
         it('refuses to run without a head commit', () => {
             expect(lint(commits[0], '').status).not.toBe(0);
+        });
+
+        // The title is whatever somebody typed: it reaches commitlint as text, and nothing else.
+        it('lints a pull request title with its number, as the subject it becomes on main', () => {
+            const PR_TITLE = 'fix: "quotes", $HOME, `touch a` $(touch b); touch c';
+            expect(lint(commits[0], commits[2], { PR_TITLE, PR_NUMBER: '7' })).toMatchObject({ status: 0, title: [`${PR_TITLE} (#7)`] });
+            expect(fs.readdirSync(repo)).toEqual(['.git']);
+        });
+
+        it.each([
+            ['the commits', { COMMITLINT_STATUS: '1' }],
+            ['the title', { TITLE_STATUS: '1' }],
+        ])('lints both, and fails when only %s are refused', (_name, refused) => {
+            expect(lint(commits[0], commits[2], { PR_TITLE: 'deps: x', PR_NUMBER: '7', ...refused })).toMatchObject({ status: 1, title: ['deps: x (#7)'] });
+        });
+
+        it('has no title to lint on a push', () => {
+            expect(lint(commits[0], commits[2])).toMatchObject({ status: 0, title: [] });
         });
     });
 
