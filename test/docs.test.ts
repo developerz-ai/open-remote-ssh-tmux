@@ -2,8 +2,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { describe, expect, it } from 'vitest';
 
-// Drift guards for the docs a reader (or an agent) trusts instead of the code: the CLAUDE.md
-// module map, the README's requirements and settings, and the troubleshooting anchor the
+// Drift guards for the docs a reader (or an agent) trusts instead of the code: the
+// docs/architecture.md module map, the README's requirements and settings, and the troubleshooting anchor the
 // extension links to. Each reads the real files — no fixture copy — so a module added,
 // renamed or removed without its doc row, a floor bump, or a new setting fails here.
 
@@ -47,8 +47,15 @@ function githubSlug(heading: string): string {
     return heading.trim().toLowerCase().replace(/[^\w\- ]/g, '').replace(/ /g, '-');
 }
 
-describe('CLAUDE.md architecture table', () => {
-    const architecture = section(read('CLAUDE.md'), 'Architecture');
+// Every agent session loads CLAUDE.md whole: reference detail belongs in docs/, behind a pointer.
+describe('CLAUDE.md', () => {
+    it('stays under 16,000 bytes', () => {
+        expect(Buffer.byteLength(read('CLAUDE.md'))).toBeLessThanOrEqual(16_000);
+    });
+});
+
+describe('docs/architecture.md table', () => {
+    const architecture = section(read('docs/architecture.md'), 'Architecture');
     const mentionedPaths = [...new Set(architecture.match(/src\/[\w./*-]+[\w*]/g) ?? [])];
     const allFiles = sourceModules().concat(
         fs.readdirSync(path.join(srcDir, 'scripts')).map(name => `src/scripts/${name}`),
@@ -66,7 +73,7 @@ describe('CLAUDE.md architecture table', () => {
             const pattern = globRegex(mentioned);
             return !allFiles.some(file => pattern.test(file));
         });
-        expect(missing, 'paths in the CLAUDE.md architecture section that do not exist').toEqual([]);
+        expect(missing, 'paths in docs/architecture.md that do not exist').toEqual([]);
     });
 
     // A module is "in the table" when its full path is named, or its directory is named as
@@ -81,7 +88,7 @@ describe('CLAUDE.md architecture table', () => {
                 const dir = path.posix.dirname(module);
                 return !(architecture.includes(`${dir}/*`) && architecture.includes(path.posix.basename(module)));
             });
-        expect(unlisted, 'src modules missing from the CLAUDE.md architecture section').toEqual([]);
+        expect(unlisted, 'src modules missing from docs/architecture.md').toEqual([]);
     });
 });
 
