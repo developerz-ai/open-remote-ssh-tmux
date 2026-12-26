@@ -67,7 +67,7 @@ grep -E '^  tmux-' test/rig/compose.yml          # the matrix: one service per v
      `.github/workflows/ci-pr.yml`. Mirror the full list in the manual choices in
      `.github/workflows/edh.yml`, keeping the reference version as the default and scheduled fallback.
   3. Search living guidance for the retired version on a replacement, or the previous newest
-     version on an addition. For example, `git grep -n -w -F '3.8' -- CLAUDE.md README.md CONTRIBUTING.md docs/idea docs/build-and-verify.md test/rig/edh/README.md .dz/schedules/maintain.md`.
+     version on an addition. For example, `git grep -n -E '3\.8([^0-9a-z]|$)' -- CLAUDE.md README.md CONTRIBUTING.md docs/idea docs/build-and-verify.md test/rig/edh/README.md .dz/schedules/maintain.md`.
      Review each match, including the README tested badge, without rewriting historical results.
   4. Read the release's `CHANGES` (`https://github.com/tmux/tmux/blob/<V>/CHANGES`). If it fixes a
      limitation the README states for an older version, update that
