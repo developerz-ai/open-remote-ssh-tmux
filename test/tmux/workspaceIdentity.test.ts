@@ -1,7 +1,9 @@
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SSHConfiguration from '../../src/ssh/sshConfig';
 import SSHDestination from '../../src/ssh/sshDestination';
 import { currentHostKeys, currentTmuxIdentity, deriveTmuxSessionContext, sessionIdentity, workspaceIdentities } from '../../src/tmux/workspaceIdentity';
@@ -125,26 +127,72 @@ describe('sessionIdentity: the same target reached by alias or address is one id
 // found if the old one is still looked for. Both columns come from the real evaluations.
 describe('an upgrade across the change in reading the SSH config', () => {
     const me = os.userInfo().username;
-    let dir: string;
+    const configSetting = 'remote.SSH.configFile';
+    const resolveOnce = 'workspace-identity-resolve-once';
+    // ssh-config wraps Match exec in a shell function; the current evaluator passes it as written.
+    const legacyCommand = (command: string) => `main() {\n          ${command}\n        }\n        main`;
+    const exitStatuses = new Map([
+        ['true', 0], [legacyCommand('true'), 0],
+        ['false', 1], [legacyCommand('false'), 1],
+        [resolveOnce, 0], [legacyCommand(resolveOnce), 0],
+    ]);
+    const stubShell = () => vi.spyOn(childProcess, 'spawnSync').mockImplementation((command) => {
+        const status = exitStatuses.get(command);
+        if (status === undefined) {
+            throw new Error(`Unexpected subprocess: ${JSON.stringify(command)}`);
+        }
+        const empty = Buffer.alloc(0);
+        return { status, signal: null, pid: 0, stdout: empty, stderr: empty, output: [null, empty, empty] };
+    });
+    let shell: ReturnType<typeof stubShell>;
 
-    beforeAll(() => {
-        dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orst-identity-'));
+    beforeEach(() => {
+        // Patch the actual built-in for external CommonJS and update the evaluator's ESM binding.
+        shell = stubShell();
+        syncBuiltinESMExports();
     });
-    afterAll(() => {
-        fs.rmSync(dir, { recursive: true });
-        configOverrides.delete('remote.SSH.configFile');
+    afterEach(() => {
+        shell.mockRestore();
+        syncBuiltinESMExports();
     });
+
+    function readConfig(file: string, systemFile: string): Promise<SSHConfiguration> {
+        const previous = configOverrides.get(configSetting);
+        configOverrides.set(configSetting, file);
+        try {
+            // loadFromFS reads the setting before its first await; don't leave it set across I/O.
+            return SSHConfiguration.loadFromFS(systemFile);
+        } finally {
+            if (previous === undefined) {
+                configOverrides.delete(configSetting);
+            } else {
+                configOverrides.set(configSetting, previous);
+            }
+        }
+    }
 
     /** `Include INC` in `config` names a file holding `included`. */
+    async function loadConfig(config: string, included: string): Promise<SSHConfiguration> {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orst-identity-'));
+        try {
+            const include = path.join(dir, 'included');
+            const file = path.join(dir, 'config');
+            fs.writeFileSync(include, included);
+            fs.writeFileSync(file, config.replace(/Include INC/g, () => `Include "${include.replace(/\\/g, '/')}"`));
+            return await readConfig(file, path.join(dir, 'no-system-config'));
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    }
+
+    function nameIdentities(dest: SSHDestination, parsed: SSHConfiguration) {
+        const found = sessionIdentity({ hostKey: dest.hostname, workspaceKey: '/w' }, dest, parsed, () => me);
+        return { now: found.hostKey, older: (found.legacy ?? []).map(({ hostKey }) => hostKey).filter(key => key !== dest.hostname) };
+    }
+
     async function identities(typed: string, config: string, included: string) {
-        const include = path.join(dir, 'included');
-        fs.writeFileSync(include, included);
-        fs.writeFileSync(path.join(dir, 'config'), config.replace('INC', include));
-        configOverrides.set('remote.SSH.configFile', path.join(dir, 'config'));
         const dest = SSHDestination.parse(typed);
-        const found = sessionIdentity({ hostKey: dest.hostname, workspaceKey: '/w' }, dest,
-            await SSHConfiguration.loadFromFS(path.join(dir, 'no-system-config')), () => me);
-        return { now: found.hostKey, older: found.legacy!.map(({ hostKey }) => hostKey).filter(key => key !== dest.hostname) };
+        return nameIdentities(dest, await loadConfig(config, included));
     }
 
     interface Case {
@@ -257,13 +305,15 @@ describe('an upgrade across the change in reading the SSH config', () => {
             const typed = pick('web', 'web', 'deploy@web', 'web:2200', 'deploy@web:2200');
             const text = Array.from({ length: 1 + random(4) }, block).join('\n') + '\n';
             const included = `${block().replace(/\n {2}Include INC/, '')}\n`;
-            const { now, older } = await identities(typed, text, included);
-
             const dest = SSHDestination.parse(typed);
-            const parsed = await SSHConfiguration.loadFromFS(path.join(dir, 'no-system-config')) as unknown as { sshConfig: { compute(host: string): Record<string, string | undefined> } };
-            const old = parsed.sshConfig.compute(dest.hostname);
-            const address = (old.HostName ?? '%h').replace(/%h/g, dest.hostname).toLowerCase();
-            const before = `${old.User ?? dest.user ?? me}@${address}:${old.Port ?? dest.port ?? 22}`;
+            const parsed = await loadConfig(text, included);
+            const { now, older } = nameIdentities(dest, parsed);
+            const { HostName, User, Port } = parsed['sshConfig'].compute(dest.hostname);
+            if (Array.isArray(HostName) || Array.isArray(User) || Array.isArray(Port)) {
+                throw new Error('Expected scalar legacy HostName, User and Port');
+            }
+            const address = (HostName ?? '%h').replace(/%h/g, dest.hostname).toLowerCase();
+            const before = `${User ?? dest.user ?? me}@${address}:${Port ?? dest.port ?? 22}`;
             const what = `${typed} in\n${text.replace(/INC/g, `{ ${included} }`)}was ${before}, is ${[now, ...older].join(', ')}`;
 
             const account = (key: string): string => key.split(/[@:]/)[1];
@@ -284,7 +334,10 @@ describe('an upgrade across the change in reading the SSH config', () => {
         // Not vacuous, and the known gaps stay the exception.
         expect(counts.adopted).toBeGreaterThan(20);
         expect(counts.commandsDiffer).toBeLessThan(5);
-    }, 20_000); // the commands of `Match exec` are real processes
+        // Both evaluators exercised both outcomes through the spy, not a platform shell.
+        const commands = new Set(shell.mock.calls.map(([command]) => command));
+        expect(commands).toEqual(new Set(['true', 'false', legacyCommand('true'), legacyCommand('false')]));
+    });
 
     // The old address is a fixed one that this host does not have any more, and that another
     // entry has: `web1` is `me@10.0.0.9:22` today. On a machine with both addresses `web` would
@@ -317,11 +370,16 @@ describe('an upgrade across the change in reading the SSH config', () => {
     // 1.5.1 ran the command too, but only to name sessions it is not run once more. That matters
     // only where the reading ALSO changed: this address is the same in both, so nothing is lost.
     it('never runs a `Match exec` command for the old reading', async () => {
-        const ran = path.join(dir, 'ran');
-        const found = await identities('web', `Match exec "echo x >> ${ran}"\n  HostName 10.0.0.5\n`, '');
+        // Start the next load before the first can read from disk. With a shared config path,
+        // both loads could read the command fixture and run its command.
+        const [withoutCommand, found] = await Promise.all([
+            identities('web', 'Host web\n  HostName 10.0.0.9\n', ''),
+            identities('web', `Match exec "${resolveOnce}"\n  HostName 10.0.0.5\n`, ''),
+        ]);
 
+        expect(shell.mock.calls).toEqual([[resolveOnce, { shell: true }]]);
+        expect(withoutCommand.now).toBe(`${me}@10.0.0.9:22`);
         expect(found.now).toBe(`${me}@10.0.0.5:22`);
-        expect(fs.readFileSync(ran, 'utf8').trim().split('\n')).toHaveLength(1);
     });
 });
 

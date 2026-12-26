@@ -3,6 +3,7 @@ import { createRequire } from 'module';
 import * as os from 'os';
 import * as path from 'path';
 import { spawnSync } from 'child_process';
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import { rcompare, satisfies } from 'semver';
 import { KILL_WORKSPACE_SESSIONS_COMMAND_ID } from '../src/commands';
@@ -1214,8 +1215,7 @@ describe('CHANGELOG', () => {
     });
 });
 
-// `tsc -p .` only compiles src/ (tsconfig.json excludes test/ and vitest.config.mts so the
-// emitted out/ stays source-only), and vitest transpiles without type-checking — so a test
+// `tsc -p .` compiles src/ with the VS Code declarations, and vitest transpiles without type-checking — so a test
 // calling a removed export would stay green forever. tsconfig.test.json + `compile:test`
 // type-check the tests with noEmit, and `compile:src` (what `npm run build` and CI run)
 // chains it. These assertions pin that wiring so dropping any link fails here, not silently.
@@ -1299,9 +1299,26 @@ describe('test type-check project', () => {
         expect(cfg.exclude).not.toEqual(expect.arrayContaining(['vitest.config.mts']));
     });
 
-    it('tsconfig.json still keeps test and vitest.config.mts out of the src build', () => {
-        const cfg = readTsconfig('tsconfig.json');
-        expect(cfg.exclude).toEqual(expect.arrayContaining(['test', 'vitest.config.mts']));
-        expect((cfg.compilerOptions as JsonObject).rootDir).toBe('./src');
+    it('discovers only source and VS Code declarations in the source project', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orst-source-project-'));
+        const included = ['src/extension.ts', 'vscode.d.ts', 'vscode.proposed.example.d.ts'];
+        const ignored = ['test/example.test.ts', 'vitest.config.mts', 'tmp/dz/artifacts/probe.itest.ts'];
+        try {
+            for (const relative of [...included, ...ignored]) {
+                const file = path.join(dir, relative);
+                fs.mkdirSync(path.dirname(file), { recursive: true });
+                fs.writeFileSync(file, '');
+            }
+
+            const cfg = readTsconfig('tsconfig.json');
+            const project = ts.parseJsonConfigFileContent(cfg, ts.sys, dir);
+
+            expect(project.errors).toEqual([]);
+            expect(project.options.rootDir).toBe(path.join(dir, 'src').replace(/\\/g, '/'));
+            expect(project.fileNames.map(file => path.relative(dir, file).replace(/\\/g, '/')).sort())
+                .toEqual(included.sort());
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
     });
 });

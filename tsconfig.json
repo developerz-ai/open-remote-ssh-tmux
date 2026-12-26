@@ -47,10 +47,9 @@
 			"ssh2"
 		]
 	},
-	"exclude": [
-		"node_modules",
-		".vscode-test",
-		"test",
-		"vitest.config.mts"
+	"include": [
+		"src",
+		"vscode.d.ts",
+		"vscode.proposed.*.d.ts"
 	]
 }
