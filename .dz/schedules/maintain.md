@@ -14,7 +14,8 @@ One per task below; the PR body (or the no-PR reason) gives each row's verdict.
 - `gate`: `bin/check` passes on fresh `main`
 - `tmux-release`: the newest tmux release is in the rig matrix
 - `tool-pins`: zizmor and the EDH VSCodium pin are current
-- `docs-truth`: `CLAUDE.md`, `README.md`, `docs/upstream-sync.md` and `.dz/` match the files
+- `docs-truth`: `CLAUDE.md`, `README.md`, `docs/architecture.md`, `docs/build-and-verify.md`,
+  `docs/upstream-sync.md` and `.dz/` match the files
 
 ## Start
 
@@ -61,12 +62,15 @@ grep -E '^  tmux-' test/rig/compose.yml          # the matrix: one service per v
      `gh api repos/tmux/tmux/releases/tags/<V> --jq '.assets[] | select(.name == "tmux-<V>.tar.gz") | .digest'`
      and `curl -fsSL https://github.com/tmux/tmux/releases/download/<V>/tmux-<V>.tar.gz | sha256sum`.
      They must match; if the asset has no digest, the download's hash alone is used and the PR says so.
-  2. `matrix.tmux` of the `tmux-rig` job in **both** `.github/workflows/ci-pr.yml` and
-     `.github/workflows/ci-main.yml`, kept identical.
-  3. Every prose list of rig versions: `git grep -n -F '3.5a, 3.8' -- CLAUDE.md README.md docs/idea`
-     (substitute the current last two versions) and the README `tmux-… tested` badge.
+  2. In the same change, mirror the full ordered Compose list in `matrix.tmux` in
+     `.github/workflows/ci-main.yml`, and use only its oldest and newest versions in
+     `.github/workflows/ci-pr.yml`. Mirror the full list in the manual choices in
+     `.github/workflows/edh.yml`, keeping the reference version as the default and scheduled fallback.
+  3. Search living guidance for the retired version on a replacement, or the previous newest
+     version on an addition. For example, `git grep -n -w -F '3.8' -- CLAUDE.md README.md CONTRIBUTING.md docs/idea docs/build-and-verify.md test/rig/edh/README.md .dz/schedules/maintain.md`.
+     Review each match, including the README tested badge, without rewriting historical results.
   4. Read the release's `CHANGES` (`https://github.com/tmux/tmux/blob/<V>/CHANGES`). If it fixes a
-     limitation the README states for an older version (today: Esc held ~0.5 s on 3.8), update that
+     limitation the README states for an older version, update that
      README paragraph to name the fixed version.
   - Gate: `npm run test:tmux -- <V>` when `docker compose version` works; otherwise the PR's
     `tmux rig (<V>)` CI job is the gate and the PR says it was not run locally. A new version that
@@ -100,15 +104,15 @@ Dependabot covers npm, GitHub Actions and the rig's Docker base image weekly. Th
 Each check prints nothing when it passes. Fix what it prints in the doc, never the code to match a doc.
 
 ```sh
-# CLAUDE.md module map: every source file named, every named path real
-git ls-files src | grep -v '^src/scripts/' | while read -r f; do grep -qF "$(basename "$f")" CLAUDE.md || echo "unmapped: $f"; done
-grep -oE 'src/[A-Za-z0-9_/.-]+\.(ts|sh|ps1)' CLAUDE.md | sort -u | while read -r p; do test -e "$p" || echo "missing: $p"; done
-# CLAUDE.md "roughly Nk lines" claims, rounded to the nearest thousand (src) and hundred (scripts)
+# Architecture module map: every source file named, every named path real
+git ls-files src | grep -v '^src/scripts/' | while read -r f; do grep -qF "$(basename "$f")" docs/architecture.md || echo "unmapped: $f"; done
+grep -oE 'src/[A-Za-z0-9_/.-]+\.(ts|sh|ps1)' docs/architecture.md | sort -u | while read -r p; do test -e "$p" || echo "missing: $p"; done
+# CLAUDE.md source and remote install script counts
 git ls-files 'src/*.ts' | xargs cat | wc -l; git ls-files 'src/scripts/*' | xargs cat | wc -l
 # every `npm run <script>` in CLAUDE.md, README.md, CONTRIBUTING.md and .dz/ exists
 grep -rhoE 'npm run [a-z:]+' CLAUDE.md README.md CONTRIBUTING.md .dz | sort -u | while read -r _ _ s; do
   jq -e --arg s "$s" '.scripts[$s]' package.json >/dev/null || echo "no script: $s"; done
-# every CI job id is described in CLAUDE.md "CI gates"; `pr.required_checks` names a real job
+# compare CI jobs and triggers with docs/build-and-verify.md; `pr.required_checks` names a real job
 grep -E '^  [a-z0-9_-]+:$' .github/workflows/ci-pr.yml .github/workflows/ci-main.yml
 grep -qE '^  check:$' .github/workflows/ci-pr.yml || echo "required check 'check' is not a ci-pr.yml job"
 # docs/upstream-sync.md "Fork point" names the current sync point
@@ -118,10 +122,11 @@ git fetch --quiet upstream master && git merge-base origin/main upstream/master
 grep -noE '`[A-Za-z0-9_./-]+:[0-9]+(-[0-9]+)?`' .dz/schedules/*.md
 ```
 
-- The module map rounds and the job list need reading, not just running: a job the CI section does
-  not describe, a file whose responsibility changed, or a line count off by a thousand is drift.
-- The upstream sync point only differs from `docs/upstream-sync.md` after a member merged upstream;
-  update the "Fork point" section (sha, subject, date) and leave the hunk table to that member's PR.
+- Read the module map and CI guide against the files: changed responsibilities, jobs or triggers
+  are drift. Update source counts with their snapshot date when refreshing the architecture guidance.
+- Refresh the hunk inventory and counts in `docs/upstream-sync.md` against the documented diff.
+  The merge base itself only changes when a member merges upstream. Update the "Fork point"
+  section (sha, subject, date) for that merge, not for a counts refresh.
 - For each `path:line` the last command prints, open the cited line; if it no longer holds what the
   sentence says, correct the number.
 - One `docs:` commit per document.

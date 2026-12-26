@@ -16,11 +16,12 @@ carry our hunks, and how to merge upstream without losing either side.
 git cat-file -t a00e61a                         # commit (present in our history)
 git merge-base --is-ancestor a00e61a HEAD       # exit 0
 gh api repos/jeanp413/open-remote-ssh/compare/a00e61ad5e8d64d2a63bf2abf60449ba919dabdf...master \
-  --jq '.status, .ahead_by, .behind_by'         # ahead, 79, 0 — upstream master descends from it
+  --jq '.status, .ahead_by, .behind_by'         # ahead, 81, 0 at the 2026-12-25 comparison
 ```
 
-No upstream commit after `a00e61a` has been merged yet. Upstream has moved far
-since: 79 commits as of 2026-11-14, including a native-`ssh` connection mode
+No upstream commit after `a00e61a` has been merged yet. At the 2026-12-25
+comparison, upstream `master` was at the reviewed `e925fc0`, 81 commits ahead
+of the fork point. Those commits include a native-`ssh` connection mode
 (`src/native/*`), a `src/server-config/` split, and reworked `src/ssh/*`. The
 first merge will be a real one, not a fast-forward.
 
@@ -85,8 +86,8 @@ git log --oneline "$(git merge-base HEAD upstream/master)"..upstream/master   # 
 
 ## Upstream-owned files and our hunks
 
-Generated from the working tree of 1.6.0 (2026-12-22), against the fork
-point. Regenerate before every merge — the counts move with every PR:
+Snapshot of `main` at `de4a199d6bd8` (2026-12-25), against the fork point.
+Refresh the inventory before merging upstream:
 
 ```bash
 git diff a00e61a --stat -- src ':!src/tmux' ':!src/clipboard'
@@ -95,28 +96,28 @@ git diff a00e61a --stat -- src ':!src/tmux' ':!src/clipboard'
 | File | +/- vs. fork point | Our hunks (search for `Fork:` comments) |
 |---|---|---|
 | `src/authResolver.ts` | 1120 changed | tmux capability probe after connect, and a log line when it restored a deleted tmux server socket; a window's first connect retries a transient network failure for up to 60 s (`connectDestination`, `common/connectRetry.ts` — VS Code retries only reconnects); terminal env written through `common/envCollection.ts` (diffed); re-resolve teardown of the previous connection, proxy child and tunnels; ProxyCommand stderr drained, `none` honoured, Windows backslashes kept, `.bat`/`.cmd` metacharacter refusal, argument redaction; keepalive from `ServerAliveInterval`/`ServerAliveCountMax`; ProxyJump `forwardOut` bounded by `connectTimeout`; SOCKS and forwarding servers on `127.0.0.1`; host verifier with known-hosts options and `@revoked`; token redaction; explicit `void` on fire-and-forget thenables and two wrapped async callbacks (typed lint); ProxyJump/ProxyCommand chosen by first-specified (`chooseProxy`, `none` cancels both); destination user/port beat ssh_config `User`/`Port` for the target and each ProxyJump hop (`resolveUser`, `resolveHopPort` — reverses upstream precedence, matches OpenSSH); `HostName` `%h` expansion for hops (`resolveHostName`); a ProxyJump hop's user is its own (`resolveProxyJumpHop`: entry, then that hop's config, then the local user — never the destination's login, as upstream had it); the local user is looked up only when no user is given; the `%h`/`%n`/`%r`/`%p` a ProxyCommand actually uses are vetted on every platform before it is spawned (`UNSAFE_TOKEN_VALUE`: OpenSSH `valid_hostname`/`valid_ruser` plus `$`, `\`, whitespace, `%`, `!`, glob characters, `~`, `#` — deliberately stricter than OpenSSH); a token in the ProxyCommand's program name is refused; SSH-config Include warnings logged; POSIX single-quote grouping in `splitProxyCommand`; host-key algorithms reordered to the key types on file (`hostKeyAlgorithms`, `algorithms.serverHostKey`); passphrase prompt for every encrypted key format (`isPassphraseRequired`); `NextAuth` callback type (`false`/`null` that @types/ssh2 1.x omits) with one cast at the `authHandler` boundary; verifier typed `ssh2.HostVerifier`; since 1.6.0 the parsing of the target and its config is in `ssh/connectTarget.ts`, the prompts in `connectPrompts.ts`, host-key verification in `hostKeyVerifier.ts` and the failure texts in `connectFailure.ts`, so upstream changes to those parts are ported there; an overtaken `resolve()` releases what it built |
-| `src/extension.ts` | 123 changed | activation split into isolated steps, none of them awaited; the tmux layer is one `PersistentTerminals` (`src/tmux/persistentTerminals.ts`), the other commands have files of their own. Upstream\'s activation body is a few lines; expect to re-apply its changes by hand |
-| `src/commands.ts` | 166 changed | kill-workspace-sessions command; explicit `void`s (typed lint) |
+| `src/extension.ts` | 121 changed | activation split into isolated steps, none of them awaited; the tmux layer is one `PersistentTerminals` (`src/tmux/persistentTerminals.ts`), the other commands have files of their own. Re-apply upstream activation changes by hand |
+| `src/commands.ts` | 160 changed | kill-workspace-sessions command and connect/open window targeting; explicit `void`s (typed lint) |
 | `src/serverSetup.ts` | 375 changed | settings shell/PowerShell-quoted into the install scripts; `uname` (30 s) and install (30 min) deadlines; only the install options are logged, never the script; `listeningOn` parse; launch flags as arrays; a line break in the download URL template is refused; the connection token is made on the remote; platform detection for BusyBox and `cmd.exe`; retryable and final install errors told apart |
-| `src/scripts/server-setup.sh` | 520 changed | quoted variables and launch-flag arrays; release resolution fixes; an install lock shared by all windows; download and unpack beside the target, check, then rename; the token in a private file; a BusyBox tar and `ps` |
-| `src/scripts/server-setup.ps1` | 289 changed | single-quoted (escaped) assignments; parity with the bash script; the same order of steps as the bash script |
+| `src/scripts/server-setup.sh` | 518 changed | quoted variables and launch-flag arrays; release resolution fixes; an install lock shared by all windows; download and unpack beside the target, check, then rename; the token in a private file; a BusyBox tar and `ps` |
+| `src/scripts/server-setup.ps1` | 285 changed | single-quoted (escaped) assignments; same install sequence as the bash script |
 | `src/serverConfig.ts` | 22 changed | version/quality resolution fixes |
 | `src/fetchRelease.ts` | 83 changed | release lookup fixes; an unparseable URL template falls back to the local version |
 | `src/ssh/sshConnection.ts` | 326 changed | `exec` rejects on stream error; tunnel sockets tracked and destroyed; `close()` bounded to 2 s; listeners on `127.0.0.1`; `execPartial` stops buffering once answered; `execPartial` rejects on stream error like `exec`; both `addTunnel` channel-open error branches (`forwardOut`, `openssh_forwardOutStreamLocal`) destroy the accepted socket; a failed `connect()` is not cached, so the next call really retries; a command refused for lack of a channel waits in line (`common/channelQueue.ts`); the ready deadline pauses while a prompt is open (`readyDeadline.ts`) |
 | `src/ssh/hostfile.ts` | 456 changed | marker lines (`@revoked`, `@cert-authority` ignored), trailing-newline-safe append, `UserKnownHostsFile` / `GlobalKnownHostsFile` file sets, `HostKeyAlias` lookup name; host fields matched as OpenSSH pattern lists (`*`/`?`, `!` negation, case-insensitive; only the pattern's `*`/`?` are special, matched on UTF-8 bytes with ASCII-only case folding, linear-backtrack matcher; lookup and recorded name lower-cased, verbatim hash still matched for older records); `knownHostKeyTypes` / `serverHostKeyPreference` / `readKnownHostKeyTypes` for the host-key algorithm order; the pattern matcher moved to `ssh/patternMatch.ts` |
-| `src/ssh/sshConfig.ts` | 252 changed | `Match` blocks, whitespace-separated `Include`, five more directive names normalised; `includePatterns`: `Include` pathname list read from ssh-config 5.3's multi-value shape (word list or single string), whitespace-separated as in OpenSSH with quoted pathnames kept whole — upstream's comma-splitting is gone (a comma is part of the pathname); a pattern with a comma that matches no file is reported through `loadFromFS`'s optional `warn` (the resolver logs it); loading only: what the config says about a host is `ssh/configEvaluator.ts`, by OpenSSH's rules |
+| `src/ssh/sshConfig.ts` | 226 changed | loads `Match` blocks and nested `Include`s; normalises directive names; preserves quoted pathnames and treats commas as literal pathname characters; reports unmatched comma-containing patterns through the optional `warn`. Host evaluation lives in `ssh/configEvaluator.ts` |
 | `src/ssh/identityFiles.ts` | 132 changed | agent lookup bounded to 10 s, then key files; `isPassphraseRequired`: an encrypted legacy-PEM or PPK key with no `.pub` is kept (`isPrivate`) like an encrypted OpenSSH key, instead of being dropped as a parse error; agent identities narrowed to parsed keys for @types/ssh2 1.x; an unreadable key file is skipped, not fatal |
 | `src/ssh/sshDestination.ts` | 98 changed | bracketed IPv6 literals (`[::1]:2222`) and port parsing; `validPort` / `INVALID_DESTINATION`: `parse` returns an empty-hostname destination for a port outside 1-65535, so callers' existing empty-hostname check rejects it |
-| `src/remoteLocationHistory.ts` | 184 changed | read-through `globalState`, empty-host guard, failures never reject activation |
+| `src/remoteLocationHistory.ts` | 168 changed | read-through `globalState`, null-prototype host map, bounded host history, empty-host/path guards; failures never reject activation |
 | `src/hostTreeView.ts` | 143 changed | root nodes include hosts known only from folder history |
 | `src/common/logger.ts` | 91 changed | Trace lines gated on VS Code's log level; the last 200 entries kept for Copy Diagnostics |
-| `src/common/disposable.ts` | 29 changed | `disposeAll` releases everything, then reports |
+| `src/common/disposable.ts` | 27 changed | `disposeAll` releases everything, then reports |
 | `src/common/files.ts` | 6 changed | small fixes |
-| `src/common/ports.ts` | 114 removed | unused helpers dropped; `findRandomPort` binds `127.0.0.1` |
+| `src/common/ports.ts` | 114 removed | unused helpers dropped; the existing loopback-only `findRandomPort` remains |
 | `src/common/platform.ts` | unchanged | — |
 
 Ours alone (no upstream counterpart): `src/tmux/*`, `src/clipboard/*`, and every file marked
-*(new)* in `CLAUDE.md`'s table, plus `src/common/` `channelQueue.ts`, `connectRetry.ts`,
+*(new)* in [the architecture table](architecture.md), plus `src/common/` `channelQueue.ts`, `connectRetry.ts`,
 `deadline.ts`, `delay.ts`, `envCollection.ts`, `errorText.ts` and `shellQuote.ts`.
 
 Outside `src/`, `package.json` (name, publisher, `contributes`, scripts, pinned

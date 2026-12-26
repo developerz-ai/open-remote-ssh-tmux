@@ -66,7 +66,7 @@ Ask the `ulsp` MCP server before a grep and read loop: `explore` for where somet
 
 ## Architecture — one responsibility per module (SRP)
 
-~17k lines of TypeScript in `src/`, organised by responsibility. Preserve that; each file owns exactly one concern.
+At the December 2026 snapshot, `src/` had 17,048 lines of TypeScript and `src/scripts/` had 954 lines of remote install scripts. Keep files organised by responsibility: each file owns exactly one concern.
 Areas: `extension.ts` (wiring only), `authResolver.ts`, `ssh/`, `tmux/`, `clipboard/` (independent of `tmux/`), `common/`, `scripts/`.
 Dependency direction: `extension` → feature modules → `ssh/*` / `serverSetup` → `common/*`. `common/*` never imports upward.
 
@@ -148,7 +148,7 @@ npm run build          # clean + compile + bundle (what vscode:prepublish runs)
 npm run lint           # eslint
 npm test               # vitest `unit` project — pure logic, no docker, seconds
 npm run test:tmux      # vitest `integration` project against REAL tmux over real
-                       # SSH: docker rig (test/rig/), tmux 2.6, 3.0a, 3.4, 3.5a, 3.8
+                       # SSH: docker rig (test/rig/), tmux 2.6, 3.0a, 3.4, 3.5a, 3.8a
 npm run test:tmux:one  # the rig, reference version (3.4) only
 npm run package        # produce the .vsix
 ```

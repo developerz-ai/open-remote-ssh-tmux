@@ -150,8 +150,8 @@ Rows covered by the rig integration suite (`npm run test:tmux`) are not re-scrip
 25 → `hardening.itest.ts` (04a historyLimit); 26 → `hardening.itest.ts` (baseline, 04b, 04c);
 27 → `hardening.itest.ts` (04f) + `attachOrCreate.itest.ts` (cwd); 29 →
 `lifecycle.itest.ts` (05 c legacy adoption) + unit tests for identity canonicalisation;
-31 → `reaper.itest.ts` (orphan aging); 33 → every itest on 2.6…3.8, and these rows with
-`EDH_TMUX=2.6` / `3.8`; 34 → `probe.itest.ts` / `listParse.itest.ts` (every login shell).
+31 → `reaper.itest.ts` (orphan aging); 33 → every itest from 2.6 through 3.8a, and these rows with
+`EDH_TMUX=2.6` / `3.8a`; 34 → `probe.itest.ts` / `listParse.itest.ts` (every login shell).
 
 ## Not automated
 

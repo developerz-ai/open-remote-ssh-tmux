@@ -201,12 +201,15 @@ still had them, run `bin/setup` once to clear the old setting.
 Pull-request and `main` CI run [`.github/scripts/check.sh`](.github/scripts/check.sh):
 fixpack, then the package (built, and its contents checked), the unit tests under the
 coverage thresholds, and ESLint. A release runs the same script on the tagged commit.
+On Linux, the SSH rig tests the oldest and newest tmux versions when a PR is opened,
+reopened or pushed to, not on a title edit. Pushes to `main` run the whole rig matrix
+and the Windows and macOS unit jobs. See [CI and acceptance records](docs/build-and-verify.md).
 A pull request that changes `.github` also runs zizmor (`npm run ci:lint`).
 Then commitlint reads the commits, and on a pull request the title too: it becomes the
 subject on `main`. Edit a refused title; that repeats the check without the tests.
 
-`npm audit` and zizmor judge the outside world, so neither may red a change that touched
-nothing: they run weekly in `audit.yml`, and locally with `npm run lint:all`. An advisory
+The repository audit runs `npm audit` and zizmor in `audit.yml` on Mondays at 06:00 UTC
+and on manual dispatch. Run both locally with `npm run lint:all`. An advisory
 with no usable fix can be excepted by name in `.github/audit-exceptions.json`, with a
 reason and an expiry date. An exception never covers a production dependency, and any
 advisory that is not listed fails the audit. `npm run audit:fix` is the usual remedy.
