@@ -61,13 +61,14 @@ grep -E '^  tmux-' test/rig/compose.yml          # the matrix: one service per v
      `gh api repos/tmux/tmux/releases/tags/<V> --jq '.assets[] | select(.name == "tmux-<V>.tar.gz") | .digest'`
      and `curl -fsSL https://github.com/tmux/tmux/releases/download/<V>/tmux-<V>.tar.gz | sha256sum`.
      They must match; if the asset has no digest, the download's hash alone is used and the PR says so.
-  2. `matrix.tmux` of the `tmux-rig` job in **both** `.github/workflows/ci-pr.yml` and
-     `.github/workflows/ci-main.yml`, kept identical.
-  3. Every prose list of rig versions: `git grep -n -F '3.5a, 3.8' -- CLAUDE.md README.md docs/idea`
-     (substitute the current last two versions) and the README `tmux-… tested` badge.
+  2. `matrix.tmux` of the `tmux-rig` job in `.github/workflows/ci-main.yml` and
+     `.github/workflows/ci-pr.yml`, both listing all Compose versions. Update the manual `tmux` choices in
+     `.github/workflows/edh.yml` too: the EDH driver builds from the same Compose services.
+  3. Every current prose list of rig versions and the README's tested-version badge.
+     Search for the outgoing version in `CLAUDE.md`, `README.md`, `docs/idea/` and `test/rig/`;
+     leave historical results and changelogs as recorded.
   4. Read the release's `CHANGES` (`https://github.com/tmux/tmux/blob/<V>/CHANGES`). If it fixes a
-     limitation the README states for an older version (today: Esc held ~0.5 s on 3.8), update that
-     README paragraph to name the fixed version.
+     limitation the README states for an older version, update that paragraph to name the fixed version.
   - Gate: `npm run test:tmux -- <V>` when `docker compose version` works; otherwise the PR's
     `tmux rig (<V>)` CI job is the gate and the PR says it was not run locally. A new version that
     fails the rig is a finding, not something to hide: keep the PR to the matrix change, describe the
@@ -97,19 +98,22 @@ Dependabot covers npm, GitHub Actions and the rig's Docker base image weekly. Th
 
 ### 4. `docs-truth`: written claims against the files
 
-Each check prints nothing when it passes. Fix what it prints in the doc, never the code to match a doc.
+Compare the check results with the documentation. Fix stale claims in the doc, never the code to match a doc.
 
 ```sh
-# CLAUDE.md module map: every source file named, every named path real
-git ls-files src | grep -v '^src/scripts/' | while read -r f; do grep -qF "$(basename "$f")" CLAUDE.md || echo "unmapped: $f"; done
+# docs/architecture.md module map: every source module named, every named path real
+npm test -- test/docs.test.ts
+# Explicit source paths in CLAUDE.md still exist
 grep -oE 'src/[A-Za-z0-9_/.-]+\.(ts|sh|ps1)' CLAUDE.md | sort -u | while read -r p; do test -e "$p" || echo "missing: $p"; done
 # CLAUDE.md "roughly Nk lines" claims, rounded to the nearest thousand (src) and hundred (scripts)
-git ls-files 'src/*.ts' | xargs cat | wc -l; git ls-files 'src/scripts/*' | xargs cat | wc -l
+git ls-files -z 'src/*.ts' | xargs -0 wc -l | tail -1
+git ls-files -z 'src/scripts/*' | xargs -0 wc -l | tail -1
 # every `npm run <script>` in CLAUDE.md, README.md, CONTRIBUTING.md and .dz/ exists
 grep -rhoE 'npm run [a-z:]+' CLAUDE.md README.md CONTRIBUTING.md .dz | sort -u | while read -r _ _ s; do
   jq -e --arg s "$s" '.scripts[$s]' package.json >/dev/null || echo "no script: $s"; done
-# every CI job id is described in CLAUDE.md "CI gates"; `pr.required_checks` names a real job
-grep -E '^  [a-z0-9_-]+:$' .github/workflows/ci-pr.yml .github/workflows/ci-main.yml
+# Compare the jobs under jobs: against docs/build-and-verify.md "CI";
+# pr.required_checks names a real job
+sed -n '/^jobs:$/,$p' .github/workflows/ci-pr.yml .github/workflows/ci-main.yml | grep -E '^  [a-z0-9_-]+:$'
 grep -qE '^  check:$' .github/workflows/ci-pr.yml || echo "required check 'check' is not a ci-pr.yml job"
 # docs/upstream-sync.md "Fork point" names the current sync point
 git remote get-url upstream 2>/dev/null || git remote add upstream https://github.com/jeanp413/open-remote-ssh.git

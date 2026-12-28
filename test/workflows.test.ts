@@ -267,13 +267,19 @@ describe('pull-request and main CI', () => {
         expect([checkout, setup, test]).toEqual([checkout, setup, test].sort((x, y) => x - y));
     });
 
-    it('runs the rig on every version on main, and on the oldest and newest on pull requests', () => {
+    it('runs the rig on every Compose version on main and on pull requests', () => {
         const matrix = (name: string) => [.../^ {8}tmux: \[(.+)\]$/m.exec(jobBlock(readWorkflow(name), 'tmux-rig')!)![1].matchAll(/"([^"]+)"/g)].map(match => match[1]);
         const versions = [...read('test/rig/compose.yml').matchAll(/^ {2}tmux-(\S+):$/gm)].map(match => match[1]);
 
         expect(versions.length).toBeGreaterThan(1);
         expect(matrix('ci-main.yml')).toEqual(versions);
-        expect(matrix('ci-pr.yml')).toEqual([versions[0], versions[versions.length - 1]]);
+        expect(matrix('ci-pr.yml')).toEqual(versions);
+    });
+
+    it('offers every rig version in the EDH workflow dispatch', () => {
+        const versions = [...read('test/rig/compose.yml').matchAll(/^ {2}tmux-(\S+):$/gm)].map(match => match[1]);
+        const options = /^ {8}options:\n((?: {10}- '[^']+'\n)+)/m.exec(readWorkflow('edh.yml'))?.[1] ?? '';
+        expect([...options.matchAll(/'([^']+)'/g)].map(match => match[1])).toEqual(versions);
     });
 
     // The docs are tested too (docs.test.ts, pr-batching.test.ts, the CHANGELOG checks),

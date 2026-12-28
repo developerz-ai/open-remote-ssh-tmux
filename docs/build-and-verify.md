@@ -10,7 +10,7 @@ docs have drift tests, runs the `check` job: `lint:package` (fixpack, must leave
 `package.json` unchanged), then at once the `.vsix` build with its contents checked against
 `.vscodeignore`, the unit tests under coverage thresholds (`npm run test:coverage`) and
 `npm run lint` (zero warnings, typed rules), then commitlint. The `tmux-rig` job runs once per
-tmux version: the oldest and newest on a PR, all of them on `main`, where `unit-os` also runs
+tmux version in the rig on both PRs and `main`, where `unit-os` also runs
 the unit tests on Windows and macOS. A new push to a PR cancels its superseded run; every
 job has a `timeout-minutes`; the PR/main jobs restore a cached `node_modules` and rig image,
 the release workflows never restore a cache. `publish.yml` runs on a `v*` tag only, refuses a

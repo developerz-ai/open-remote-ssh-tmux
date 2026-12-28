@@ -623,20 +623,26 @@ describe('resolve: a run that has been overtaken', () => {
     it('never dials, and leaves the newer run its connection and target', async () => {
         const server = await serve();
         home.write(hostBlock('box', server));
-        const { readFile } = fs.promises;
+        const { loadFromFS } = SSHConfiguration;
         let release = () => { /* set below */ };
         const held = new Promise<void>((done) => { release = done; });
-        vi.spyOn(fs.promises, 'readFile').mockImplementationOnce((async (...args: Parameters<typeof readFile>) => {
+        // Claim the hold when the older resolve starts loading config, not when an
+        // asynchronous file existence check happens to finish first.
+        vi.spyOn(SSHConfiguration, 'loadFromFS').mockImplementationOnce(async (...args) => {
             await held;
-            return readFile(...args);
-        }) as typeof readFile);
+            return loadFromFS(...args);
+        });
         const { resolver } = newResolver();
 
         const older = expect(resolve(resolver, 'late@box', 1)).rejects.toMatchObject({ kind: 'TemporarilyNotAvailable' });
-        await expect(resolve(resolver, 'box', 2)).resolves.toBeDefined();
-        const connection = resolver.getSSHConnection();
-        release();
-        await older;
+        let connection: ReturnType<Resolver['getSSHConnection']>;
+        try {
+            await expect(resolve(resolver, 'box', 2)).resolves.toBeDefined();
+            connection = resolver.getSSHConnection();
+        } finally {
+            release();
+            await older;
+        }
 
         expect(server.accepted).toBe(1);
         expect(server.open.size).toBe(1);

@@ -50,7 +50,7 @@ If any step needs tribal knowledge, that's a DX bug — fix it in the repo.
 | `docs/idea/` vision | ✅ | this set |
 | `/feature`, `/planx` commands | ✅ (`.claude/commands/`) | + `/verify` skill |
 | **Unit tests** | ✅ vitest, `npm test` — the pure modules, seconds, no docker | keep pace with new pure logic |
-| **Real-tmux tests** | ✅ `npm run test:tmux` — real `ssh2` against a docker sshd per tmux release (2.6, 3.0a, 3.4, 3.5a, 3.8), several login shells (`test/rig/`, `test/integration/`) | — |
+| **Real-tmux tests** | ✅ `npm run test:tmux`: real `ssh2` against a docker sshd per tmux release (2.6, 3.0a, 3.4, 3.5a, 3.8a), several login shells (`test/rig/`, `test/integration/`) | — |
 | **`bin/` DX scripts** | ✅ `bin/setup` = `npm install`, `bin/dev` = `npm run watch:src`, `bin/check` = compile, lint and unit tests at once, `bin/check --full` adds the rig | — |
 | **Agent permissions** | ❌ no `.claude/settings.json` | broad allow for the read-only and test commands |
 | **Code graph** | ✅ `ulsp` in `.mcp.json`; it indexes at the first question. The binary is per machine: `npm i -g @developerz.ai/ulsp` | — |

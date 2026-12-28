@@ -229,7 +229,7 @@ we set is visible to their other sessions. The rule (`buildAttachOrCreateArgv`,
 `src/tmux/tmuxSession.ts`): **session-scoped where tmux allows it, and a
 server-wide value only replaces tmux's own default — never a value the user
 chose.** Nothing is ever written to `~/.tmux.conf`. Verified on tmux 2.6, 3.0a,
-3.4, 3.5a and 3.8 by the rig.
+3.4, 3.5a and 3.8a by the rig.
 
 Session-scoped, on our `code-*` sessions only, on every attach: `@orst_owner`
 (the hand-off owner tag), `remain-on-exit off`, `status off`, `history-limit`,

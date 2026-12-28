@@ -148,7 +148,7 @@ npm run build          # clean + compile + bundle (what vscode:prepublish runs)
 npm run lint           # eslint
 npm test               # vitest `unit` project — pure logic, no docker, seconds
 npm run test:tmux      # vitest `integration` project against REAL tmux over real
-                       # SSH: docker rig (test/rig/), tmux 2.6, 3.0a, 3.4, 3.5a, 3.8
+                       # SSH: docker rig (test/rig/), tmux 2.6, 3.0a, 3.4, 3.5a, 3.8a
 npm run test:tmux:one  # the rig, reference version (3.4) only
 npm run package        # produce the .vsix
 ```
