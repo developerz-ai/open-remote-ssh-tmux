@@ -277,6 +277,15 @@ describe('pull-request and main CI', () => {
         expect(versions).toEqual(tmuxVersions);
     });
 
+    it.each(ciWorkflows)('keeps the 3.8 check name but runs the selected patch release in %s', (name) => {
+        const job = jobBlock(readWorkflow(name), 'tmux-rig') ?? '';
+        expect(job.split('\n')).toContain(
+            '    name: tmux rig (${{ matrix.tmux == \'3.8a\' && \'3.8\' || matrix.tmux }})',
+        );
+        const action = stepsOf(job).find(step => step.includes('uses: $/.github/actions/tmux-rig')) ?? '';
+        expect(action).toMatch(/^ {8}with:\n {10}tmux: \$\{\{ matrix\.tmux \}\}$/m);
+    });
+
     it('offers the full ordered Compose tmux matrix for EDH dispatch', () => {
         const dispatch = /^ {2}workflow_dispatch:\n((?: {4}[^\n]*\n)+)/m.exec(readWorkflow('edh.yml'))?.[1] ?? '';
         const options = /^ {6}tmux:\n(?: {8}[^\n]*\n)*? {8}options:\n((?: {10}- [^\n]+\n)+)/m.exec(dispatch)?.[1] ?? '';

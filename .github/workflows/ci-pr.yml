@@ -16,8 +16,8 @@ concurrency:
   cancel-in-progress: true
 
 # What the jobs do is shared with ci-main.yml, in .github/actions and .github/scripts; this file
-# only says what runs. Pull requests run Linux only, with the oldest and newest tmux; Windows and
-# macOS unit tests and the full tmux matrix run on every push to main.
+# only says what runs. Pull requests run Linux only, with the same full tmux matrix as main.
+# Windows and macOS unit tests run on every push to main only.
 jobs:
   # The required check (.dz/maintainer/maintainer.yml names it): keep the job id.
   check:
@@ -75,14 +75,15 @@ jobs:
   tmux-rig:
     # Real tmux over real ssh2, one docker sshd per release (test/rig/). Its own job so
     # `npm test` stays fast; a matrix so each release builds and fails on its own.
-    name: tmux rig (${{ matrix.tmux }})
+    # Keep the existing 3.8 check context while testing the 3.8a patch release.
+    name: tmux rig (${{ matrix.tmux == '3.8a' && '3.8' || matrix.tmux }})
     if: ${{ github.event.action != 'edited' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        tmux: ["2.6", "3.8"]
+        tmux: ["2.6", "3.0a", "3.4", "3.5a", "3.8a"]
     steps:
       - name: Checkout code
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0

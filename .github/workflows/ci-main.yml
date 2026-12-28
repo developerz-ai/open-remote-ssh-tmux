@@ -61,13 +61,14 @@ jobs:
   tmux-rig:
     # Real tmux over real ssh2, one docker sshd per release (test/rig/). Its own job so
     # `npm test` stays fast; a matrix so each release builds and fails on its own.
-    name: tmux rig (${{ matrix.tmux }})
+    # Keep the same check names as ci-pr.yml.
+    name: tmux rig (${{ matrix.tmux == '3.8a' && '3.8' || matrix.tmux }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        tmux: ["2.6", "3.0a", "3.4", "3.5a", "3.8"]
+        tmux: ["2.6", "3.0a", "3.4", "3.5a", "3.8a"]
     steps:
       - name: Checkout code
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
