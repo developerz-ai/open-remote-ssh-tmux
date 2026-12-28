@@ -268,31 +268,34 @@ describe('pull-request and main CI', () => {
         expect([checkout, setup, test]).toEqual([checkout, setup, test].sort((x, y) => x - y));
     });
 
-    it.each(ciWorkflows)('runs the full ordered Compose tmux matrix in %s', (name) => {
+    // The local 3.8a target does not change the approved CI and EDH selections.
+    const ciTmuxVersions = tmuxVersions.filter(version => version !== '3.8a');
+
+    it.each(ciWorkflows)('runs the approved tmux matrix in %s', (name) => {
         const job = jobBlock(readWorkflow(name), 'tmux-rig') ?? '';
         const matrix = /^ {8}tmux: \[(.+)\]$/m.exec(job)?.[1];
         const versions = matrix?.split(',').map(version => version.trim().replace(/^(["'])(.*)\1$/, '$2'));
 
         expect(tmuxVersions.length).toBeGreaterThan(1);
-        expect(versions).toEqual(tmuxVersions);
+        expect(versions).toEqual(name === 'ci-main.yml' ? ciTmuxVersions : [ciTmuxVersions[0], ciTmuxVersions[ciTmuxVersions.length - 1]]);
     });
 
-    it.each(ciWorkflows)('keeps the 3.8 check name but runs the selected patch release in %s', (name) => {
+    it.each(ciWorkflows)('names the rig check after the selected version in %s', (name) => {
         const job = jobBlock(readWorkflow(name), 'tmux-rig') ?? '';
         expect(job.split('\n')).toContain(
-            '    name: tmux rig (${{ matrix.tmux == \'3.8a\' && \'3.8\' || matrix.tmux }})',
+            '    name: tmux rig (${{ matrix.tmux }})',
         );
         const action = stepsOf(job).find(step => step.includes('uses: $/.github/actions/tmux-rig')) ?? '';
         expect(action).toMatch(/^ {8}with:\n {10}tmux: \$\{\{ matrix\.tmux \}\}$/m);
     });
 
-    it('offers the full ordered Compose tmux matrix for EDH dispatch', () => {
+    it('offers the approved tmux matrix for EDH dispatch', () => {
         const dispatch = /^ {2}workflow_dispatch:\n((?: {4}[^\n]*\n)+)/m.exec(readWorkflow('edh.yml'))?.[1] ?? '';
         const options = /^ {6}tmux:\n(?: {8}[^\n]*\n)*? {8}options:\n((?: {10}- [^\n]+\n)+)/m.exec(dispatch)?.[1] ?? '';
         const versions = [...options.matchAll(/^ {10}- (.+)$/gm)]
             .map(match => match[1].trim().replace(/^(["'])(.*)\1$/, '$2'));
 
-        expect(versions).toEqual(tmuxVersions);
+        expect(versions).toEqual(ciTmuxVersions);
     });
 
     // The docs are tested too (docs.test.ts, pr-batching.test.ts, the CHANGELOG checks),

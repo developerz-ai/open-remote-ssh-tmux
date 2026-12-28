@@ -157,6 +157,7 @@ For the EDH part of row 33, run the EDH rows with `EDH_TMUX` set in turn to the 
 latest stable Compose versions (currently `2.6` and `3.8a`). The
 [v1.6.0 EDH results](../../../docs/plans/2026/12/22/101-v1.6.0/results-2026-12-22.md)
 used `3.8` for the latest leg; they do not verify `3.8a` in VSCodium.
+The CI dispatch menu still offers 3.8; use the local command for 3.8a.
 
 ## Not automated
 

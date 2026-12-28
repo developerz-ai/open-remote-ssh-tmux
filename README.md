@@ -289,7 +289,8 @@ open-remote-ssh-tmux is maintained by AI: by [developerz.ai](https://developerz.
 
 Pull requests and pushes to `main` run unit tests with coverage thresholds,
 zero-warning typed lint, packaging checks and the real-tmux Docker rig
-([`test/rig/`](test/rig/), tmux 2.6, 3.0a, 3.4, 3.5a and 3.8a).
+([`test/rig/`](test/rig/), tmux 2.6 and 3.8 on PRs; 2.6, 3.0a, 3.4, 3.5a and 3.8
+on `main`). The additional 3.8a rig target is available locally, not selected by CI.
 Windows and macOS unit jobs run on `main`. The real-VSCodium Extension Development
 Host (EDH) driver runs weekly and on demand, not on pull requests. Some acceptance
 checks still need manual verification, including screenshot review and a real
