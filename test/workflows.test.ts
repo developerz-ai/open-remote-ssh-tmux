@@ -268,7 +268,7 @@ describe('pull-request and main CI', () => {
         expect([checkout, setup, test]).toEqual([checkout, setup, test].sort((x, y) => x - y));
     });
 
-    // CI keeps its approved selections; manual EDH dispatch offers every rig target.
+    // CI and manual EDH dispatch keep their approved selections; 3.8a is local-only.
     const ciTmuxVersions = tmuxVersions.filter(version => version !== '3.8a');
 
     it.each(ciWorkflows)('runs the approved tmux matrix in %s', (name) => {
@@ -289,13 +289,13 @@ describe('pull-request and main CI', () => {
         expect(action).toMatch(/^ {8}with:\n {10}tmux: \$\{\{ matrix\.tmux \}\}$/m);
     });
 
-    it('offers the full ordered Compose tmux matrix for EDH dispatch', () => {
+    it('offers the approved ordered tmux matrix for EDH dispatch', () => {
         const dispatch = /^ {2}workflow_dispatch:\n((?: {4}[^\n]*\n)+)/m.exec(readWorkflow('edh.yml'))?.[1] ?? '';
         const options = /^ {6}tmux:\n(?: {8}[^\n]*\n)*? {8}options:\n((?: {10}- [^\n]+\n)+)/m.exec(dispatch)?.[1] ?? '';
         const versions = [...options.matchAll(/^ {10}- (.+)$/gm)]
             .map(match => match[1].trim().replace(/^(["'])(.*)\1$/, '$2'));
 
-        expect(versions).toEqual(tmuxVersions);
+        expect(versions).toEqual(ciTmuxVersions);
     });
 
     // The docs are tested too (docs.test.ts, pr-batching.test.ts, the CHANGELOG checks),

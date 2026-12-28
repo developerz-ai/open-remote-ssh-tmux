@@ -52,9 +52,11 @@ grep -E '^  tmux-' test/rig/compose.yml          # the matrix: one service per v
 ```
 
 - **Pass:** the newest non-prerelease tag is a `tmux-<tag>` service in `test/rig/compose.yml`, and
-  both CI matrices and the EDH dispatch choices match the full Compose version list.
-- **Fail:** add the missing release or bring the lists back into sync. A letter release of a version
-  already in the matrix (`3.8a` after `3.8`) replaces that version in place and keeps its reason.
+  CI matrices and EDH dispatch choices select existing services and retain their approved coverage.
+  Additional local rig targets need not appear in those workflow selections.
+- **Fail:** add the missing release or restore a missing selected service. A letter release of a version
+  already in the matrix (`3.8a` after `3.8`) replaces that version in place only when workflow
+  selections can move with it; otherwise keep both services and their coverage reasons.
   Add a new minor or major beside the others, with
   a one-line reason in the comment block at the top of `compose.yml` (the previous "latest stable"
   line becomes "previous latest stable"). Never drop a version otherwise: removals are a member's call.
@@ -63,10 +65,11 @@ grep -E '^  tmux-' test/rig/compose.yml          # the matrix: one service per v
      `gh api repos/tmux/tmux/releases/tags/<V> --jq '.assets[] | select(.name == "tmux-<V>.tar.gz") | .digest'`
      and `curl -fsSL https://github.com/tmux/tmux/releases/download/<V>/tmux-<V>.tar.gz | sha256sum`.
      They must match; if the asset has no digest, the download's hash alone is used and the PR says so.
-  2. Match every Compose rig version in `jobs.tmux-rig.strategy.matrix.tmux` of both
-     `.github/workflows/ci-pr.yml` and `.github/workflows/ci-main.yml`, and in the `tmux` input
-     choices under `workflow_dispatch` in `.github/workflows/edh.yml`. Keep the EDH default unless
-     the version it names was replaced.
+  2. Preserve the approved selections in `.github/workflows/ci-pr.yml`,
+     `.github/workflows/ci-main.yml` and `.github/workflows/edh.yml` unless the platform can
+     prove the workflow edit. If it cannot, retain the selected Compose services and add the
+     new version alongside them for local use. Document that coverage difference and test the
+     retained selections in `test/workflows.test.ts`.
   3. Update current rig lists in `CLAUDE.md`, `README.md` and `docs/idea/`, the README's tmux
      tested badge, and any affected CI description in `docs/build-and-verify.md`. Leave historical
      acceptance records as recorded.
