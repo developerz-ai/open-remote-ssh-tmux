@@ -7,7 +7,7 @@
 #   3.4  — the version the field remote (and the v1 acceptance rig) runs
 #   3.5a — first release whose `escape-time` default is no longer 500 ms
 #   3.8  : approved CI and EDH target
-#   3.8a : latest stable release as of 2026-12, available locally
+#   3.8a : latest stable release as of 2026-12, available locally and in manual EDH
 #
 # Ports are published on 127.0.0.1 only, on a port Docker picks (`127.0.0.1::22`), so
 # the rig never listens on the network and never collides with a local sshd.
