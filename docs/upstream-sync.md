@@ -116,7 +116,7 @@ git diff a00e61a --stat -- src ':!src/tmux' ':!src/clipboard'
 | `src/common/platform.ts` | unchanged | — |
 
 Ours alone (no upstream counterpart): `src/tmux/*`, `src/clipboard/*`, and every file marked
-*(new)* in `CLAUDE.md`'s table, plus `src/common/` `channelQueue.ts`, `connectRetry.ts`,
+*(new)* in the [architecture table](architecture.md), plus `src/common/` `channelQueue.ts`, `connectRetry.ts`,
 `deadline.ts`, `delay.ts`, `envCollection.ts`, `errorText.ts` and `shellQuote.ts`.
 
 Outside `src/`, `package.json` (name, publisher, `contributes`, scripts, pinned

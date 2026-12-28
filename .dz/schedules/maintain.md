@@ -51,9 +51,11 @@ gh api repos/tmux/tmux/releases --jq '.[] | select(.prerelease | not) | .tag_nam
 grep -E '^  tmux-' test/rig/compose.yml          # the matrix: one service per version
 ```
 
-- **Pass:** the newest non-prerelease tag is a `tmux-<tag>` service in `test/rig/compose.yml`.
-- **Fail:** add it. A letter release of a version already in the matrix (`3.8a` after `3.8`) replaces
-  that version in place and keeps its reason; a new minor or major is added beside the others, with
+- **Pass:** the newest non-prerelease tag is a `tmux-<tag>` service in `test/rig/compose.yml`, and
+  both CI matrices and the EDH dispatch choices match the full Compose version list.
+- **Fail:** add the missing release or bring the lists back into sync. A letter release of a version
+  already in the matrix (`3.8a` after `3.8`) replaces that version in place and keeps its reason.
+  Add a new minor or major beside the others, with
   a one-line reason in the comment block at the top of `compose.yml` (the previous "latest stable"
   line becomes "previous latest stable"). Never drop a version otherwise: removals are a member's call.
   1. `test/rig/compose.yml`: a service `tmux-<V>` like the others, `TMUX_VERSION: "<V>"` and
@@ -61,17 +63,21 @@ grep -E '^  tmux-' test/rig/compose.yml          # the matrix: one service per v
      `gh api repos/tmux/tmux/releases/tags/<V> --jq '.assets[] | select(.name == "tmux-<V>.tar.gz") | .digest'`
      and `curl -fsSL https://github.com/tmux/tmux/releases/download/<V>/tmux-<V>.tar.gz | sha256sum`.
      They must match; if the asset has no digest, the download's hash alone is used and the PR says so.
-  2. `matrix.tmux` of the `tmux-rig` job in **both** `.github/workflows/ci-pr.yml` and
-     `.github/workflows/ci-main.yml`, kept identical.
-  3. Every prose list of rig versions: `git grep -n -F '3.5a, 3.8' -- CLAUDE.md README.md docs/idea`
-     (substitute the current last two versions) and the README `tmux-… tested` badge.
+  2. Match every Compose rig version in `jobs.tmux-rig.strategy.matrix.tmux` of both
+     `.github/workflows/ci-pr.yml` and `.github/workflows/ci-main.yml`, and in the `tmux` input
+     choices under `workflow_dispatch` in `.github/workflows/edh.yml`. Keep the EDH default unless
+     the version it names was replaced.
+  3. Update current rig lists in `CLAUDE.md`, `README.md` and `docs/idea/`, the README's tmux
+     tested badge, and any affected CI description in `docs/build-and-verify.md`. Leave historical
+     acceptance records as recorded.
   4. Read the release's `CHANGES` (`https://github.com/tmux/tmux/blob/<V>/CHANGES`). If it fixes a
-     limitation the README states for an older version (today: Esc held ~0.5 s on 3.8), update that
-     README paragraph to name the fixed version.
-  - Gate: `npm run test:tmux -- <V>` when `docker compose version` works; otherwise the PR's
-    `tmux rig (<V>)` CI job is the gate and the PR says it was not run locally. A new version that
-    fails the rig is a finding, not something to hide: keep the PR to the matrix change, describe the
-    failure, and do not change `src/tmux/*` in this run.
+     cause documented in the README, name the fixed version. The SSH rig is not EDH evidence.
+     For Esc latency, cite EDH row 35 measurements for the new version or say end-to-end latency
+     remains unverified.
+  - Gates: run `npm run ci:lint` for workflow edits. Run `npm run test:tmux -- --require-docker <V>`
+    when the Docker daemon and Compose are available; otherwise require the PR's `tmux rig (<V>)`
+    CI job and say it was not run locally. If a new version fails the rig, describe the failure
+    without weakening assertions or changing `src/tmux/*` in this run.
 
 ### 3. `tool-pins`: pins Dependabot cannot see
 
@@ -97,20 +103,24 @@ Dependabot covers npm, GitHub Actions and the rig's Docker base image weekly. Th
 
 ### 4. `docs-truth`: written claims against the files
 
-Each check prints nothing when it passes. Fix what it prints in the doc, never the code to match a doc.
+Run the drift test and compare the inventories to the docs. Fix false claims in the docs, never the
+code to match a doc.
 
 ```sh
-# CLAUDE.md module map: every source file named, every named path real
-git ls-files src | grep -v '^src/scripts/' | while read -r f; do grep -qF "$(basename "$f")" CLAUDE.md || echo "unmapped: $f"; done
-grep -oE 'src/[A-Za-z0-9_/.-]+\.(ts|sh|ps1)' CLAUDE.md | sort -u | while read -r p; do test -e "$p" || echo "missing: $p"; done
-# CLAUDE.md "roughly Nk lines" claims, rounded to the nearest thousand (src) and hundred (scripts)
-git ls-files 'src/*.ts' | xargs cat | wc -l; git ls-files 'src/scripts/*' | xargs cat | wc -l
+# docs/architecture.md module map: every source module named, every named path real
+npm test -- test/docs.test.ts --maxWorkers=1
+# CLAUDE.md and docs/architecture.md counts: all TypeScript under src/ and the install scripts
+git ls-files -z -- ':(glob)src/**/*.ts' | xargs -0 cat | wc -l
+git ls-files -z -- ':(glob)src/scripts/*' | xargs -0 cat | wc -l
 # every `npm run <script>` in CLAUDE.md, README.md, CONTRIBUTING.md and .dz/ exists
-grep -rhoE 'npm run [a-z:]+' CLAUDE.md README.md CONTRIBUTING.md .dz | sort -u | while read -r _ _ s; do
+grep -rhoE 'npm run [[:alnum:]_][[:alnum:]_.:-]*' CLAUDE.md README.md CONTRIBUTING.md .dz | sort -u | while read -r _ _ s; do
   jq -e --arg s "$s" '.scripts[$s]' package.json >/dev/null || echo "no script: $s"; done
-# every CI job id is described in CLAUDE.md "CI gates"; `pr.required_checks` names a real job
-grep -E '^  [a-z0-9_-]+:$' .github/workflows/ci-pr.yml .github/workflows/ci-main.yml
-grep -qE '^  check:$' .github/workflows/ci-pr.yml || echo "required check 'check' is not a ci-pr.yml job"
+# Compare these job IDs to docs/build-and-verify.md, and the PR jobs to pr.required_checks
+for workflow in .github/workflows/ci-pr.yml .github/workflows/ci-main.yml; do
+  printf '%s\n' "$workflow"
+  awk '/^[[:alnum:]_-]+:/ { in_jobs = ($0 ~ /^jobs:/) }
+       in_jobs && /^  [[:alnum:]_-]+:[[:space:]]*(#.*)?$/ { sub(/:.*/, "", $1); print $1 }' "$workflow"
+done
 # docs/upstream-sync.md "Fork point" names the current sync point
 git remote get-url upstream 2>/dev/null || git remote add upstream https://github.com/jeanp413/open-remote-ssh.git
 git fetch --quiet upstream master && git merge-base origin/main upstream/master
@@ -118,8 +128,10 @@ git fetch --quiet upstream master && git merge-base origin/main upstream/master
 grep -noE '`[A-Za-z0-9_./-]+:[0-9]+(-[0-9]+)?`' .dz/schedules/*.md
 ```
 
-- The module map rounds and the job list need reading, not just running: a job the CI section does
-  not describe, a file whose responsibility changed, or a line count off by a thousand is drift.
+- Review module responsibilities in `docs/architecture.md` as well as running its drift test. Round
+  the TypeScript count to the nearest thousand (17,048 rounds to 17k) and the scripts to the nearest
+  hundred. Check `docs/build-and-verify.md` for job coverage and matrix scope, and confirm each
+  `pr.required_checks` entry in `.dz/maintainer/maintainer.yml` names a real PR workflow job.
 - The upstream sync point only differs from `docs/upstream-sync.md` after a member merged upstream;
   update the "Fork point" section (sha, subject, date) and leave the hunk table to that member's PR.
 - For each `path:line` the last command prints, open the cited line; if it no longer holds what the

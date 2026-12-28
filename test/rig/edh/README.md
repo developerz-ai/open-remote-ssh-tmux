@@ -150,8 +150,13 @@ Rows covered by the rig integration suite (`npm run test:tmux`) are not re-scrip
 25 → `hardening.itest.ts` (04a historyLimit); 26 → `hardening.itest.ts` (baseline, 04b, 04c);
 27 → `hardening.itest.ts` (04f) + `attachOrCreate.itest.ts` (cwd); 29 →
 `lifecycle.itest.ts` (05 c legacy adoption) + unit tests for identity canonicalisation;
-31 → `reaper.itest.ts` (orphan aging); 33 → every itest on 2.6…3.8, and these rows with
-`EDH_TMUX=2.6` / `3.8`; 34 → `probe.itest.ts` / `listParse.itest.ts` (every login shell).
+31 → `reaper.itest.ts` (orphan aging); 33 → every itest on each version in
+[`../compose.yml`](../compose.yml); 34 → `probe.itest.ts` / `listParse.itest.ts` (every login shell).
+
+For the EDH part of row 33, run the EDH rows with `EDH_TMUX` set in turn to the floor and
+latest stable Compose versions (currently `2.6` and `3.8a`). The
+[v1.6.0 EDH results](../../../docs/plans/2026/12/22/101-v1.6.0/results-2026-12-22.md)
+used `3.8` for the latest leg; they do not verify `3.8a` in VSCodium.
 
 ## Not automated
 

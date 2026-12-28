@@ -221,6 +221,7 @@ describe('package.json scripts', () => {
 
 describe('pull-request and main CI', () => {
     const ciWorkflows = ['ci-pr.yml', 'ci-main.yml'];
+    const tmuxVersions = [...read('test/rig/compose.yml').matchAll(/^ {2}tmux-(\S+):$/gm)].map(match => match[1]);
 
     // `check` is the required merge check (.dz/maintainer/maintainer.yml). A reusable workflow
     // would report it as `<caller job> / check`, and the rule would wait for a check that
@@ -267,13 +268,22 @@ describe('pull-request and main CI', () => {
         expect([checkout, setup, test]).toEqual([checkout, setup, test].sort((x, y) => x - y));
     });
 
-    it('runs the rig on every version on main, and on the oldest and newest on pull requests', () => {
-        const matrix = (name: string) => [.../^ {8}tmux: \[(.+)\]$/m.exec(jobBlock(readWorkflow(name), 'tmux-rig')!)![1].matchAll(/"([^"]+)"/g)].map(match => match[1]);
-        const versions = [...read('test/rig/compose.yml').matchAll(/^ {2}tmux-(\S+):$/gm)].map(match => match[1]);
+    it.each(ciWorkflows)('runs the full ordered Compose tmux matrix in %s', (name) => {
+        const job = jobBlock(readWorkflow(name), 'tmux-rig') ?? '';
+        const matrix = /^ {8}tmux: \[(.+)\]$/m.exec(job)?.[1];
+        const versions = matrix?.split(',').map(version => version.trim().replace(/^(["'])(.*)\1$/, '$2'));
 
-        expect(versions.length).toBeGreaterThan(1);
-        expect(matrix('ci-main.yml')).toEqual(versions);
-        expect(matrix('ci-pr.yml')).toEqual([versions[0], versions[versions.length - 1]]);
+        expect(tmuxVersions.length).toBeGreaterThan(1);
+        expect(versions).toEqual(tmuxVersions);
+    });
+
+    it('offers the full ordered Compose tmux matrix for EDH dispatch', () => {
+        const dispatch = /^ {2}workflow_dispatch:\n((?: {4}[^\n]*\n)+)/m.exec(readWorkflow('edh.yml'))?.[1] ?? '';
+        const options = /^ {6}tmux:\n(?: {8}[^\n]*\n)*? {8}options:\n((?: {10}- [^\n]+\n)+)/m.exec(dispatch)?.[1] ?? '';
+        const versions = [...options.matchAll(/^ {10}- (.+)$/gm)]
+            .map(match => match[1].trim().replace(/^(["'])(.*)\1$/, '$2'));
+
+        expect(versions).toEqual(tmuxVersions);
     });
 
     // The docs are tested too (docs.test.ts, pr-batching.test.ts, the CHANGELOG checks),
