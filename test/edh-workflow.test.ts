@@ -72,9 +72,11 @@ describe('edh.yml', () => {
         expect(step('edh', 'run.sh --shard')).toMatch(/^\s+ROWS: \$\{\{ inputs\.rows \}\}$/m);
     });
 
-    it('offers exactly the tmux versions of the rig, and runs its reference version by default', () => {
+    it('offers the approved tmux versions, and runs the rig reference version by default', () => {
         const compose = fs.readFileSync(path.join(root, 'test', 'rig', 'compose.yml'), 'utf8');
-        const versions = [...compose.matchAll(/^ {2}tmux-(\S+):$/gm)].map(match => match[1]);
+        // 3.8a remains a local target while the approved dispatch menu ends at 3.8.
+        const versions = [...compose.matchAll(/^ {2}tmux-(\S+):$/gm)]
+            .map(match => match[1]).filter(version => version !== '3.8a');
         const reference = /^readonly REFERENCE_VERSION=(\S+)$/m.exec(
             fs.readFileSync(path.join(root, 'test', 'rig', 'run.sh'), 'utf8'))?.[1];
 

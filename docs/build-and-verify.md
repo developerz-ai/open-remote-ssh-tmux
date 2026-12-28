@@ -9,9 +9,13 @@ Moved out of the root `CLAUDE.md`, which says when to read it.
 docs have drift tests, runs the `check` job: `lint:package` (fixpack, must leave
 `package.json` unchanged), then at once the `.vsix` build with its contents checked against
 `.vscodeignore`, the unit tests under coverage thresholds (`npm run test:coverage`) and
-`npm run lint` (zero warnings, typed rules), then commitlint. The `tmux-rig` job runs once per
-tmux version: the oldest and newest on a PR, all of them on `main`, where `unit-os` also runs
-the unit tests on Windows and macOS. A new push to a PR cancels its superseded run; every
+`npm run lint` (zero warnings, typed rules), then commitlint. The `tmux-rig` job runs
+2.6 and 3.8 on PRs, and 2.6, 3.0a, 3.4, 3.5a and 3.8 on pushes to `main`.
+The additional 3.8a target in [`test/rig/compose.yml`](../test/rig/compose.yml) is
+available locally, not through manual EDH dispatch. The dispatch menu still ends at
+3.8, the scheduled EDH run defaults to 3.4, and the CI rig selections are unchanged.
+Title edits do not rerun the rig. Only `main` runs the unit tests on Windows and macOS
+(`unit-os`). A new push to a PR cancels its superseded run; every
 job has a `timeout-minutes`; the PR/main jobs restore a cached `node_modules` and rig image,
 the release workflows never restore a cache. `publish.yml` runs on a `v*` tag only, refuses a
 tag that is not `v` + the `package.json` version, and passes the same `check.sh` gate before it

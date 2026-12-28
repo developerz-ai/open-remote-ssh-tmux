@@ -618,25 +618,34 @@ describe('resolve: getTarget()', () => {
 // One resolver serves the window for life. A run overtaken by a newer one (or by dispose)
 // used to go on: it stored its connection over the newer one's, which nothing then closed.
 describe('resolve: a run that has been overtaken', () => {
-    // The order is forced: the older run is held at its first step until the newer is done,
-    // so whatever it still stores, it stores last.
+    // Hold the older run at config-loader entry, before asynchronous file access can reorder the reads.
     it('never dials, and leaves the newer run its connection and target', async () => {
         const server = await serve();
         home.write(hostBlock('box', server));
-        const { readFile } = fs.promises;
+        const loadFromFS = SSHConfiguration.loadFromFS.bind(SSHConfiguration);
+        let entered = () => { /* set below */ };
+        const started = new Promise<void>((done) => { entered = done; });
         let release = () => { /* set below */ };
         const held = new Promise<void>((done) => { release = done; });
-        vi.spyOn(fs.promises, 'readFile').mockImplementationOnce((async (...args: Parameters<typeof readFile>) => {
+        vi.spyOn(SSHConfiguration, 'loadFromFS').mockImplementationOnce(async (...args) => {
+            entered();
             await held;
-            return readFile(...args);
-        }) as typeof readFile);
+            return loadFromFS(...args);
+        });
         const { resolver } = newResolver();
 
-        const older = expect(resolve(resolver, 'late@box', 1)).rejects.toMatchObject({ kind: 'TemporarilyNotAvailable' });
-        await expect(resolve(resolver, 'box', 2)).resolves.toBeDefined();
-        const connection = resolver.getSSHConnection();
-        release();
-        await older;
+        const older = resolve(resolver, 'late@box', 1);
+        let connection: ReturnType<Resolver['getSSHConnection']>;
+        try {
+            // Surface an early failure instead of waiting for an entry signal that will not come.
+            await Promise.race([started, older]);
+            await expect(resolve(resolver, 'box', 2)).resolves.toBeDefined();
+            connection = resolver.getSSHConnection();
+        } finally {
+            release();
+            await Promise.allSettled([older]);
+        }
+        await expect(older).rejects.toMatchObject({ kind: 'TemporarilyNotAvailable' });
 
         expect(server.accepted).toBe(1);
         expect(server.open.size).toBe(1);

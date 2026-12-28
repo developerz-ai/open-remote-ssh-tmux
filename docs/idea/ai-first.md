@@ -42,21 +42,21 @@ If any step needs tribal knowledge, that's a DX bug — fix it in the repo.
   `docs/idea/` are the memory. Compress (read every turn), date load-bearing
   claims, delete what rots.
 
-## Current state vs. target (2026-11-14)
+## Current state vs. target
 
 | Capability | Now | Target |
 |------------|-----|--------|
-| `CLAUDE.md` project brain | ✅ module table guarded by `test/docs.test.ts` | keep ≤ 600 lines, current |
+| `CLAUDE.md` project brain | ✅ links to the [module table](../architecture.md), which `test/docs.test.ts` checks | keep `CLAUDE.md` current and within the 16,000-byte guard |
 | `docs/idea/` vision | ✅ | this set |
 | `/feature`, `/planx` commands | ✅ (`.claude/commands/`) | + `/verify` skill |
 | **Unit tests** | ✅ vitest, `npm test` — the pure modules, seconds, no docker | keep pace with new pure logic |
-| **Real-tmux tests** | ✅ `npm run test:tmux` — real `ssh2` against a docker sshd per tmux release (2.6, 3.0a, 3.4, 3.5a, 3.8), several login shells (`test/rig/`, `test/integration/`) | — |
+| **Real-tmux tests** | ✅ `npm run test:tmux`: real `ssh2` against a Docker sshd per rig version (2.6, 3.0a, 3.4, 3.5a, 3.8, 3.8a), several login shells (`test/rig/`, `test/integration/`); CI selects 2.6 and 3.8 on PRs, all except 3.8a on `main` | — |
 | **`bin/` DX scripts** | ✅ `bin/setup` = `npm install`, `bin/dev` = `npm run watch:src`, `bin/check` = compile, lint and unit tests at once, `bin/check --full` adds the rig | — |
 | **Agent permissions** | ❌ no `.claude/settings.json` | broad allow for the read-only and test commands |
 | **Code graph** | ✅ `ulsp` in `.mcp.json`; it indexes at the first question. The binary is per machine: `npm i -g @developerz.ai/ulsp` | — |
 | **CI gate** | ✅ PR + `main`: one `check` job (`lint:package`, package + contents check, unit tests under coverage, `lint`, commitlint) and the tmux rig per version; zizmor on a PR that changes `.github`; `npm audit` + zizmor weekly (`audit.yml`) | — |
 | **Release** | ✅ `npm run release` tags `v<version>`; `publish.yml` refuses a tag that differs from `package.json`, re-runs build/test/lint, packages, creates the GitHub Release; Open VSX behind the `PUBLISH_OPENVSX` variable (not enabled) | publish to Open VSX |
-| **Empirical F5/EDH proof** | ✅ scripted: `test/rig/edh/run.sh` drives a real VSCodium against docker remotes, rows in parallel; `edh.yml` runs it weekly and on demand. Newest record: [`results-2026-11-26.md`](../plans/2026/11/26/101-bug-sweep/results-2026-11-26.md) | re-run the zombie rows (6-9) for any terminal-layer change |
+| **Empirical F5/EDH proof** | ✅ scripted: `test/rig/edh/run.sh` drives a real VSCodium against docker remotes, rows in parallel; `edh.yml` runs it weekly and on demand. Newest record: [`results-2026-12-22.md`](../plans/2026/12/22/101-v1.6.0/results-2026-12-22.md) | re-run the zombie rows (6-9) for any terminal-layer change |
 
 ### What each layer of proof can and cannot show
 
