@@ -51,6 +51,7 @@ export const WORKERS = {
     lifecycle: 'w7',
     socketRecovery: 'w8',
     closedTab: 'w9',
+    listParseNoise: 'w10',
 } as const;
 
 /** Parse `RIG_TARGETS`; empty when the rig is not up. */
