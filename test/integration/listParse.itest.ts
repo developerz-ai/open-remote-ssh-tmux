@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { escapeShellArg } from '../../src/common/shellQuote';
 import { buildClaimSessionCommand, buildListSessions, isOurSession, parseClaimedSession, parseListSessions, parseListSessionsClock, sessionName } from '../../src/tmux/tmuxSession';
-import { describeRig, RIG_TMUX, RigSession, SHELL_USERS } from './rig';
+import { describeRig, RIG_TMUX, RigSession, SHELL_USERS, WORKERS } from './rig';
 
 // `parseListSessions` over what a real server prints for `buildListSessions()` — sent
 // through the production exec (`tmuxExec`: `sh -c '…'` behind the login shell) under every
@@ -95,15 +95,37 @@ describeRig('list-sessions parsing (real tmux, every login shell)', target => {
     // A config file that prints without a newline (a cursor shape, `echo -n`), and one that
     // prints on exit. Both glued themselves to what the parsers read.
     it('output of the login shell around the command does not reach the parsers', async () => {
-        const rig = sessions.get('u-bash')!;
-        expect((await rig.tmux('new-session', '-d', '-s', OURS)).code).toBe(0);
-        await rig.ok(`cp "$HOME/.bashrc" "$HOME/.bashrc.rig" && { echo "printf 'no newline'; trap 'echo bye' EXIT"; cat "$HOME/.bashrc.rig"; } > "$HOME/.bashrc"`);
+        const clean = await RigSession.open(target, 'u-bash');
         try {
-            const result = await rig.exec(`${RIG_TMUX} has-session -t =${OURS} && echo there`);
+            const dir = escapeShellArg(await clean.ok('mktemp -d'));
+            try {
+                const noisy = await RigSession.open(target, WORKERS.listParseNoise);
+                try {
+                    expect((await noisy.tmux('new-session', '-d', '-s', OURS)).code).toBe(0);
+                    await noisy.ok('cp "$HOME/.bashrc" "$HOME/.bashrc.rig"');
+                    try {
+                        await noisy.ok(`{ echo "printf 'no newline'; trap 'echo bye' EXIT"; cat "$HOME/.bashrc.rig"; } > "$HOME/.bashrc"`);
+                        expect((await noisy.rawExec(':')).stdout).toContain('no newline');
+                        const result = await noisy.exec(`${RIG_TMUX} has-session -t =${OURS} && echo there`);
 
-            expect(result).toEqual({ stdout: 'there\n', stderr: '', code: 0 });
+                        expect(result).toEqual({ stdout: 'there\n', stderr: '', code: 0 });
+                        // Keep the noisy rc active while another SSH connection reads a clean listing.
+                        expect(await clean.ok(`ls -A ${dir}`)).toBe('');
+                    } finally {
+                        await noisy.ok('mv "$HOME/.bashrc.rig" "$HOME/.bashrc"');
+                    }
+                } finally {
+                    try {
+                        await noisy.resetTmux();
+                    } finally {
+                        await noisy.close();
+                    }
+                }
+            } finally {
+                await clean.ok(`rmdir ${dir}`);
+            }
         } finally {
-            await rig.ok('mv "$HOME/.bashrc.rig" "$HOME/.bashrc"');
+            await clean.close();
         }
     });
 
