@@ -997,6 +997,46 @@ describe('root dependency overrides', () => {
             .toEqual([]);
     });
 
+    // GHSA-p9q2-3w37-w9wr affects >=11.0.0 <11.0.25. Keep the patched floor
+    // independent of the npm advisory feed and of manifest/lockfile agreement.
+    function minimatchAdvisoryViolations(packages: LockPackages, pins: Record<string, string>): string[] {
+        const versions: Record<string, unknown> = {
+            'overrides.minimatch': pins.minimatch,
+            'node_modules/minimatch': packages['node_modules/minimatch']?.version,
+        };
+        for (const [location, installed] of Object.entries(packages)) {
+            if (location.endsWith('/node_modules/minimatch')) {
+                versions[location] = installed.version;
+            }
+        }
+        return Object.entries(versions)
+            .filter(([, version]) => typeof version !== 'string' || !satisfies(version, '>=11.0.25'))
+            .map(([location, version]) => `${location}: ${String(version)}`);
+    }
+
+    it('requires minimatch >=11.0.25 in the manifest and every lockfile copy', () => {
+        const violations = minimatchAdvisoryViolations(readPackageLockJson().packages as LockPackages, pinsUnderTest());
+        expect(violations, `GHSA-p9q2-3w37-w9wr: minimatch must be >=11.0.25: ${violations.join('; ')}`).toEqual([]);
+    });
+
+    it.each(['11.0.0', '11.0.18', '11.0.24'])('rejects affected minimatch %s in either the pin or lockfile', version => {
+        const pins = { minimatch: '11.0.25' };
+        const patchedPackages = { 'node_modules/minimatch': { version: pins.minimatch } };
+        const nestedLocation = 'node_modules/glob/node_modules/minimatch';
+
+        expect(minimatchAdvisoryViolations(patchedPackages, { minimatch: version }))
+            .toEqual([`overrides.minimatch: ${version}`]);
+        expect(minimatchAdvisoryViolations({ 'node_modules/minimatch': { version } }, pins))
+            .toEqual([`node_modules/minimatch: ${version}`]);
+        expect(minimatchAdvisoryViolations({ ...patchedPackages, [nestedLocation]: { version } }, pins))
+            .toEqual([`${nestedLocation}: ${version}`]);
+    });
+
+    it('accepts the patched minimatch 11.0.25 pin and resolution', () => {
+        expect(minimatchAdvisoryViolations({ 'node_modules/minimatch': { version: '11.0.25' } }, { minimatch: '11.0.25' }))
+            .toEqual([]);
+    });
+
     // The set of overridden advisories is this guard's own expectation, so it
     // cannot be read back from the manifest it polices: dropping `undici`
     // from `overrides` would leave every check below iterating the remaining
