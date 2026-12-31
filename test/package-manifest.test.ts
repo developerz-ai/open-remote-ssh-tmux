@@ -596,9 +596,8 @@ describe('package.json manifest drift guard', () => {
             expect(scripts['update:dts']).not.toMatch(/vscode-dts/);
         });
 
-        // The honest floor: the bundled runtime deps need Node 20 (lru-cache@11 under
-        // glob@14 declares `20 || >=22`), and VS Code 1.90 (Electron 29) is the first whose
-        // extension host runs Node 20. A lower floor promises hosts the bundle cannot run on.
+        // The bundled glob declares Node `20 || >=22`. VS Code 1.90 (Electron 29)
+        // is the first release whose extension host runs Node 20.
         it('engines.vscode floor is ^1.90.0, the first release with a Node 20 extension host', () => {
             expect(engines.vscode).toBe('^1.90.0');
         });
@@ -995,6 +994,52 @@ describe('root dependency overrides', () => {
     it('accepts the patched es-toolkit 1.53.1 pin and resolution', () => {
         expect(esToolkitAdvisoryViolations({ 'node_modules/es-toolkit': { version: '1.53.1' } }, { 'es-toolkit': '1.53.1' }))
             .toEqual([]);
+    });
+
+    // GHSA-ph72-6qx5-m2gq is fixed in 15.0.5; GHSA-w4g8-mp59-hhc3 needs 15.0.14.
+    const GLOB_PATCHED_RANGE = '>=15.0.14';
+
+    /** Check the direct dependency, override, and all resolved copies without the audit feed. */
+    function globAdvisoryViolations(packages: LockPackages, direct: unknown, override: unknown): string[] {
+        const versions: Record<string, unknown> = {
+            'dependencies.glob': direct,
+            'overrides.glob': override,
+            'node_modules/glob': packages['node_modules/glob']?.version,
+        };
+        for (const [location, installed] of Object.entries(packages)) {
+            if (location.endsWith('/node_modules/glob') || installed.name === 'glob') {
+                versions[location] = installed.version;
+            }
+        }
+        return Object.entries(versions)
+            .filter(([, version]) => typeof version !== 'string' || !satisfies(version, GLOB_PATCHED_RANGE))
+            .map(([location, version]) => `${location}: ${String(version)}`);
+    }
+
+    it('requires patched glob in the manifest and every lockfile copy', () => {
+        const manifest = readPackageJson();
+        const packages = readPackageLockJson().packages as LockPackages;
+        const direct = (manifest.dependencies as JsonObject | undefined)?.glob;
+        const override = pinsUnderTest().glob;
+        const violations = globAdvisoryViolations(packages, direct, override);
+
+        expect(violations, `glob must be ${GLOB_PATCHED_RANGE}: ${violations.join('; ')}`).toEqual([]);
+        expect(direct).toBe(override);
+        expect(packages['']?.dependencies).toMatchObject({ glob: direct });
+    });
+
+    it('rejects agreeing glob 14.0.9 pins and resolution', () => {
+        expect(globAdvisoryViolations({ 'node_modules/glob': { version: '14.0.9' } }, '14.0.9', '14.0.9'))
+            .toEqual(['dependencies.glob: 14.0.9', 'overrides.glob: 14.0.9', 'node_modules/glob: 14.0.9']);
+    });
+
+    it('rejects nested glob 15.0.13 even when the pins and hoisted copy are patched', () => {
+        const packages = {
+            'node_modules/glob': { version: '15.0.14' },
+            'node_modules/rimraf/node_modules/glob': { version: '15.0.13' },
+        };
+        expect(globAdvisoryViolations(packages, '15.0.14', '15.0.14'))
+            .toEqual(['node_modules/rimraf/node_modules/glob: 15.0.13']);
     });
 
     // The set of overridden advisories is this guard's own expectation, so it
