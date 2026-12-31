@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { spawnSync } from 'child_process';
 import { describe, expect, it } from 'vitest';
-import { rcompare, satisfies } from 'semver';
+import { rcompare, satisfies, valid } from 'semver';
 import { KILL_WORKSPACE_SESSIONS_COMMAND_ID } from '../src/commands';
 import { TMUX_PROFILE_ID, TMUX_PROFILE_TITLE } from '../src/tmux/defaultProfile';
 import { run } from './support/run';
@@ -995,6 +995,57 @@ describe('root dependency overrides', () => {
     it('accepts the patched es-toolkit 1.53.1 pin and resolution', () => {
         expect(esToolkitAdvisoryViolations({ 'node_modules/es-toolkit': { version: '1.53.1' } }, { 'es-toolkit': '1.53.1' }))
             .toEqual([]);
+    });
+
+    function globAdvisoryViolations(packages: LockPackages, directPin: unknown, overridePin: unknown): string[] {
+        const affected = '>=14.0.0 <14.0.9 || >=15.0.0 <15.0.3';
+        const versions: Record<string, unknown> = {
+            'dependencies.glob': directPin,
+            'overrides.glob': overridePin,
+            'node_modules/glob': packages['node_modules/glob']?.version,
+        };
+        for (const [location, installed] of Object.entries(packages)) {
+            if (location.endsWith('/node_modules/glob') || installed.name === 'glob') {
+                versions[location] = installed.version;
+            }
+        }
+        return Object.entries(versions)
+            .filter(([, version]) => typeof version !== 'string' || !valid(version) || satisfies(version, affected))
+            .map(([location, version]) => `${location}: ${String(version)}`);
+    }
+
+    it('keeps the glob pins and every locked copy outside GHSA-c2rc-mfgr-7g6v', () => {
+        const packages = readPackageLockJson().packages as LockPackages;
+        const dependencies = readPackageJson().dependencies as JsonObject;
+        const violations = globAdvisoryViolations(packages, dependencies.glob, pinsUnderTest().glob);
+        expect(violations, `Invalid or affected glob versions: ${violations.join('; ')}`).toEqual([]);
+    });
+
+    it('keeps the direct glob pin, override and lockfile root dependency in sync', () => {
+        const packages = readPackageLockJson().packages as LockPackages;
+        const dependencies = readPackageJson().dependencies as JsonObject;
+        const lockedDependencies = packages[''].dependencies as JsonObject;
+        expect(dependencies.glob).toBe(pinsUnderTest().glob);
+        expect(lockedDependencies.glob).toBe(dependencies.glob);
+    });
+
+    it.each(['14.0.0', '14.0.8', '15.0.0', '15.0.2'])('rejects affected glob %s in pins or nested copies', version => {
+        const nested = 'node_modules/rimraf/node_modules/glob';
+        const packages = {
+            'node_modules/glob': { version: '14.0.9' },
+            [nested]: { version },
+        };
+        expect(globAdvisoryViolations(packages, '14.0.9', '14.0.9')).toEqual([`${nested}: ${version}`]);
+        expect(globAdvisoryViolations(packages, version, version))
+            .toEqual([`dependencies.glob: ${version}`, `overrides.glob: ${version}`, `${nested}: ${version}`]);
+    });
+
+    it.each(['14.0.9', '15.0.3'])('accepts patched glob %s', version => {
+        expect(globAdvisoryViolations({ 'node_modules/glob': { version } }, version, version)).toEqual([]);
+    });
+
+    it('rejects a missing hoisted glob resolution even with patched pins', () => {
+        expect(globAdvisoryViolations({}, '14.0.9', '14.0.9')).toEqual(['node_modules/glob: undefined']);
     });
 
     // The set of overridden advisories is this guard's own expectation, so it
