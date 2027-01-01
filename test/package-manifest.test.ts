@@ -1006,23 +1006,18 @@ describe('root dependency overrides', () => {
     function minimatchAdvisoryViolations(packages: LockPackages, pins: Record<string, string>): string[] {
         const floors: Array<[string, unknown, string]> = [];
         floors.push(['overrides.minimatch', pins['minimatch'], '>=11.0.23']);
-        // A lock entry carries its own `name`; the install path does not have to.
-        // An aliased install (`npm i pkg@npm:minimatch@11.0.22`) lands an AFFECTED
-        // version under a path that ends in neither name, so every entry is matched
-        // by its `name` too. The canonical copies stay required by path even if a
-        // lockfile entry lacks the `name` key.
+        // Aliases can use any install path, including the other affected package's
+        // name. An explicit name is authoritative; infer it from the path only
+        // when absent, so an alias cannot select the other package's version floor.
         const affectedNames = ['minimatch', '@isaacs/nonrecursive-glob-match'];
         for (const [location, installed] of Object.entries(packages)) {
-            const byPath = location === 'node_modules/minimatch'
-                || location.endsWith('/node_modules/minimatch')
-                || location === 'node_modules/@isaacs/nonrecursive-glob-match'
-                || location.endsWith('/node_modules/@isaacs/nonrecursive-glob-match');
-            if (!byPath && !affectedNames.includes(String(installed?.name))) {
+            const name = installed.name === undefined
+                ? affectedNames.find(candidate => location === `node_modules/${candidate}` || location.endsWith(`/node_modules/${candidate}`))
+                : installed.name;
+            if (typeof name !== 'string' || !affectedNames.includes(name)) {
                 continue;
             }
-            const isGlobMatch = String(installed?.name) === '@isaacs/nonrecursive-glob-match'
-                || location === 'node_modules/@isaacs/nonrecursive-glob-match'
-                || location.endsWith('/node_modules/@isaacs/nonrecursive-glob-match');
+            const isGlobMatch = name === '@isaacs/nonrecursive-glob-match';
             floors.push([location, installed?.version, isGlobMatch ? '>=1.1.11' : '>=11.0.23']);
         }
         return floors
@@ -1075,6 +1070,25 @@ describe('root dependency overrides', () => {
         const floor = isMinimatch ? '>=11.0.23' : '>=1.1.11';
         expect(minimatchAdvisoryViolations(packages, { 'minimatch': '11.0.23' }))
             .toEqual([`${isMinimatch ? 'node_modules/glob-alias' : 'node_modules/match-alias'}: ${version} (needs ${floor})`]);
+    });
+
+    it.each(['node_modules/', 'node_modules/parent/node_modules/'])('uses explicit package names for alias collisions under %s', prefix => {
+        const globPath = `${prefix}@isaacs/nonrecursive-glob-match`;
+        const minimatchPath = `${prefix}minimatch`;
+        expect(minimatchAdvisoryViolations({
+            [globPath]: { name: 'minimatch', version: '11.0.22' },
+        }, { minimatch: '11.0.23' })).toEqual([`${globPath}: 11.0.22 (needs >=11.0.23)`]);
+        expect(minimatchAdvisoryViolations({
+            [minimatchPath]: { name: '@isaacs/nonrecursive-glob-match', version: '1.1.10' },
+        }, { minimatch: '11.0.23' })).toEqual([`${minimatchPath}: 1.1.10 (needs >=1.1.11)`]);
+        expect(minimatchAdvisoryViolations({
+            [globPath]: { name: 'minimatch', version: '11.0.23' },
+            [minimatchPath]: { name: '@isaacs/nonrecursive-glob-match', version: '1.1.11' },
+        }, { minimatch: '11.0.23' })).toEqual([]);
+        expect(minimatchAdvisoryViolations({
+            [globPath]: { name: 'unrelated-package', version: '1.0.0' },
+            [minimatchPath]: { name: 'unrelated-package', version: '1.0.0' },
+        }, { minimatch: '11.0.23' })).toEqual([]);
     });
 
     it('rejects a missing minimatch override even when the resolution is patched', () => {
