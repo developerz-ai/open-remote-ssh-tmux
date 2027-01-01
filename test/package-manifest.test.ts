@@ -1024,8 +1024,8 @@ describe('root dependency overrides', () => {
 
     // GHSA-69rp-mmxg-f33g affects @isaacs/nonrecursive-glob-match >=1.0.1, <=1.1.10
     // and names 1.1.11 as patched; do not infer an earlier release is safe. It
-    // arrives only as minimatch's dependency (^1.1.8), so the manifest pin and the
-    // hoisted resolution are the only places it can resolve. Equality with the
+    // arrives as minimatch's dependency (^1.1.8). The guard checks the manifest
+    // pin and every hoisted, nested and aliased lockfile copy. Equality with the
     // manifest is not sufficient.
     it('requires @isaacs/nonrecursive-glob-match >=1.1.11 in the manifest and every lockfile copy', () => {
         const violations = nonrecursiveGlobMatchAdvisoryViolations(readPackageLockJson().packages as LockPackages, pinsUnderTest());
