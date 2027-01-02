@@ -787,10 +787,14 @@ describe('root dependency overrides', () => {
     // range ReDoS; the 22 tar advisories fixed in 8.x). tar is pinned on 8.x because every
     // reported tar advisory matches 7.5.24, and no 7.x release fixes them. Pacote still
     // ships tar 7's stream API, so scripts/patch-pacote.js adapts it at install time.
+    // `@isaacs/nonrecursive-glob-match` covers GHSA-69rp-mmxg-f33g (DFA cache eviction
+    // retains attacker-controlled characters; affects >=1.0.1, <=1.1.10, patched in
+    // 1.1.11), minimatch's transitive glob engine, pinned so a re-resolve cannot
+    // pull an affected copy back in.
     // `es-toolkit` covers GHSA-mc5p-3gj7-h877 (compat template compiles options into
     // executable source; affects >=1.26.0, <1.53.1, patched in 1.53.1), pulled in via
     // @zokugun/artifact and the commitlint packages.
-    const EXPECTED_OVERRIDE_NAMES = ['basic-ftp', 'es-toolkit', 'glob', 'minimatch', 'pacote', 'semver', 'tar', 'undici'];
+    const EXPECTED_OVERRIDE_NAMES = ['@isaacs/nonrecursive-glob-match', 'basic-ftp', 'es-toolkit', 'glob', 'minimatch', 'pacote', 'semver', 'tar', 'undici'];
 
     /**
      * The pins the checks below run against: the manifest's `overrides` map,
@@ -994,6 +998,108 @@ describe('root dependency overrides', () => {
 
     it('accepts the patched es-toolkit 1.53.1 pin and resolution', () => {
         expect(esToolkitAdvisoryViolations({ 'node_modules/es-toolkit': { version: '1.53.1' } }, { 'es-toolkit': '1.53.1' }))
+            .toEqual([]);
+    });
+
+    /** Require the upstream patched release, independently of npm's advisory feed. */
+    function nonrecursiveGlobMatchAdvisoryViolations(packages: LockPackages, pins: Record<string, string>): string[] {
+        const versions: Record<string, unknown> = {
+            'overrides.@isaacs/nonrecursive-glob-match': pins['@isaacs/nonrecursive-glob-match'],
+            'node_modules/@isaacs/nonrecursive-glob-match': packages['node_modules/@isaacs/nonrecursive-glob-match']?.version,
+        };
+        for (const [location, installed] of Object.entries(packages)) {
+            // Match the location OR the entry's own `name`: a dependency aliased
+            // (`legacy-engine@npm:@isaacs/nonrecursive-glob-match@1.1.10`) resolves an
+            // affected copy under a path that does not end in the canonical name, and only
+            // `installed.name` says what it is.
+            if (location.endsWith('/node_modules/@isaacs/nonrecursive-glob-match')
+                || (installed as JsonObject).name === '@isaacs/nonrecursive-glob-match') {
+                versions[location] = installed.version;
+            }
+        }
+        return Object.entries(versions)
+            .filter(([, version]) => typeof version !== 'string' || !satisfies(version, '>=1.1.11'))
+            .map(([location, version]) => `${location}: ${String(version)}`);
+    }
+
+    // GHSA-69rp-mmxg-f33g affects @isaacs/nonrecursive-glob-match >=1.0.1, <=1.1.10
+    // and names 1.1.11 as patched; do not infer an earlier release is safe. It
+    // arrives as minimatch's dependency (^1.1.8). The guard checks the manifest
+    // pin and every hoisted, nested and aliased lockfile copy. Equality with the
+    // manifest is not sufficient.
+    it('requires @isaacs/nonrecursive-glob-match >=1.1.11 in the manifest and every lockfile copy', () => {
+        const violations = nonrecursiveGlobMatchAdvisoryViolations(readPackageLockJson().packages as LockPackages, pinsUnderTest());
+        expect(violations, `@isaacs/nonrecursive-glob-match must be >=1.1.11: ${violations.join('; ')}`).toEqual([]);
+    });
+
+    it.each(['1.1.9', '1.1.10'])('rejects @isaacs/nonrecursive-glob-match %s in either the manifest or resolved tree', version => {
+        const patchedPackages = { 'node_modules/@isaacs/nonrecursive-glob-match': { version: '1.1.11' } };
+        const vulnerablePackages = { 'node_modules/@isaacs/nonrecursive-glob-match': { version } };
+        expect(nonrecursiveGlobMatchAdvisoryViolations(patchedPackages, { '@isaacs/nonrecursive-glob-match': version }))
+            .toEqual([`overrides.@isaacs/nonrecursive-glob-match: ${version}`]);
+        expect(nonrecursiveGlobMatchAdvisoryViolations(vulnerablePackages, { '@isaacs/nonrecursive-glob-match': '1.1.11' }))
+            .toEqual([`node_modules/@isaacs/nonrecursive-glob-match: ${version}`]);
+        expect(nonrecursiveGlobMatchAdvisoryViolations(vulnerablePackages, { '@isaacs/nonrecursive-glob-match': version }))
+            .toEqual([`overrides.@isaacs/nonrecursive-glob-match: ${version}`, `node_modules/@isaacs/nonrecursive-glob-match: ${version}`]);
+    });
+
+    it.each(['1.1.9', '1.1.10'])('rejects a nested @isaacs/nonrecursive-glob-match %s even when the pin and hoisted copy are patched', version => {
+        const packages = {
+            'node_modules/@isaacs/nonrecursive-glob-match': { version: '1.1.11' },
+            'node_modules/minimatch/node_modules/@isaacs/nonrecursive-glob-match': { version },
+        };
+        expect(nonrecursiveGlobMatchAdvisoryViolations(packages, { '@isaacs/nonrecursive-glob-match': '1.1.11' }))
+            .toEqual([`node_modules/minimatch/node_modules/@isaacs/nonrecursive-glob-match: ${version}`]);
+    });
+
+    it.each(['1.1.9', '1.1.10'])('rejects an aliased @isaacs/nonrecursive-glob-match %s even when the pin and hoisted copy are patched', version => {
+        // An alias resolves the package under a path that does not end in its own
+        // name (a scratch copy: `npm install --package-lock-only --ignore-scripts
+        // legacy-engine@npm:@isaacs/nonrecursive-glob-match@1.1.10` writes
+        // `node_modules/legacy-engine` with `name: "@isaacs/nonrecursive-glob-match"`),
+        // so the guard must read the entry's `name` field, not only the path.
+        const packages = {
+            'node_modules/@isaacs/nonrecursive-glob-match': { version: '1.1.15' },
+            'node_modules/legacy-engine': { name: '@isaacs/nonrecursive-glob-match', version },
+        };
+        expect(nonrecursiveGlobMatchAdvisoryViolations(packages, { '@isaacs/nonrecursive-glob-match': '1.1.15' }))
+            .toEqual([`node_modules/legacy-engine: ${version}`]);
+    });
+
+    it('rejects a missing @isaacs/nonrecursive-glob-match override even when the resolution is patched', () => {
+        expect(nonrecursiveGlobMatchAdvisoryViolations({ 'node_modules/@isaacs/nonrecursive-glob-match': { version: '1.1.15' } }, {}))
+            .toEqual(['overrides.@isaacs/nonrecursive-glob-match: undefined']);
+    });
+
+    it('rejects a missing hoisted @isaacs/nonrecursive-glob-match resolution even when a patched nested copy exists', () => {
+        const pins = { '@isaacs/nonrecursive-glob-match': '1.1.15' };
+        expect(nonrecursiveGlobMatchAdvisoryViolations({}, pins))
+            .toEqual(['node_modules/@isaacs/nonrecursive-glob-match: undefined']);
+        expect(nonrecursiveGlobMatchAdvisoryViolations({ 'node_modules/minimatch/node_modules/@isaacs/nonrecursive-glob-match': { version: '1.1.15' } }, pins))
+            .toEqual(['node_modules/@isaacs/nonrecursive-glob-match: undefined']);
+    });
+
+    it.each(['', 'not-a-version', '1.1', '^1.1.11', '>=1.1.11'])('rejects malformed @isaacs/nonrecursive-glob-match version %j in the pin', version => {
+        expect(nonrecursiveGlobMatchAdvisoryViolations({ 'node_modules/@isaacs/nonrecursive-glob-match': { version: '1.1.15' } }, { '@isaacs/nonrecursive-glob-match': version }))
+            .toEqual([`overrides.@isaacs/nonrecursive-glob-match: ${version}`]);
+    });
+
+    it.each(['', 'not-a-version', '1.1', '^1.1.11', '>=1.1.11', undefined, null, 111])(
+        'rejects malformed @isaacs/nonrecursive-glob-match version %j in hoisted and nested resolutions', version => {
+            const pins = { '@isaacs/nonrecursive-glob-match': '1.1.15' };
+            expect(nonrecursiveGlobMatchAdvisoryViolations({ 'node_modules/@isaacs/nonrecursive-glob-match': { version } }, pins))
+                .toEqual([`node_modules/@isaacs/nonrecursive-glob-match: ${String(version)}`]);
+            const packages = {
+                'node_modules/@isaacs/nonrecursive-glob-match': { version: '1.1.15' },
+                'node_modules/minimatch/node_modules/@isaacs/nonrecursive-glob-match': { version },
+            };
+            expect(nonrecursiveGlobMatchAdvisoryViolations(packages, pins))
+                .toEqual([`node_modules/minimatch/node_modules/@isaacs/nonrecursive-glob-match: ${String(version)}`]);
+        }
+    );
+
+    it('accepts the patched @isaacs/nonrecursive-glob-match 1.1.15 pin and resolution', () => {
+        expect(nonrecursiveGlobMatchAdvisoryViolations({ 'node_modules/@isaacs/nonrecursive-glob-match': { version: '1.1.15' } }, { '@isaacs/nonrecursive-glob-match': '1.1.15' }))
             .toEqual([]);
     });
 

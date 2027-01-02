@@ -588,6 +588,7 @@
 		"Other"
 	],
 	"overrides": {
+		"@isaacs/nonrecursive-glob-match": "1.1.15",
 		"basic-ftp": "6.2.6",
 		"es-toolkit": "1.53.1",
 		"glob": "14.0.8",
