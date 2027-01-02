@@ -1003,9 +1003,11 @@ describe('root dependency overrides', () => {
     // required floors here, not equality with the manifest: minimatch is the
     // overridden package, while the glob-match copy npm resolves for it is free to
     // move within its own range, and only the lockfile decides that.
+    // GHSA-p9q2-3w37-w9wr also affects >=11.0.0 <11.0.25, so use the
+    // stricter minimatch floor while retaining glob-match and alias coverage.
     function minimatchAdvisoryViolations(packages: LockPackages, pins: Record<string, string>): string[] {
         const floors: Array<[string, unknown, string]> = [];
-        floors.push(['overrides.minimatch', pins['minimatch'], '>=11.0.23']);
+        floors.push(['overrides.minimatch', pins['minimatch'], '>=11.0.25']);
         // Aliases can use any install path, including the other affected package's
         // name. An explicit name is authoritative; infer it from the path only
         // when absent, so an alias cannot select the other package's version floor.
@@ -1018,57 +1020,57 @@ describe('root dependency overrides', () => {
                 continue;
             }
             const isGlobMatch = name === '@isaacs/nonrecursive-glob-match';
-            floors.push([location, installed?.version, isGlobMatch ? '>=1.1.11' : '>=11.0.23']);
+            floors.push([location, installed?.version, isGlobMatch ? '>=1.1.11' : '>=11.0.25']);
         }
         return floors
             .filter(([, version, floor]) => typeof version !== 'string' || !satisfies(version, floor))
             .map(([location, version, floor]) => `${location}: ${String(version)} (needs ${floor})`);
     }
 
-    it('requires minimatch >=11.0.23 and @isaacs/nonrecursive-glob-match >=1.1.11 in the manifest and every lockfile copy', () => {
+    it('requires minimatch >=11.0.25 and @isaacs/nonrecursive-glob-match >=1.1.11 in the manifest and every lockfile copy', () => {
         const violations = minimatchAdvisoryViolations(readPackageLockJson().packages as LockPackages, pinsUnderTest());
-        expect(violations, `GHSA-69rp-mmxg-f33g: ${violations.join('; ')}`).toEqual([]);
+        expect(violations, `GHSA-p9q2-3w37-w9wr / GHSA-69rp-mmxg-f33g: ${violations.join('; ')}`).toEqual([]);
     });
 
-    it.each(['11.0.18', '11.0.22'])('rejects minimatch %s in either the manifest or resolved tree', version => {
-        const patchedPackages = { 'node_modules/minimatch': { version: '11.0.23' } };
+    it.each(['11.0.0', '11.0.18', '11.0.22', '11.0.23', '11.0.24'])('rejects minimatch %s in either the manifest or resolved tree', version => {
+        const patchedPackages = { 'node_modules/minimatch': { version: '11.0.25' } };
         const vulnerablePackages = { 'node_modules/minimatch': { version } };
         expect(minimatchAdvisoryViolations(patchedPackages, { 'minimatch': version }))
-            .toEqual([`overrides.minimatch: ${version} (needs >=11.0.23)`]);
-        expect(minimatchAdvisoryViolations(vulnerablePackages, { 'minimatch': '11.0.23' }))
-            .toEqual([`node_modules/minimatch: ${version} (needs >=11.0.23)`]);
+            .toEqual([`overrides.minimatch: ${version} (needs >=11.0.25)`]);
+        expect(minimatchAdvisoryViolations(vulnerablePackages, { 'minimatch': '11.0.25' }))
+            .toEqual([`node_modules/minimatch: ${version} (needs >=11.0.25)`]);
         expect(minimatchAdvisoryViolations(vulnerablePackages, { 'minimatch': version }))
-            .toEqual([`overrides.minimatch: ${version} (needs >=11.0.23)`, `node_modules/minimatch: ${version} (needs >=11.0.23)`]);
+            .toEqual([`overrides.minimatch: ${version} (needs >=11.0.25)`, `node_modules/minimatch: ${version} (needs >=11.0.25)`]);
     });
 
-    it.each(['11.0.18', '11.0.22'])('rejects a nested minimatch %s even when the pin and hoisted copy are patched', version => {
+    it.each(['11.0.0', '11.0.18', '11.0.22', '11.0.23', '11.0.24'])('rejects a nested minimatch %s even when the pin and hoisted copy are patched', version => {
         const packages = {
-            'node_modules/minimatch': { version: '11.0.23' },
+            'node_modules/minimatch': { version: '11.0.25' },
             'node_modules/glob/node_modules/minimatch': { version },
         };
-        expect(minimatchAdvisoryViolations(packages, { 'minimatch': '11.0.23' }))
-            .toEqual([`node_modules/glob/node_modules/minimatch: ${version} (needs >=11.0.23)`]);
+        expect(minimatchAdvisoryViolations(packages, { 'minimatch': '11.0.25' }))
+            .toEqual([`node_modules/glob/node_modules/minimatch: ${version} (needs >=11.0.25)`]);
     });
 
     it.each(['1.1.9', '1.1.10'])('rejects @isaacs/nonrecursive-glob-match %s in a resolved copy', version => {
         const packages = {
-            'node_modules/minimatch': { version: '11.0.23' },
+            'node_modules/minimatch': { version: '11.0.25' },
             'node_modules/@isaacs/nonrecursive-glob-match': { version },
         };
-        expect(minimatchAdvisoryViolations(packages, { 'minimatch': '11.0.23' }))
+        expect(minimatchAdvisoryViolations(packages, { 'minimatch': '11.0.25' }))
             .toEqual([`node_modules/@isaacs/nonrecursive-glob-match: ${version} (needs >=1.1.11)`]);
     });
 
     it.each(['11.0.22', '1.1.10'])('rejects an aliased %s copy of an advisory-affected package under a non-matching install path', version => {
         const isMinimatch = version.startsWith('11');
         const packages: LockPackages = {
-            'node_modules/minimatch': { version: '11.0.23', name: 'minimatch' },
+            'node_modules/minimatch': { version: '11.0.25', name: 'minimatch' },
             'node_modules/@isaacs/nonrecursive-glob-match': { version: '1.1.11', name: '@isaacs/nonrecursive-glob-match' },
             [isMinimatch ? 'node_modules/glob-alias' : 'node_modules/match-alias']:
                 isMinimatch ? { version, name: 'minimatch' } : { version, name: '@isaacs/nonrecursive-glob-match' },
         };
-        const floor = isMinimatch ? '>=11.0.23' : '>=1.1.11';
-        expect(minimatchAdvisoryViolations(packages, { 'minimatch': '11.0.23' }))
+        const floor = isMinimatch ? '>=11.0.25' : '>=1.1.11';
+        expect(minimatchAdvisoryViolations(packages, { 'minimatch': '11.0.25' }))
             .toEqual([`${isMinimatch ? 'node_modules/glob-alias' : 'node_modules/match-alias'}: ${version} (needs ${floor})`]);
     });
 
@@ -1077,32 +1079,32 @@ describe('root dependency overrides', () => {
         const minimatchPath = `${prefix}minimatch`;
         expect(minimatchAdvisoryViolations({
             [globPath]: { name: 'minimatch', version: '11.0.22' },
-        }, { minimatch: '11.0.23' })).toEqual([`${globPath}: 11.0.22 (needs >=11.0.23)`]);
+        }, { minimatch: '11.0.25' })).toEqual([`${globPath}: 11.0.22 (needs >=11.0.25)`]);
         expect(minimatchAdvisoryViolations({
             [minimatchPath]: { name: '@isaacs/nonrecursive-glob-match', version: '1.1.10' },
-        }, { minimatch: '11.0.23' })).toEqual([`${minimatchPath}: 1.1.10 (needs >=1.1.11)`]);
+        }, { minimatch: '11.0.25' })).toEqual([`${minimatchPath}: 1.1.10 (needs >=1.1.11)`]);
         expect(minimatchAdvisoryViolations({
-            [globPath]: { name: 'minimatch', version: '11.0.23' },
+            [globPath]: { name: 'minimatch', version: '11.0.25' },
             [minimatchPath]: { name: '@isaacs/nonrecursive-glob-match', version: '1.1.11' },
-        }, { minimatch: '11.0.23' })).toEqual([]);
+        }, { minimatch: '11.0.25' })).toEqual([]);
         expect(minimatchAdvisoryViolations({
             [globPath]: { name: 'unrelated-package', version: '1.0.0' },
             [minimatchPath]: { name: 'unrelated-package', version: '1.0.0' },
-        }, { minimatch: '11.0.23' })).toEqual([]);
+        }, { minimatch: '11.0.25' })).toEqual([]);
     });
 
     it('rejects a missing minimatch override even when the resolution is patched', () => {
-        expect(minimatchAdvisoryViolations({ 'node_modules/minimatch': { version: '11.0.23' } }, {}))
-            .toEqual(['overrides.minimatch: undefined (needs >=11.0.23)']);
+        expect(minimatchAdvisoryViolations({ 'node_modules/minimatch': { version: '11.0.25' } }, {}))
+            .toEqual(['overrides.minimatch: undefined (needs >=11.0.25)']);
     });
 
-    it('accepts the patched minimatch 11.0.23 pin and patched glob-match resolution', () => {
+    it('accepts the patched minimatch 11.0.25 pin and patched glob-match resolution', () => {
         expect(minimatchAdvisoryViolations(
             {
-                'node_modules/minimatch': { version: '11.0.23' },
+                'node_modules/minimatch': { version: '11.0.25' },
                 'node_modules/@isaacs/nonrecursive-glob-match': { version: '1.1.11' },
             },
-            { 'minimatch': '11.0.23' },
+            { 'minimatch': '11.0.25' },
         )).toEqual([]);
     });
 
