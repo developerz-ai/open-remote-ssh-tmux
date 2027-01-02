@@ -789,8 +789,10 @@ describe('root dependency overrides', () => {
     // ships tar 7's stream API, so scripts/patch-pacote.js adapts it at install time.
     // `es-toolkit` covers GHSA-mc5p-3gj7-h877 (compat template compiles options into
     // executable source; affects >=1.26.0, <1.53.1, patched in 1.53.1), pulled in via
-    // @zokugun/artifact and the commitlint packages.
-    const EXPECTED_OVERRIDE_NAMES = ['basic-ftp', 'es-toolkit', 'glob', 'minimatch', 'pacote', 'semver', 'tar', 'undici'];
+    // @zokugun/artifact and the commitlint packages. `js-yaml` covers GHSA-2xrw-5p2q-h55j
+    // (alias/complex-key amplification in load/safeLoad; affects >=4.0.0, <4.3.3, patched in
+    // 4.3.3), pulled in transitively by the eslint config and webpack-cli trees.
+    const EXPECTED_OVERRIDE_NAMES = ['basic-ftp', 'es-toolkit', 'glob', 'js-yaml', 'minimatch', 'pacote', 'semver', 'tar', 'undici'];
 
     /**
      * The pins the checks below run against: the manifest's `overrides` map,
@@ -994,6 +996,62 @@ describe('root dependency overrides', () => {
 
     it('accepts the patched es-toolkit 1.53.1 pin and resolution', () => {
         expect(esToolkitAdvisoryViolations({ 'node_modules/es-toolkit': { version: '1.53.1' } }, { 'es-toolkit': '1.53.1' }))
+            .toEqual([]);
+    });
+
+    /** Require the upstream patched release, independently of npm's advisory feed. */
+    function jsYamlAdvisoryViolations(packages: LockPackages, pins: Record<string, string>): string[] {
+        const versions: Record<string, unknown> = {
+            'overrides.js-yaml': pins['js-yaml'],
+            'node_modules/js-yaml': packages['node_modules/js-yaml']?.version,
+        };
+        for (const [location, installed] of Object.entries(packages)) {
+            if (location.endsWith('/node_modules/js-yaml')) {
+                versions[location] = installed.version;
+            }
+        }
+        return Object.entries(versions)
+            .filter(([, version]) => typeof version !== 'string' || !satisfies(version, '>=4.3.3'))
+            .map(([location, version]) => `${location}: ${String(version)}`);
+    }
+
+    // GHSA-2xrw-5p2q-h55j (uncontrolled resource consumption) affects >=4.0.0, <4.3.3 and
+    // names 4.3.3 as patched (js-yaml is pulled in transitively by the eslint config and
+    // webpack-cli trees, so the override, not a direct dependency, is the only lever).
+    it('requires js-yaml >=4.3.3 in the manifest and every lockfile copy', () => {
+        const violations = jsYamlAdvisoryViolations(readPackageLockJson().packages as LockPackages, pinsUnderTest());
+        expect(violations, `js-yaml must be >=4.3.3: ${violations.join('; ')}`).toEqual([]);
+    });
+
+    it.each(['3.14.0', '4.0.0', '4.3.2'])('rejects affected js-yaml %s in either the manifest or resolved tree', version => {
+        const patchedPackages = { 'node_modules/js-yaml': { version: '4.3.3' } };
+        const vulnerablePackages = { 'node_modules/js-yaml': { version } };
+        expect(jsYamlAdvisoryViolations(patchedPackages, { 'js-yaml': version }))
+            .toEqual([`overrides.js-yaml: ${version}`]);
+        expect(jsYamlAdvisoryViolations(vulnerablePackages, { 'js-yaml': '4.3.3' }))
+            .toEqual([`node_modules/js-yaml: ${version}`]);
+        expect(jsYamlAdvisoryViolations(vulnerablePackages, { 'js-yaml': version }))
+            .toEqual([`overrides.js-yaml: ${version}`, `node_modules/js-yaml: ${version}`]);
+    });
+
+    it.each(['3.14.0', '4.3.2'])('rejects a nested js-yaml %s even when the pin and hoisted copy are patched', version => {
+        const packages = {
+            'node_modules/js-yaml': { version: '4.3.3' },
+            'node_modules/webpack-cli/node_modules/js-yaml': { version },
+        };
+        expect(jsYamlAdvisoryViolations(packages, { 'js-yaml': '4.3.3' }))
+            .toEqual([`node_modules/webpack-cli/node_modules/js-yaml: ${version}`]);
+    });
+
+    it('rejects a missing js-yaml override even when the resolution is patched', () => {
+        expect(jsYamlAdvisoryViolations({ 'node_modules/js-yaml': { version: '4.3.3' } }, {}))
+            .toEqual(['overrides.js-yaml: undefined']);
+    });
+
+    it('accepts the patched js-yaml 4.3.3 pin and resolution', () => {
+        expect(jsYamlAdvisoryViolations({ 'node_modules/js-yaml': { version: '4.3.3' } }, { 'js-yaml': '4.3.3' }))
+            .toEqual([]);
+        expect(jsYamlAdvisoryViolations({ 'node_modules/js-yaml': { version: '4.4.1' } }, { 'js-yaml': '4.4.1' }))
             .toEqual([]);
     });
 
